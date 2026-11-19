@@ -20,12 +20,13 @@ pub(super) fn api_client() -> reqwest::Client {
 		.expect("Failed to build reqwest client")
 }
 
+// e621 now defaults to its v2 post schema, but the API client parses v1.
 pub(super) fn e621_posts_url() -> String {
-	"https://e621.net/posts.json".into()
+	"https://e621.net/posts.json?v1=true".into()
 }
 
 pub(super) fn e621_post_url(id: u64) -> String {
-	format!("https://e621.net/posts/{id}.json")
+	format!("https://e621.net/posts/{id}.json?v1=true")
 }
 
 pub(super) fn e621_pool_url(id: u64) -> String {
