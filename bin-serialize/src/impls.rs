@@ -30,9 +30,14 @@ impl BinSerialize for BinErrorReport {
 	}
 
 	fn serialized_len_at(bytes: &[u8], offset: usize) -> BinResult<usize> {
-		let mut len = String::serialized_len_at(bytes, offset)?;
-		len += Vec::<String>::serialized_len_at(bytes, offset + len)?;
-		Ok(len)
+		let message_len = String::serialized_len_at(bytes, offset)?;
+		let contexts_offset = offset
+			.checked_add(message_len)
+			.ok_or(BinError::LengthOverflow(message_len as u64))?;
+		let contexts_len = Vec::<String>::serialized_len_at(bytes, contexts_offset)?;
+		message_len
+			.checked_add(contexts_len)
+			.ok_or(BinError::LengthOverflow(contexts_len as u64))
 	}
 
 	fn deserialize(reader: &mut BinReader<'_>) -> BinResult<Self::DeserTarget> {
@@ -290,19 +295,20 @@ impl BinSerialize for str {
 
 	fn deserialize(reader: &mut BinReader<'_>) -> BinResult<Self::DeserTarget> {
 		let len = read_len(reader)?;
-		let bytes = reader.read_exact(len)?.to_vec();
+		let bytes = reader.read_exact(len)?;
 
 		#[cfg(feature = "simd-utf8")]
 		{
-			simdutf8::basic::from_utf8(&bytes).map_err(|_| BinError::InvalidUtf8)?;
-
-			// SAFETY: simdutf8 validated the complete byte vector above.
-			Ok(unsafe { String::from_utf8_unchecked(bytes) })
+			simdutf8::basic::from_utf8(bytes)
+				.map(str::to_owned)
+				.map_err(|_| BinError::InvalidUtf8)
 		}
 
 		#[cfg(not(feature = "simd-utf8"))]
 		{
-			String::from_utf8(bytes).map_err(|_| BinError::InvalidUtf8)
+			std::str::from_utf8(bytes)
+				.map(str::to_owned)
+				.map_err(|_| BinError::InvalidUtf8)
 		}
 	}
 }
@@ -472,7 +478,9 @@ where
 
 	fn deserialize(reader: &mut BinReader<'_>) -> BinResult<Self::DeserTarget> {
 		let len = read_len(reader)?;
-		let mut items = VecDeque::with_capacity(len);
+		let mut items = VecDeque::with_capacity(
+			bounded_capacity_for::<T::DeserTarget>(len, reader.remaining()),
+		);
 		for _ in 0..len {
 			items.push_back(T::deserialize(reader)?);
 		}
@@ -546,7 +554,15 @@ where
 		let flag = read_u8_at(bytes, offset)?;
 		match flag {
 			0 => Ok(U8_SIZE),
-			1 => Ok(U8_SIZE + T::serialized_len_at(bytes, offset + U8_SIZE)?),
+			1 => {
+				let value_offset = offset
+					.checked_add(U8_SIZE)
+					.ok_or(BinError::LengthOverflow(U8_SIZE as u64))?;
+				let value_len = T::serialized_len_at(bytes, value_offset)?;
+				U8_SIZE
+					.checked_add(value_len)
+					.ok_or(BinError::LengthOverflow(value_len as u64))
+			}
 			value => Err(BinError::InvalidBool(value)),
 		}
 	}
@@ -619,9 +635,14 @@ where
 
 	fn deserialize(reader: &mut BinReader<'_>) -> BinResult<Self::DeserTarget> {
 		let len = read_len(reader)?;
-		let mut items = HashMap::with_capacity(len);
+		let mut items = HashMap::with_capacity(bounded_capacity_for::<(
+			K::DeserTarget,
+			V::DeserTarget,
+		)>(len, reader.remaining()));
 		for _ in 0..len {
-			items.insert(K::deserialize(reader)?, V::deserialize(reader)?);
+			let key = K::deserialize(reader)?;
+			let value = V::deserialize(reader)?;
+			items.insert(key, value);
 		}
 		Ok(items)
 	}
@@ -662,7 +683,9 @@ where
 		let len = read_len(reader)?;
 		let mut items = BTreeMap::new();
 		for _ in 0..len {
-			items.insert(K::deserialize(reader)?, V::deserialize(reader)?);
+			let key = K::deserialize(reader)?;
+			let value = V::deserialize(reader)?;
+			items.insert(key, value);
 		}
 		Ok(items)
 	}
@@ -696,7 +719,9 @@ where
 
 	fn deserialize(reader: &mut BinReader<'_>) -> BinResult<Self::DeserTarget> {
 		let len = read_len(reader)?;
-		let mut items = HashSet::with_capacity(len);
+		let mut items = HashSet::with_capacity(
+			bounded_capacity_for::<T::DeserTarget>(len, reader.remaining()),
+		);
 		for _ in 0..len {
 			items.insert(T::deserialize(reader)?);
 		}

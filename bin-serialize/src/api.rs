@@ -360,7 +360,7 @@ where
 }
 
 pub struct BinDeserializePromise<T> {
-	receiver: mpsc::Receiver<BinResult<T>>,
+	receiver: Option<mpsc::Receiver<BinResult<T>>>,
 }
 
 impl<T> std::fmt::Debug for BinDeserializePromise<T> {
@@ -372,17 +372,25 @@ impl<T> std::fmt::Debug for BinDeserializePromise<T> {
 
 impl<T> BinDeserializePromise<T> {
 	pub fn try_take(&mut self) -> Option<BinResult<T>> {
-		match self.receiver.try_recv() {
-			Ok(value) => Some(value),
+		let receiver = self.receiver.as_ref()?;
+		match receiver.try_recv() {
+			Ok(value) => {
+				self.receiver = None;
+				Some(value)
+			}
 			Err(mpsc::TryRecvError::Empty) => None,
 			Err(mpsc::TryRecvError::Disconnected) => {
+				self.receiver = None;
 				Some(Err(BinError::PromiseCanceled))
 			}
 		}
 	}
 
 	pub fn wait(self) -> BinResult<T> {
-		match self.receiver.recv() {
+		let Some(receiver) = self.receiver else {
+			return Err(BinError::PromiseCanceled);
+		};
+		match receiver.recv() {
 			Ok(value) => value,
 			Err(_) => Err(BinError::PromiseCanceled),
 		}
@@ -397,9 +405,29 @@ where
 	T: BinSerialize<DeserTarget = T> + Send + 'static,
 {
 	let (sender, receiver) = mpsc::sync_channel(1);
+	if range.start > range.end {
+		let _ = sender.send(Err(BinError::IndexOutOfBounds {
+			index: range.start,
+			len: range.end,
+		}));
+		return BinDeserializePromise {
+			receiver: Some(receiver),
+		};
+	}
+	if range.end > bytes.len() {
+		let _ = sender.send(Err(BinError::UnexpectedEof {
+			needed: range.end - range.start,
+			remaining: bytes.len().saturating_sub(range.start),
+		}));
+		return BinDeserializePromise {
+			receiver: Some(receiver),
+		};
+	}
 	rayon::spawn(move || {
 		let value = from_bytes::<T>(&bytes[range]);
 		let _ = sender.send(value);
 	});
-	BinDeserializePromise { receiver }
+	BinDeserializePromise {
+		receiver: Some(receiver),
+	}
 }

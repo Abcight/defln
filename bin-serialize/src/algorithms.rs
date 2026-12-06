@@ -72,7 +72,10 @@ where
 
 	fn deserialize(reader: &mut BinReader<'_>) -> BinResult<Vec<T::DeserTarget>> {
 		let len = read_len(reader)?;
-		let mut items = Vec::with_capacity(len);
+		let mut items = Vec::with_capacity(bounded_capacity_for::<T::DeserTarget>(
+			len,
+			reader.remaining(),
+		));
 		for _ in 0..len {
 			items.push(T::deserialize(reader)?);
 		}
@@ -137,15 +140,21 @@ where
 			.checked_mul(width)
 			.ok_or(BinError::LengthOverflow(len as u64))?;
 		let bytes = reader.read_exact(payload_len)?;
-		let mut items = Vec::with_capacity(len);
 		if width == 0 {
+			let mut items = Vec::with_capacity(len);
 			for _ in 0..len {
 				items.push(T::decode_region(&[])?);
 			}
+			return Ok(items);
+		}
+		let cap = if mem::size_of::<T::DeserTarget>() <= width.saturating_mul(4) {
+			len
 		} else {
-			for region in bytes.chunks_exact(width) {
-				items.push(T::decode_region(region)?);
-			}
+			bounded_capacity_for::<T::DeserTarget>(len, bytes.len())
+		};
+		let mut items = Vec::with_capacity(cap);
+		for region in bytes.chunks_exact(width) {
+			items.push(T::decode_region(region)?);
 		}
 		Ok(items)
 	}
@@ -311,6 +320,7 @@ fn string_sequence_layout(
 	count: usize,
 	index: Option<usize>,
 ) -> BinResult<StringSequenceLayout> {
+	ensure_len_at(bytes, lengths_offset, count)?;
 	let mut cursor = lengths_offset;
 	let mut payload_len = 0usize;
 	let mut element = None;
@@ -338,7 +348,14 @@ fn read_string_payload<'a>(
 	reader: &mut BinReader<'a>,
 	count: usize,
 ) -> BinResult<(Vec<usize>, &'a str)> {
-	let mut lengths = Vec::with_capacity(count);
+	if count > reader.remaining() {
+		return Err(BinError::UnexpectedEof {
+			needed: count,
+			remaining: reader.remaining(),
+		});
+	}
+	let mut lengths =
+		Vec::with_capacity(bounded_capacity_for::<usize>(count, reader.remaining()));
 	let mut payload_len = 0usize;
 	for _ in 0..count {
 		let len = read_len(reader)?;
@@ -392,6 +409,7 @@ where
 	}
 
 	fn serialized_len_at(bytes: &[u8], offset: usize) -> BinResult<usize> {
+		ensure_len_at(bytes, offset, 0)?;
 		let mut cursor = offset;
 		for _ in 0..N {
 			cursor = advance_by_value::<T>(bytes, cursor)?;
@@ -422,7 +440,7 @@ where
 	}
 
 	fn decode_region(bytes: &[u8]) -> BinResult<[T::DeserTarget; N]> {
-		if T::FIXED_WIDTH.is_some() {
+		if <Self as BinaryArrayAlgorithm<T, N>>::FIXED_WIDTH.is_some() {
 			deserialize_array_region::<T, N>(bytes)
 		} else {
 			let expected =

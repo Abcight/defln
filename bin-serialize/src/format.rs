@@ -1,8 +1,23 @@
 use crate::api::BinSerialize;
 use crate::{BinError, BinReader, BinResult};
 
+pub(crate) const MAX_QUIC_LEN: u64 = 0x3fff_ffff_ffff_ffff;
+const MAX_PREALLOC_BYTES: usize = 1024 * 1024;
+
+pub(crate) fn bounded_capacity_for<T>(len: usize, remaining_bytes: usize) -> usize {
+	let elem_size = std::mem::size_of::<T>();
+	if elem_size == 0 {
+		return 0;
+	}
+	len.min(remaining_bytes).min(MAX_PREALLOC_BYTES / elem_size)
+}
+
 pub(crate) fn write_len(buffer: &mut Vec<u8>, len: usize) {
 	let value = len as u64;
+	assert!(
+		value <= MAX_QUIC_LEN,
+		"binary length {value} exceeds QUIC varint maximum {MAX_QUIC_LEN}"
+	);
 	let prefix_len = serialized_len_prefix(len);
 	let tag = match prefix_len {
 		1 => 0b00,
@@ -252,5 +267,23 @@ mod tests {
 			from_bytes::<Vec<u8>>(&[0x40, 0x01]),
 			Err(BinError::NonCanonicalLength(1))
 		);
+	}
+
+	#[cfg(target_pointer_width = "64")]
+	#[test]
+	#[should_panic(expected = "exceeds QUIC varint maximum")]
+	fn write_len_panics_above_quic_maximum() {
+		let mut buf = Vec::new();
+		write_len(&mut buf, (MAX_QUIC_LEN + 1) as usize);
+	}
+
+	#[cfg(target_pointer_width = "64")]
+	#[test]
+	fn write_len_accepts_quic_maximum() {
+		let mut buf = Vec::new();
+		write_len(&mut buf, MAX_QUIC_LEN as usize);
+		assert_eq!(buf, vec![0xff; 8]);
+		let mut reader = BinReader::new(&buf);
+		assert_eq!(read_len(&mut reader), Ok(MAX_QUIC_LEN as usize));
 	}
 }
