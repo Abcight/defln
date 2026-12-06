@@ -57,6 +57,14 @@ pub enum BinError {
 		/// Unrecognized tag value.
 		tag: u32,
 	},
+	/// Encountered a value that violated type invariants (for example a `0` for
+	/// a `NonZero*` integer or `subsec_nanos >= 1_000_000_000` for `Duration`).
+	InvalidValue {
+		/// Target type name.
+		type_name: &'static str,
+		/// Static explanation of why the value is invalid.
+		detail: &'static str,
+	},
 	/// Encountered invalid UTF-8 bytes or a string length splitting a UTF-8 codepoint.
 	InvalidUtf8,
 	/// Encountered an overlong (non-canonical) QUIC varint length prefix.
@@ -103,6 +111,9 @@ impl fmt::Display for BinError {
 			}
 			Self::InvalidEnumTag { type_name, tag } => {
 				write!(f, "invalid enum tag {tag} for {type_name}")
+			}
+			Self::InvalidValue { type_name, detail } => {
+				write!(f, "invalid value for {type_name}: {detail}")
 			}
 			Self::InvalidUtf8 => write!(f, "invalid utf-8"),
 			Self::NonCanonicalLength(value) => {
@@ -158,6 +169,12 @@ pub trait BinSerialize {
 		self.serialize(buffer);
 	}
 
+	/// Convenience wrapper around [`crate::to_bytes`].
+	#[inline]
+	fn to_bytes(&self) -> Vec<u8> {
+		crate::to_bytes(self)
+	}
+
 	/// Returns the exact number of bytes [`Self::serialize`] will write.
 	fn serialized_len(&self) -> usize {
 		let mut buffer = Vec::new();
@@ -200,6 +217,15 @@ pub trait BinSerialize {
 		Self: Sized,
 	{
 		crate::from_bytes::<Self>(bytes)
+	}
+
+	/// Convenience wrapper around [`crate::from_bytes_prefix`].
+	#[inline]
+	fn from_bytes_prefix(bytes: &[u8]) -> BinResult<(Self::DeserTarget, usize)>
+	where
+		Self: Sized,
+	{
+		crate::from_bytes_prefix::<Self>(bytes)
 	}
 
 	/// Convenience wrapper around [`crate::from_bytes_par`].
@@ -420,6 +446,17 @@ pub fn from_bytes<T: BinSerialize>(bytes: &[u8]) -> BinResult<T::DeserTarget> {
 		return Err(BinError::TrailingBytes(reader.remaining()));
 	}
 	Ok(value)
+}
+
+/// Deserializes one `T` from the start of `bytes`, returning the decoded value
+/// and the number of bytes consumed. Trailing bytes are ignored.
+#[inline]
+pub fn from_bytes_prefix<T: BinSerialize>(
+	bytes: &[u8],
+) -> BinResult<(T::DeserTarget, usize)> {
+	let mut reader = BinReader::new(bytes);
+	let value = T::deserialize(&mut reader)?;
+	Ok((value, reader.position()))
 }
 
 /// Deserializes a complete `T` from `bytes` using parallel field decoding for

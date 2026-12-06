@@ -1,4 +1,4 @@
-use crate::{BinError, BinResult};
+use crate::{BinError, BinResult, BinSerialize};
 
 #[cold]
 #[inline(never)]
@@ -85,5 +85,22 @@ impl<'a> BinReader<'a> {
 	pub fn skip(&mut self, len: usize) -> BinResult<()> {
 		self.read_exact(len)?;
 		Ok(())
+	}
+
+	/// Deserializes one `T` from the current cursor position with type
+	/// inference.
+	///
+	/// For types where `DeserTarget != Self`, call [`BinSerialize::deserialize`]
+	/// directly.
+	#[inline]
+	pub fn read<T: BinSerialize<DeserTarget = T>>(&mut self) -> BinResult<T> {
+		T::deserialize(self)
+	}
+
+	/// Deserializes one `T` from the current cursor position using
+	/// [`BinSerialize::deserialize_par`] with type inference.
+	#[inline]
+	pub fn read_par<T: BinSerialize<DeserTarget = T>>(&mut self) -> BinResult<T> {
+		T::deserialize_par(self)
 	}
 }

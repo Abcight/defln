@@ -4,7 +4,7 @@
 //! # Quick Start
 //!
 //! ```
-//! use bin_serialize::{BinSerialize, from_bytes, to_bytes};
+//! use bin_serialize::{BinSerialize, from_bytes, from_bytes_prefix};
 //!
 //! #[derive(Debug, PartialEq, BinSerialize)]
 //! struct Packet {
@@ -19,25 +19,39 @@
 //!     flags: [true, false, true, false],
 //! };
 //!
-//! let bytes = to_bytes(&packet);
+//! let bytes = packet.to_bytes();
 //! assert_eq!(from_bytes::<Packet>(&bytes), Ok(packet));
 //!
 //! // Fixed-width fields are placed upfront so generated accessors read them
 //! // directly without decoding variable-width fields like `label`.
 //! assert_eq!(Packet::deserialize_flags(&bytes), Ok([true, false, true, false]));
+//!
+//! // Decode a value from a prefix when multiple values are concatenated.
+//! let mut stream = bytes.clone();
+//! 99u32.serialize(&mut stream);
+//! let (_, used) = from_bytes_prefix::<Packet>(&stream).unwrap();
+//! assert_eq!(from_bytes::<u32>(&stream[used..]), Ok(99));
 //! ```
+//!
+//! For manual [`BinSerialize`] implementations, [`BinReader::read`] and
+//! [`BinReader::read_par`] let you decode fields with type inference.
 //!
 //! # Wire Format
 //!
 //! The wire format is self-consistent and deterministic for any given schema.
 //!
-//! ## Primitives
+//! ## Primitives & Markers
 //!
+//! - `()`, `PhantomData<T>`: 0 bytes (`FIXED_WIDTH = Some(0)`). `PhantomData<T>`
+//!   imposes no `BinSerialize` bound on `T`.
 //! - `u8`, `u16`, `u32`, `u64`, `u128`, `i8`, `i16`, `i32`, `i64`, `i128`,
 //!   `f32`, `f64`: little-endian fixed width (`FIXED_WIDTH = Some(size_of::<T>())`).
 //! - `usize`, `isize`: fixed 8-byte little-endian `u64` / `i64`. Values that do
 //!   not fit in the target platform's pointer width return
 //!   [`BinError::LengthOverflow`].
+//! - `NonZeroU8`..`NonZeroU128`, `NonZeroUsize`, `NonZeroI8`..`NonZeroI128`,
+//!   `NonZeroIsize`: identical fixed-width layout to the underlying integer; a
+//!   decoded `0` returns [`BinError::InvalidValue`].
 //! - `bool`: 1 byte (`0` = `false`, `1` = `true`); any other byte returns
 //!   [`BinError::InvalidBool`].
 //! - `char`: 4-byte little-endian Unicode scalar value (`u32`); invalid scalar
@@ -58,16 +72,18 @@
 //!
 //! ## Strings & String Collections
 //!
-//! - `str`, `String`, `Cow<'static, str>`: QUIC byte length followed by UTF-8
-//!   bytes. Invalid UTF-8 returns [`BinError::InvalidUtf8`].
+//! - `str`, `String`, `Cow<'a, str>`, `Box<str>`, `Arc<str>`, `Rc<str>`: QUIC
+//!   byte length followed by UTF-8 bytes. Invalid UTF-8 returns
+//!   [`BinError::InvalidUtf8`]. `Cow<'a, str>` deserializes to
+//!   `Cow<'static, str>`.
 //! - `Vec<String>` and `[String]` ([`StringCollectionAlgorithm`]): **columnar
 //!   layout** — `[QUIC count] [QUIC len_0 .. QUIC len_{count-1}] [concatenated UTF-8 bytes]`.
 //!   The entire UTF-8 payload is validated in one pass, and per-element UTF-8
 //!   character boundaries are checked when slicing individual strings.
 //! - `[String; N]` ([`StringCollectionAlgorithm`]): same columnar layout
 //!   without the outer count — `[QUIC len_0 .. QUIC len_{N-1}] [concatenated UTF-8 bytes]`.
-//! - `Vec<Cow<'static, str>>` and `[Cow<'static, str>; N]` use standard
-//!   per-element encoding rather than [`StringCollectionAlgorithm`].
+//! - `Vec<Cow<'a, str>>` and `[Cow<'a, str>; N]` use standard per-element
+//!   encoding rather than [`StringCollectionAlgorithm`].
 //!
 //! ## Arrays, Sequences, Maps & Wrappers
 //!
@@ -81,14 +97,40 @@
 //!   by raw bytes.
 //! - `Vec<bool>`: uses [`FixedSequenceAlgorithm`] (1 byte per `bool`, **not**
 //!   bit-packed).
-//! - `Vec<T>`, `[T]`, `VecDeque<T>`, `LinkedList<T>`, `HashSet<T>`,
-//!   `BTreeSet<T>`: QUIC element count followed by elements.
-//! - `HashMap<K, V>`, `BTreeMap<K, V>`: QUIC entry count followed by
-//!   alternating `(key, value)` pairs.
+//! - `Vec<T>`, `[T]`, `Cow<'a, [T]>`, `Box<[T]>`, `Arc<[T]>`, `Rc<[T]>`:
+//!   delegates to `T::SequenceAlgorithm` (identical wire layout to `[T]`,
+//!   including [`ByteSequenceAlgorithm`] for `[u8]` and
+//!   [`StringCollectionAlgorithm`] for `[String]`).
+//! - `VecDeque<T>`, `LinkedList<T>`, `HashSet<T, S>`, `BTreeSet<T>`: QUIC
+//!   element count followed by elements (any `S: BuildHasher + Default`).
+//! - `HashMap<K, V, S>`, `BTreeMap<K, V>`: QUIC entry count followed by
+//!   alternating `(key, value)` pairs (any `S: BuildHasher + Default`).
 //! - `Option<T>`: 1-byte `bool` tag (`0` = `None`, `1` = `Some` followed by `T`).
-//! - `Box<T>`: transparent (identical wire layout to `T`, `FIXED_WIDTH = None`).
-//! - Tuples `(A,)` through `(A, B, C, D, E, F, G, H)`: elements concatenated in
-//!   order (`FIXED_WIDTH = None`).
+//! - `Result<T, E>`: 1-byte tag (`0` = `Ok` followed by `T`, `1` = `Err`
+//!   followed by `E`); any other byte returns [`BinError::InvalidEnumTag`].
+//! - `Box<T>`, `Arc<T>`, `Rc<T>`: transparent (identical wire layout to `T`,
+//!   `FIXED_WIDTH = None`).
+//! - Ranges: `RangeFull` (`FIXED_WIDTH = Some(0)`), `Range<T>` and
+//!   `RangeInclusive<T>` (`start` followed by `end`), `RangeFrom<T>` (`start`),
+//!   `RangeTo<T>` and `RangeToInclusive<T>` (`end`).
+//! - Tuples `(A,)` through `(A, B, C, D, E, F, G, H, I, J, K, L)` (1 to 12
+//!   elements): elements concatenated in order (`FIXED_WIDTH = None`).
+//!
+//! ## Time & Networking
+//!
+//! - `std::time::Duration`: fixed 12 bytes (`FIXED_WIDTH = Some(12)`) — 8-byte
+//!   little-endian `u64` seconds followed by 4-byte little-endian `u32`
+//!   subsecond nanoseconds. Nanoseconds `>= 1_000_000_000` return
+//!   [`BinError::InvalidValue`].
+//! - `std::net::Ipv4Addr`: fixed 4 raw octets (`FIXED_WIDTH = Some(4)`).
+//! - `std::net::Ipv6Addr`: fixed 16 raw octets (`FIXED_WIDTH = Some(16)`).
+//! - `std::net::IpAddr`: 1-byte tag (`0` = V4, `1` = V6) followed by the
+//!   address octets; any other tag returns [`BinError::InvalidEnumTag`].
+//! - `std::net::SocketAddrV4`: fixed 6 bytes (`Ipv4Addr` + 2-byte LE port).
+//! - `std::net::SocketAddrV6`: fixed 26 bytes (`Ipv6Addr` + 2-byte LE port +
+//!   4-byte LE `flowinfo` + 4-byte LE `scope_id`).
+//! - `std::net::SocketAddr`: 1-byte tag (`0` = V4, `1` = V6) followed by the
+//!   socket address; any other tag returns [`BinError::InvalidEnumTag`].
 //!
 //! ## Structs (`#[derive(BinSerialize)]`)
 //!
