@@ -24,7 +24,7 @@ impl Default for BigSkipped {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, BinSerialize)]
-#[bin_serialize(fixed)]
+#[bin_serialize(fixed, par)]
 struct FixedWithSkip {
 	id: u32,
 	#[bin_serialize(skip)]
@@ -35,7 +35,7 @@ struct FixedWithSkip {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, BinSerialize)]
-#[bin_serialize(fixed)]
+#[bin_serialize(fixed, par)]
 struct TupleFixedWithSkip(u32, #[bin_serialize(skip)] String, u16);
 
 #[derive(Debug, Clone, PartialEq, Eq, BinSerialize)]
@@ -130,6 +130,7 @@ fn fixed_struct_with_skip_round_trips_consistently() {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, BinSerialize)]
+#[bin_serialize(par)]
 struct ReorderedWithSkip {
 	name: String,
 	id: u32,
@@ -140,6 +141,7 @@ struct ReorderedWithSkip {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, BinSerialize)]
+#[bin_serialize(par)]
 struct TupleReorderedWithSkip(
 	String,
 	u32,

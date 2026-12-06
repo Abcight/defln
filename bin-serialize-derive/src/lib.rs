@@ -3,8 +3,8 @@ use std::collections::HashSet;
 use proc_macro::TokenStream;
 use quote::{ToTokens, format_ident, quote};
 use syn::{
-	Data, DeriveInput, Fields, GenericArgument, Meta, Path, PathArguments,
-	ReturnType, Type, TypeParamBound, parse_macro_input, spanned::Spanned,
+	Data, DeriveInput, Fields, GenericArgument, Meta, PathArguments, ReturnType,
+	Type, TypeParamBound, parse_macro_input, spanned::Spanned,
 };
 
 #[proc_macro_derive(BinSerialize, attributes(bin_serialize, debug_print))]
@@ -55,14 +55,25 @@ fn expand_bin_serialize(
 	input: &DeriveInput,
 ) -> syn::Result<proc_macro2::TokenStream> {
 	let ident = &input.ident;
-	let (debug_print, fixed) = type_options(input)?;
-	if fixed && !matches!(input.data, Data::Struct(_)) {
+	let options = serialize_type_options(input)?;
+	if options.fixed && !matches!(input.data, Data::Struct(_)) {
 		return Err(syn::Error::new_spanned(
 			input,
 			"#[bin_serialize(fixed)] only supports structs",
 		));
 	}
-	let generics = add_serialize_bounds(input)?;
+	if options.par && !matches!(input.data, Data::Struct(_)) {
+		return Err(syn::Error::new_spanned(
+			input,
+			"#[bin_serialize(par)] only supports structs",
+		));
+	}
+	let parallel_struct_enabled = options.par
+		&& match &input.data {
+			Data::Struct(data) => active_serialize_field_count(&data.fields)? >= 2,
+			Data::Enum(_) | Data::Union(_) => false,
+		};
+	let generics = add_serialize_bounds(input, &options, parallel_struct_enabled)?;
 	let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
 
 	let (
@@ -72,10 +83,13 @@ fn expand_bin_serialize(
 		deserialize_body,
 		deserialize_par_body,
 	) = match &input.data {
-		Data::Struct(data) => {
-			expand_struct_serialize(ident, &data.fields, debug_print)?
-		}
-		Data::Enum(data) => expand_enum_serialize(ident, data, debug_print)?,
+		Data::Struct(data) => expand_struct_serialize(
+			ident,
+			&data.fields,
+			options.debug_print,
+			parallel_struct_enabled,
+		)?,
+		Data::Enum(data) => expand_enum_serialize(ident, data, options.debug_print)?,
 		Data::Union(_) => {
 			return Err(syn::Error::new_spanned(
 				input,
@@ -83,21 +97,38 @@ fn expand_bin_serialize(
 			));
 		}
 	};
-	let general_serialize_body = if fixed {
+	let general_serialize_body = if options.fixed {
 		general_serialize_body
 	} else if let Data::Struct(data) = &input.data {
 		expand_reordered_struct_serialize(&data.fields)?
 	} else {
 		general_serialize_body
 	};
-	let deserialize_body = if fixed {
+	let deserialize_body = if options.fixed {
 		deserialize_body
 	} else if let Data::Struct(data) = &input.data {
-		expand_reordered_struct_deserialize(ident, &data.fields, debug_print)?
+		expand_reordered_struct_deserialize(
+			ident,
+			&data.fields,
+			options.debug_print,
+			false,
+		)?
 	} else {
 		deserialize_body
 	};
-	let serialized_len_at_body = if !fixed {
+	let deserialize_par_body = if options.fixed || parallel_struct_enabled {
+		deserialize_par_body
+	} else if let Data::Struct(data) = &input.data {
+		expand_reordered_struct_deserialize(
+			ident,
+			&data.fields,
+			options.debug_print,
+			true,
+		)?
+	} else {
+		deserialize_par_body
+	};
+	let serialized_len_at_body = if !options.fixed {
 		if let Data::Struct(data) = &input.data {
 			expand_reordered_struct_len_at(&data.fields)?
 		} else {
@@ -124,12 +155,12 @@ fn expand_bin_serialize(
 			::std::option::Option::None => panic!("fixed struct contains a variable-width field"),
 		}).expect("fixed binary size overflows usize"))*
 	};
-	let sequence_algorithm = if fixed {
+	let sequence_algorithm = if options.fixed {
 		quote! { ::bin_serialize::FixedSequenceAlgorithm }
 	} else {
 		quote! { ::bin_serialize::ScanningSequenceAlgorithm }
 	};
-	let (fixed_width, region_methods) = if fixed {
+	let (fixed_width, region_methods) = if options.fixed {
 		let fixed_serialize_body = expand_fixed_struct_serialize(&input.data)?;
 		let fixed_deserialize_body = expand_fixed_struct_deserialize(&input.data)?;
 		(
@@ -159,7 +190,7 @@ fn expand_bin_serialize(
 			},
 		)
 	};
-	let serialize_body = if fixed {
+	let serialize_body = if options.fixed {
 		quote! {
 			let start = buffer.len();
 			let size = #fixed_size;
@@ -171,15 +202,12 @@ fn expand_bin_serialize(
 	} else {
 		general_serialize_body
 	};
-	let accessors = match &input.data {
-		Data::Struct(data) => expand_field_accessors(&data.fields)?,
-		Data::Enum(_) | Data::Union(_) => quote! {},
-	};
+	let accessors_impl = expand_field_accessors_impl(input, &options, parallel_struct_enabled)?;
 	Ok(quote! {
 		#[allow(unused_variables, unused_mut)]
 		impl #impl_generics ::bin_serialize::BinSerialize for #ident #ty_generics #where_clause {
 			type DeserTarget = Self;
-			type ArrayAlgorithm<const N: usize> = ::bin_serialize::StandardArrayAlgorithm;
+			type ArrayAlgorithm<const __BIN_ARRAY_LEN: usize> = ::bin_serialize::StandardArrayAlgorithm;
 			type SequenceAlgorithm = #sequence_algorithm;
 			const FIXED_WIDTH: ::std::option::Option<usize> = #fixed_width;
 
@@ -200,22 +228,20 @@ fn expand_bin_serialize(
 
 			fn deserialize(
 				reader: &mut ::bin_serialize::BinReader<'_>
-			) -> ::bin_serialize::BinResult<Self::DeserTarget> {
+			) -> ::bin_serialize::BinResult<Self> {
 				#deserialize_body
 			}
 
 			fn deserialize_par(
 				reader: &mut ::bin_serialize::BinReader<'_>
-			) -> ::bin_serialize::BinResult<Self::DeserTarget> {
+			) -> ::bin_serialize::BinResult<Self> {
 				#deserialize_par_body
 			}
 
 			#region_methods
 		}
 
-		impl #impl_generics #ident #ty_generics #where_clause {
-			#accessors
-		}
+		#accessors_impl
 	})
 }
 
@@ -339,8 +365,29 @@ fn fixed_size_of(ty: &Type) -> proc_macro2::TokenStream {
 	}
 }
 
-fn expand_field_accessors(fields: &Fields) -> syn::Result<proc_macro2::TokenStream> {
-	let Fields::Named(fields) = fields else {
+fn effective_accessor_vis(
+	struct_vis: &syn::Visibility,
+	field_vis: &syn::Visibility,
+) -> syn::Visibility {
+	match (struct_vis, field_vis) {
+		(syn::Visibility::Inherited, _) | (_, syn::Visibility::Inherited) => {
+			syn::Visibility::Inherited
+		}
+		(_, syn::Visibility::Public(_)) => struct_vis.clone(),
+		(syn::Visibility::Public(_), _) => field_vis.clone(),
+		_ => field_vis.clone(),
+	}
+}
+
+fn expand_field_accessors_impl(
+	input: &DeriveInput,
+	options: &SerializeTypeOptions,
+	parallel_struct_enabled: bool,
+) -> syn::Result<proc_macro2::TokenStream> {
+	let Data::Struct(data) = &input.data else {
+		return Ok(quote! {});
+	};
+	let Fields::Named(fields) = &data.fields else {
 		return Ok(quote! {});
 	};
 
@@ -348,83 +395,156 @@ fn expand_field_accessors(fields: &Fields) -> syn::Result<proc_macro2::TokenStre
 	for field in &fields.named {
 		active_flags.push(!field_skip_serialize(field)?);
 	}
+	if !active_flags.iter().any(|&active| active) {
+		return Ok(quote! {});
+	}
+
+	let ident = &input.ident;
+	let type_params = type_param_names(&input.generics);
+	let existing_where = existing_where_keys(&input.generics);
 
 	let mut accessors = Vec::new();
 	for (index, field) in fields.named.iter().enumerate() {
 		if !active_flags[index] {
 			continue;
 		}
-		let vis = &field.vis;
+		let vis = effective_accessor_vis(&input.vis, &field.vis);
 		let name = field.ident.as_ref().expect("named field");
-		let method = format_ident!("deserialize_{name}");
+		let raw_name = name.to_string();
+		let clean_name = raw_name.strip_prefix("r#").unwrap_or(&raw_name);
+		let method = format_ident!("deserialize_{clean_name}", span = name.span());
 		let ty = &field.ty;
-		let target_fixed = field_is_fixed(ty);
-		let fixed_preceding = fields
-			.named
-			.iter()
-			.enumerate()
-			.take(index)
-			.filter(|(i, _)| active_flags[*i])
-			.map(|(_, field)| {
-				let preceding_ty = &field.ty;
-				let preceding_fixed = field_is_fixed(preceding_ty);
+
+		if options.fixed {
+			let preceding_fields = fields
+				.named
+				.iter()
+				.enumerate()
+				.take(index)
+				.filter(|(i, _)| active_flags[*i])
+				.map(|(_, f)| f)
+				.collect::<Vec<_>>();
+			let fixed_preceding = preceding_fields.iter().map(|f| {
+				let preceding_ty = &f.ty;
 				quote! {
-					if #preceding_fixed {
-						cursor += <#preceding_ty as ::bin_serialize::BinSerialize>::serialized_len_at(bytes, cursor)?;
-					}
+					cursor += <#preceding_ty as ::bin_serialize::BinSerialize>::serialized_len_at(bytes, cursor)?;
 				}
 			});
-		let all_fixed = fields
-			.named
-			.iter()
-			.enumerate()
-			.filter(|(i, _)| active_flags[*i])
-			.map(|(_, field)| {
-				let preceding_ty = &field.ty;
-				let preceding_fixed = field_is_fixed(preceding_ty);
-				quote! {
-					if #preceding_fixed {
-						cursor += <#preceding_ty as ::bin_serialize::BinSerialize>::serialized_len_at(bytes, cursor)?;
-					}
+			let method_where = if options.custom_bounds.is_none() && !type_params.is_empty() {
+				let mut targets = Vec::new();
+				for preceding in &preceding_fields {
+					collect_bound_targets(&preceding.ty, &type_params, &mut targets);
 				}
-			});
-		let variable_preceding = fields
-			.named
-			.iter()
-			.enumerate()
-			.take(index)
-			.filter(|(i, _)| active_flags[*i])
-			.map(|(_, field)| {
-				let preceding_ty = &field.ty;
-				let preceding_fixed = field_is_fixed(preceding_ty);
-				quote! {
-					if !#preceding_fixed {
-						cursor += <#preceding_ty as ::bin_serialize::BinSerialize>::serialized_len_at(bytes, cursor)?;
-					}
+				collect_bound_targets(ty, &type_params, &mut targets);
+				let mut seen = existing_where.clone();
+				let mut predicates = syn::punctuated::Punctuated::<syn::WherePredicate, syn::Token![,]>::new();
+				for target in targets {
+					let predicate: syn::WherePredicate = syn::parse_quote! {
+						#target: ::bin_serialize::BinSerialize<DeserTarget = #target>
+					};
+					push_unique_predicate(&mut predicates, &mut seen, predicate);
 				}
-			});
-		accessors.push(quote! {
-			#[allow(dead_code, unused_mut)]
-			#vis fn #method(bytes: &[u8]) -> ::bin_serialize::BinResult<#ty> {
-				let mut cursor = 0usize;
-				if #target_fixed {
-					#(#fixed_preceding)*
+				if predicates.is_empty() {
+					quote! {}
 				} else {
-					#(#all_fixed)*
-					#(#variable_preceding)*
+					quote! { where #predicates }
 				}
-				let mut reader = ::bin_serialize::BinReader::new(bytes);
-				reader.skip(cursor)?;
-				<#ty as ::bin_serialize::BinSerialize>::deserialize(&mut reader)
-			}
-		});
+			} else {
+				quote! {}
+			};
+			accessors.push(quote! {
+				#[allow(dead_code, unused_mut, non_snake_case)]
+				#vis fn #method(bytes: &[u8]) -> ::bin_serialize::BinResult<#ty>
+				#method_where
+				{
+					let mut cursor = 0usize;
+					#(#fixed_preceding)*
+					let mut reader = ::bin_serialize::BinReader::new(bytes);
+					reader.skip(cursor)?;
+					<#ty as ::bin_serialize::BinSerialize>::deserialize(&mut reader)
+				}
+			});
+		} else {
+			let target_fixed = field_is_fixed(ty);
+			let fixed_preceding = fields
+				.named
+				.iter()
+				.enumerate()
+				.take(index)
+				.filter(|(i, _)| active_flags[*i])
+				.map(|(_, field)| {
+					let preceding_ty = &field.ty;
+					let preceding_fixed = field_is_fixed(preceding_ty);
+					quote! {
+						if #preceding_fixed {
+							cursor += <#preceding_ty as ::bin_serialize::BinSerialize>::serialized_len_at(bytes, cursor)?;
+						}
+					}
+				});
+			let all_fixed = fields
+				.named
+				.iter()
+				.enumerate()
+				.filter(|(i, _)| active_flags[*i])
+				.map(|(_, field)| {
+					let preceding_ty = &field.ty;
+					let preceding_fixed = field_is_fixed(preceding_ty);
+					quote! {
+						if #preceding_fixed {
+							cursor += <#preceding_ty as ::bin_serialize::BinSerialize>::serialized_len_at(bytes, cursor)?;
+						}
+					}
+				});
+			let variable_preceding = fields
+				.named
+				.iter()
+				.enumerate()
+				.take(index)
+				.filter(|(i, _)| active_flags[*i])
+				.map(|(_, field)| {
+					let preceding_ty = &field.ty;
+					let preceding_fixed = field_is_fixed(preceding_ty);
+					quote! {
+						if !#preceding_fixed {
+							cursor += <#preceding_ty as ::bin_serialize::BinSerialize>::serialized_len_at(bytes, cursor)?;
+						}
+					}
+				});
+			accessors.push(quote! {
+				#[allow(dead_code, unused_mut, non_snake_case)]
+				#vis fn #method(bytes: &[u8]) -> ::bin_serialize::BinResult<#ty> {
+					let mut cursor = 0usize;
+					if #target_fixed {
+						#(#fixed_preceding)*
+					} else {
+						#(#all_fixed)*
+						#(#variable_preceding)*
+					}
+					let mut reader = ::bin_serialize::BinReader::new(bytes);
+					reader.skip(cursor)?;
+					<#ty as ::bin_serialize::BinSerialize>::deserialize(&mut reader)
+				}
+			});
+		}
 	}
-	Ok(quote! { #(#accessors)* })
+
+	let accessor_generics = if options.fixed && options.custom_bounds.is_none() {
+		input.generics.clone()
+	} else {
+		add_accessor_bounds(input, options, parallel_struct_enabled)?
+	};
+	let (impl_generics, ty_generics, where_clause) = accessor_generics.split_for_impl();
+	Ok(quote! {
+		impl #impl_generics #ident #ty_generics #where_clause {
+			#(#accessors)*
+		}
+	})
 }
 
 fn expand_bin_reflect(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
 	let ident = &input.ident;
-	let generics = add_reflect_bounds(input)?;
+	let options = reflect_type_options(input)?;
+	let generics = add_reflect_bounds(input, &options)?;
 	let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
 
 	let (
@@ -653,11 +773,11 @@ fn expand_enum_reflect(
 					.collect::<Vec<_>>();
 
 				active_variant_arms.push(quote! {
-					Self::#variant_ident { .. } => ::std::option::Option::Some(#index)
+					#ident::#variant_ident { .. } => ::std::option::Option::Some(#index)
 				});
 				get_arms.push(quote! {
 					#index => match self {
-						Self::#variant_ident { #(#field_idents: #bindings),* } => {
+						#ident::#variant_ident { #(#field_idents: #bindings),* } => {
 							#(::bin_serialize::BinSerialize::serialize(#bindings, buffer);)*
 							::std::result::Result::Ok(())
 						}
@@ -679,7 +799,7 @@ fn expand_enum_reflect(
 								),
 							);
 						}
-						*self = Self::#variant_ident { #(#field_idents: #bindings),* };
+						*self = #ident::#variant_ident { #(#field_idents: #bindings),* };
 						::std::result::Result::Ok(())
 					}
 				});
@@ -700,11 +820,11 @@ fn expand_enum_reflect(
 					.collect::<Vec<_>>();
 
 				active_variant_arms.push(quote! {
-					Self::#variant_ident(..) => ::std::option::Option::Some(#index)
+					#ident::#variant_ident(..) => ::std::option::Option::Some(#index)
 				});
 				get_arms.push(quote! {
 					#index => match self {
-						Self::#variant_ident(#(#bindings),*) => {
+						#ident::#variant_ident(#(#bindings),*) => {
 							#(::bin_serialize::BinSerialize::serialize(#bindings, buffer);)*
 							::std::result::Result::Ok(())
 						}
@@ -726,18 +846,18 @@ fn expand_enum_reflect(
 								),
 							);
 						}
-						*self = Self::#variant_ident(#(#bindings),*);
+						*self = #ident::#variant_ident(#(#bindings),*);
 						::std::result::Result::Ok(())
 					}
 				});
 			}
 			Fields::Unit => {
 				active_variant_arms.push(quote! {
-					Self::#variant_ident => ::std::option::Option::Some(#index)
+					#ident::#variant_ident => ::std::option::Option::Some(#index)
 				});
 				get_arms.push(quote! {
 					#index => match self {
-						Self::#variant_ident => ::std::result::Result::Ok(()),
+						#ident::#variant_ident => ::std::result::Result::Ok(()),
 						_ => ::std::result::Result::Err(
 							::bin_serialize::BinReflectError::InactiveVariant { index: #index },
 						),
@@ -746,7 +866,7 @@ fn expand_enum_reflect(
 				set_arms.push(quote! {
 					#index => {
 						if data.is_empty() {
-							*self = Self::#variant_ident;
+							*self = #ident::#variant_ident;
 							::std::result::Result::Ok(())
 						} else {
 							::std::result::Result::Err(
@@ -962,6 +1082,7 @@ fn expand_reordered_struct_deserialize(
 	type_ident: &syn::Ident,
 	fields: &Fields,
 	debug_print: bool,
+	use_par: bool,
 ) -> syn::Result<proc_macro2::TokenStream> {
 	match fields {
 		Fields::Named(fields) => {
@@ -983,12 +1104,21 @@ fn expand_reordered_struct_deserialize(
 				let ty = &field.ty;
 				let fixed = field_is_fixed(ty);
 				let field_name = name.to_string();
-				let decode = deserialize_value(
-					type_ident,
-					quote! { #field_name },
-					ty,
-					debug_print,
-				);
+				let decode = if use_par {
+					deserialize_value_par(
+						type_ident,
+						quote! { #field_name },
+						ty,
+						debug_print,
+					)
+				} else {
+					deserialize_value(
+						type_ident,
+						quote! { #field_name },
+						ty,
+						debug_print,
+					)
+				};
 				slots.push(quote! {
 					let mut #slot: ::std::option::Option<#ty> = ::std::option::Option::None;
 				});
@@ -1031,12 +1161,21 @@ fn expand_reordered_struct_deserialize(
 				let ty = &field.ty;
 				let fixed = field_is_fixed(ty);
 				let field_name = index.to_string();
-				let decode = deserialize_value(
-					type_ident,
-					quote! { #field_name },
-					ty,
-					debug_print,
-				);
+				let decode = if use_par {
+					deserialize_value_par(
+						type_ident,
+						quote! { #field_name },
+						ty,
+						debug_print,
+					)
+				} else {
+					deserialize_value(
+						type_ident,
+						quote! { #field_name },
+						ty,
+						debug_print,
+					)
+				};
 				slots.push(quote! {
 					let mut #slot: ::std::option::Option<#ty> = ::std::option::Option::None;
 				});
@@ -1130,6 +1269,7 @@ fn expand_struct_serialize(
 	type_ident: &syn::Ident,
 	fields: &Fields,
 	debug_print: bool,
+	parallel_struct_enabled: bool,
 ) -> syn::Result<SerializeExpansion> {
 	match fields {
 		Fields::Named(fields) => {
@@ -1192,34 +1332,54 @@ fn expand_struct_serialize(
 				})
 				.collect::<Vec<_>>();
 
-			let par_fields = fields
-				.named
-				.iter()
-				.enumerate()
-				.filter(|(i, _)| !skipped[*i])
-				.map(|(_, field)| {
-					let name = field.ident.as_ref().expect("named field");
-					(name.to_string(), &field.ty)
-				})
-				.collect::<Vec<_>>();
-			let deserialize_par = parallel_struct_deserialize(
-				type_ident,
-				par_fields,
-				|values| {
-					let mut values = values.into_iter();
-					let inits = fields.named.iter().enumerate().map(|(i, field)| {
+			let deserialize_par = if parallel_struct_enabled {
+				let par_fields = fields
+					.named
+					.iter()
+					.enumerate()
+					.filter(|(i, _)| !skipped[*i])
+					.map(|(_, field)| {
 						let name = field.ident.as_ref().expect("named field");
-						if skipped[i] {
-							quote! { #name: ::std::default::Default::default() }
-						} else {
-							let val = values.next().expect("decoded field value");
-							quote! { #name: #val }
-						}
-					});
-					quote! { ::std::result::Result::Ok(Self { #(#inits,)* }) }
-				},
-				debug_print,
-			);
+						(name.to_string(), &field.ty)
+					})
+					.collect::<Vec<_>>();
+				parallel_struct_deserialize(
+					type_ident,
+					par_fields,
+					|values| {
+						let mut values = values.into_iter();
+						let inits = fields.named.iter().enumerate().map(|(i, field)| {
+							let name = field.ident.as_ref().expect("named field");
+							if skipped[i] {
+								quote! { #name: ::std::default::Default::default() }
+							} else {
+								let val = values.next().expect("decoded field value");
+								quote! { #name: #val }
+							}
+						});
+						quote! { ::std::result::Result::Ok(Self { #(#inits,)* }) }
+					},
+					debug_print,
+				)
+			} else {
+				let deserialize_par_fields = fields.named.iter().enumerate().map(|(i, field)| {
+					let name = field.ident.as_ref().expect("named field");
+					if skipped[i] {
+						quote! { #name: ::std::default::Default::default() }
+					} else {
+						let field_name = name.to_string();
+						let ty = &field.ty;
+						let value = deserialize_value_par(
+							type_ident,
+							quote! { #field_name },
+							ty,
+							debug_print,
+						);
+						quote! { #name: #value }
+					}
+				});
+				quote! { ::std::result::Result::Ok(Self { #(#deserialize_par_fields,)* }) }
+			};
 			Ok((
 				quote! { #(#serialize_fields)* },
 				quote! { 0usize #(#len_fields)* },
@@ -1296,29 +1456,48 @@ fn expand_struct_serialize(
 				})
 				.collect::<Vec<_>>();
 
-			let par_fields = fields
-				.unnamed
-				.iter()
-				.enumerate()
-				.filter(|(i, _)| !skipped[*i])
-				.map(|(index, field)| (index.to_string(), &field.ty))
-				.collect::<Vec<_>>();
-			let deserialize_par = parallel_struct_deserialize(
-				type_ident,
-				par_fields,
-				|values| {
-					let mut values = values.into_iter();
-					let inits = fields.unnamed.iter().enumerate().map(|(i, _)| {
-						if skipped[i] {
+			let deserialize_par = if parallel_struct_enabled {
+				let par_fields = fields
+					.unnamed
+					.iter()
+					.enumerate()
+					.filter(|(i, _)| !skipped[*i])
+					.map(|(index, field)| (index.to_string(), &field.ty))
+					.collect::<Vec<_>>();
+				parallel_struct_deserialize(
+					type_ident,
+					par_fields,
+					|values| {
+						let mut values = values.into_iter();
+						let inits = fields.unnamed.iter().enumerate().map(|(i, _)| {
+							if skipped[i] {
+								quote! { ::std::default::Default::default() }
+							} else {
+								values.next().expect("decoded field value")
+							}
+						});
+						quote! { ::std::result::Result::Ok(Self(#(#inits,)*)) }
+					},
+					debug_print,
+				)
+			} else {
+				let deserialize_par_fields =
+					fields.unnamed.iter().enumerate().map(|(index, field)| {
+						if skipped[index] {
 							quote! { ::std::default::Default::default() }
 						} else {
-							values.next().expect("decoded field value")
+							let field_name = index.to_string();
+							let ty = &field.ty;
+							deserialize_value_par(
+								type_ident,
+								quote! { #field_name },
+								ty,
+								debug_print,
+							)
 						}
 					});
-					quote! { ::std::result::Result::Ok(Self(#(#inits,)*)) }
-				},
-				debug_print,
-			);
+				quote! { ::std::result::Result::Ok(Self(#(#deserialize_par_fields,)*)) }
+			};
 			Ok((
 				quote! { #(#serialize_fields)* },
 				quote! { 0usize #(#len_fields)* },
@@ -1430,13 +1609,13 @@ fn expand_enum_serialize(
 				});
 
 				serialize_arms.push(quote! {
-					Self::#variant_ident { #(#names: #bindings,)* } => {
+					#type_ident::#variant_ident { #(#names: #bindings,)* } => {
 						::bin_serialize::BinSerialize::serialize(&#tag, buffer);
 						#(#serialize_fields)*
 					}
 				});
 				len_arms.push(quote! {
-					Self::#variant_ident { #(#names: #bindings,)* } => {
+					#type_ident::#variant_ident { #(#names: #bindings,)* } => {
 						::bin_serialize::BinSerialize::serialized_len(&#tag) #(#len_fields)*
 					}
 				});
@@ -1449,10 +1628,10 @@ fn expand_enum_serialize(
 					}
 				});
 				deserialize_arms.push(quote! {
-					#tag => ::std::result::Result::Ok(Self::#variant_ident { #(#deserialize_fields,)* })
+					#tag => ::std::result::Result::Ok(#type_ident::#variant_ident { #(#deserialize_fields,)* })
 				});
 				deserialize_par_arms.push(quote! {
-					#tag => ::std::result::Result::Ok(Self::#variant_ident { #(#deserialize_par_fields,)* })
+					#tag => ::std::result::Result::Ok(#type_ident::#variant_ident { #(#deserialize_par_fields,)* })
 				});
 			}
 			Fields::Unnamed(fields) => {
@@ -1507,13 +1686,13 @@ fn expand_enum_serialize(
 					});
 
 				serialize_arms.push(quote! {
-					Self::#variant_ident(#(#bindings,)*) => {
+					#type_ident::#variant_ident(#(#bindings,)*) => {
 						::bin_serialize::BinSerialize::serialize(&#tag, buffer);
 						#(#serialize_fields)*
 					}
 				});
 				len_arms.push(quote! {
-					Self::#variant_ident(#(#bindings,)*) => {
+					#type_ident::#variant_ident(#(#bindings,)*) => {
 						::bin_serialize::BinSerialize::serialized_len(&#tag) #(#len_fields)*
 					}
 				});
@@ -1526,29 +1705,29 @@ fn expand_enum_serialize(
 					}
 				});
 				deserialize_arms.push(quote! {
-					#tag => ::std::result::Result::Ok(Self::#variant_ident(#(#deserialize_fields,)*))
+					#tag => ::std::result::Result::Ok(#type_ident::#variant_ident(#(#deserialize_fields,)*))
 				});
 				deserialize_par_arms.push(quote! {
-					#tag => ::std::result::Result::Ok(Self::#variant_ident(#(#deserialize_par_fields,)*))
+					#tag => ::std::result::Result::Ok(#type_ident::#variant_ident(#(#deserialize_par_fields,)*))
 				});
 			}
 			Fields::Unit => {
 				serialize_arms.push(quote! {
-					Self::#variant_ident => {
+					#type_ident::#variant_ident => {
 						::bin_serialize::BinSerialize::serialize(&#tag, buffer);
 					}
 				});
 				len_arms.push(quote! {
-					Self::#variant_ident => ::bin_serialize::BinSerialize::serialized_len(&#tag)
+					#type_ident::#variant_ident => ::bin_serialize::BinSerialize::serialized_len(&#tag)
 				});
 				len_at_arms.push(quote! {
 					#tag => <u32 as ::bin_serialize::BinSerialize>::serialized_len_at(bytes, offset)
 				});
 				deserialize_arms.push(quote! {
-					#tag => ::std::result::Result::Ok(Self::#variant_ident)
+					#tag => ::std::result::Result::Ok(#type_ident::#variant_ident)
 				});
 				deserialize_par_arms.push(quote! {
-					#tag => ::std::result::Result::Ok(Self::#variant_ident)
+					#tag => ::std::result::Result::Ok(#type_ident::#variant_ident)
 				});
 			}
 		}
@@ -1765,12 +1944,12 @@ fn deserialize_slice_value(
 ) -> proc_macro2::TokenStream {
 	if !debug_print {
 		return quote! {
-			<#ty as ::bin_serialize::BinSerialize>::deserialize(&mut #reader)?
+			<#ty as ::bin_serialize::BinSerialize>::deserialize_par(&mut #reader)?
 		};
 	}
 	quote! {{
 		let started = ::std::time::Instant::now();
-		let value = <#ty as ::bin_serialize::BinSerialize>::deserialize(&mut #reader)?;
+		let value = <#ty as ::bin_serialize::BinSerialize>::deserialize_par(&mut #reader)?;
 		::std::eprintln!(
 			"[bin_serialize] {}::{} deserialized in {:?}",
 			::std::stringify!(#type_ident),
@@ -1781,15 +1960,48 @@ fn deserialize_slice_value(
 	}}
 }
 
-fn type_options(input: &DeriveInput) -> syn::Result<(bool, bool)> {
-	let mut debug_print = false;
-	let mut fixed = false;
+struct SerializeTypeOptions {
+	debug_print: bool,
+	fixed: bool,
+	par: bool,
+	custom_bounds: Option<Vec<syn::WherePredicate>>,
+}
+
+struct ReflectTypeOptions {
+	custom_bounds: Option<Vec<syn::WherePredicate>>,
+}
+
+struct VersionedTypeOptions {
+	latest: Type,
+	custom_bounds: Option<Vec<syn::WherePredicate>>,
+}
+
+fn parse_where_predicates_lit(lit: &syn::LitStr) -> syn::Result<Vec<syn::WherePredicate>> {
+	let text = lit.value();
+	if text.trim().is_empty() {
+		return Ok(Vec::new());
+	}
+	let parsed = syn::parse::Parser::parse_str(
+		syn::punctuated::Punctuated::<syn::WherePredicate, syn::Token![,]>::parse_terminated,
+		&text,
+	)
+	.map_err(|err| syn::Error::new(lit.span(), format!("invalid bound predicate: {err}")))?;
+	Ok(parsed.into_iter().collect())
+}
+
+fn serialize_type_options(input: &DeriveInput) -> syn::Result<SerializeTypeOptions> {
+	let mut options = SerializeTypeOptions {
+		debug_print: false,
+		fixed: false,
+		par: false,
+		custom_bounds: None,
+	};
 	for attr in &input.attrs {
 		if attr.path().is_ident("debug_print") {
 			if !matches!(attr.meta, Meta::Path(_)) {
 				return Err(syn::Error::new_spanned(attr, "expected #[debug_print]"));
 			}
-			debug_print = true;
+			options.debug_print = true;
 			continue;
 		}
 		if !attr.path().is_ident("bin_serialize") {
@@ -1798,7 +2010,7 @@ fn type_options(input: &DeriveInput) -> syn::Result<(bool, bool)> {
 		let Meta::List(list) = &attr.meta else {
 			return Err(syn::Error::new_spanned(
 				attr,
-				"expected #[bin_serialize(debug_print)] or #[bin_serialize(fixed)]",
+				r#"expected #[bin_serialize(debug_print | fixed | par | bound = "...")]"#,
 			));
 		};
 		let mut found_in_attr = false;
@@ -1809,7 +2021,7 @@ fn type_options(input: &DeriveInput) -> syn::Result<(bool, bool)> {
 				{
 					return Err(meta.error("expected #[bin_serialize(debug_print)]"));
 				}
-				debug_print = true;
+				options.debug_print = true;
 				found_in_attr = true;
 				Ok(())
 			} else if meta.path.is_ident("fixed") {
@@ -1818,7 +2030,23 @@ fn type_options(input: &DeriveInput) -> syn::Result<(bool, bool)> {
 				{
 					return Err(meta.error("expected #[bin_serialize(fixed)]"));
 				}
-				fixed = true;
+				options.fixed = true;
+				found_in_attr = true;
+				Ok(())
+			} else if meta.path.is_ident("par") {
+				if meta.input.peek(syn::Token![=])
+					|| meta.input.peek(syn::token::Paren)
+				{
+					return Err(meta.error("expected #[bin_serialize(par)]"));
+				}
+				options.par = true;
+				found_in_attr = true;
+				Ok(())
+			} else if meta.path.is_ident("bound") {
+				let value = meta.value()?;
+				let lit: syn::LitStr = value.parse()?;
+				let preds = parse_where_predicates_lit(&lit)?;
+				options.custom_bounds.get_or_insert_with(Vec::new).extend(preds);
 				found_in_attr = true;
 				Ok(())
 			} else {
@@ -1828,18 +2056,56 @@ fn type_options(input: &DeriveInput) -> syn::Result<(bool, bool)> {
 		if !found_in_attr {
 			return Err(syn::Error::new_spanned(
 				attr,
-				"expected #[bin_serialize(debug_print)] or #[bin_serialize(fixed)]",
+				r#"expected #[bin_serialize(debug_print | fixed | par | bound = "...")]"#,
 			));
 		}
 	}
-	Ok((debug_print, fixed))
+	Ok(options)
+}
+
+fn reflect_type_options(input: &DeriveInput) -> syn::Result<ReflectTypeOptions> {
+	let mut options = ReflectTypeOptions {
+		custom_bounds: None,
+	};
+	for attr in &input.attrs {
+		if !attr.path().is_ident("bin_reflect") {
+			continue;
+		}
+		let Meta::List(list) = &attr.meta else {
+			return Err(syn::Error::new_spanned(
+				attr,
+				r#"expected #[bin_reflect(bound = "...")]"#,
+			));
+		};
+		let mut found_in_attr = false;
+		list.parse_nested_meta(|meta| {
+			if meta.path.is_ident("bound") {
+				let value = meta.value()?;
+				let lit: syn::LitStr = value.parse()?;
+				let preds = parse_where_predicates_lit(&lit)?;
+				options.custom_bounds.get_or_insert_with(Vec::new).extend(preds);
+				found_in_attr = true;
+				Ok(())
+			} else {
+				Err(meta.error("unsupported bin_reflect attribute"))
+			}
+		})?;
+		if !found_in_attr {
+			return Err(syn::Error::new_spanned(
+				attr,
+				r#"expected #[bin_reflect(bound = "...")]"#,
+			));
+		}
+	}
+	Ok(options)
 }
 
 fn expand_bin_versioned(
 	input: &DeriveInput,
 ) -> syn::Result<proc_macro2::TokenStream> {
 	let ident = &input.ident;
-	let latest_ty = parse_latest_type(input)?;
+	let options = parse_versioned_options(input)?;
+	let latest_ty = &options.latest;
 	let data = match &input.data {
 		Data::Enum(data) => data,
 		_ => {
@@ -1850,7 +2116,7 @@ fn expand_bin_versioned(
 		}
 	};
 
-	let generics = add_version_bounds(input, data)?;
+	let generics = add_version_bounds(input, data, &options)?;
 	let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
 	if data.variants.is_empty() {
 		return Err(syn::Error::new_spanned(
@@ -1877,7 +2143,7 @@ fn expand_bin_versioned(
 		}
 
 		arms.push(quote! {
-			Self::#variant_ident(#bindings) => {
+			#ident::#variant_ident(#bindings) => {
 				#(#migration_steps)*
 				value
 			}
@@ -1888,13 +2154,23 @@ fn expand_bin_versioned(
 		impl #impl_generics ::bin_serialize::BinVersioned for #ident #ty_generics #where_clause {
 			type Latest = #latest_ty;
 
-			fn latest(self) -> Self::Latest {
+			fn latest(self) -> <Self as ::bin_serialize::BinVersioned>::Latest {
 				match self {
 					#(#arms,)*
 				}
 			}
 		}
 	})
+}
+
+fn active_serialize_field_count(fields: &Fields) -> syn::Result<usize> {
+	let mut count = 0usize;
+	for field in fields {
+		if !field_skip_serialize(field)? {
+			count += 1;
+		}
+	}
+	Ok(count)
 }
 
 fn type_param_names(generics: &syn::Generics) -> HashSet<String> {
@@ -1904,15 +2180,187 @@ fn type_param_names(generics: &syn::Generics) -> HashSet<String> {
 		.collect()
 }
 
-fn should_bound_type(
-	ty: &Type,
-	type_params: &HashSet<String>,
-	self_ident: &syn::Ident,
-) -> bool {
-	if type_params.is_empty() {
-		return false;
+fn existing_where_keys(generics: &syn::Generics) -> HashSet<String> {
+	generics
+		.where_clause
+		.iter()
+		.flat_map(|clause| clause.predicates.iter())
+		.map(|pred| pred.to_token_stream().to_string())
+		.collect()
+}
+
+fn push_unique_predicate(
+	predicates: &mut syn::punctuated::Punctuated<syn::WherePredicate, syn::Token![,]>,
+	seen: &mut HashSet<String>,
+	predicate: syn::WherePredicate,
+) {
+	let key = predicate.to_token_stream().to_string();
+	if seen.insert(key) {
+		predicates.push(predicate);
 	}
-	type_mentions_param(ty, type_params) && !type_mentions_self(ty, self_ident)
+}
+
+fn apply_custom_bounds(
+	mut generics: syn::Generics,
+	custom_bounds: &[syn::WherePredicate],
+) -> syn::Generics {
+	if custom_bounds.is_empty() {
+		return generics;
+	}
+	let mut seen = existing_where_keys(&generics);
+	let predicates = &mut generics.make_where_clause().predicates;
+	for predicate in custom_bounds {
+		push_unique_predicate(predicates, &mut seen, predicate.clone());
+	}
+	generics
+}
+
+fn collect_bound_targets(ty: &Type, params: &HashSet<String>, out: &mut Vec<Type>) {
+	match ty {
+		Type::Path(type_path) => {
+			if type_path.qself.is_some() {
+				if type_mentions_param(ty, params) && !type_contains_self_keyword(ty) {
+					out.push(ty.clone());
+				}
+				return;
+			}
+			if type_path.path.leading_colon.is_none()
+				&& let Some(first) = type_path.path.segments.first()
+				&& params.contains(&first.ident.to_string())
+			{
+				if !type_contains_self_keyword(ty) {
+					out.push(ty.clone());
+				}
+				return;
+			}
+			for segment in &type_path.path.segments {
+				collect_path_arg_targets(&segment.arguments, params, out);
+			}
+		}
+		Type::Array(array) => collect_bound_targets(&array.elem, params, out),
+		Type::Group(group) => collect_bound_targets(&group.elem, params, out),
+		Type::Paren(paren) => collect_bound_targets(&paren.elem, params, out),
+		Type::Ptr(ptr) => collect_bound_targets(&ptr.elem, params, out),
+		Type::Reference(reference) => collect_bound_targets(&reference.elem, params, out),
+		Type::Slice(slice) => collect_bound_targets(&slice.elem, params, out),
+		Type::Tuple(tuple) => {
+			for elem in &tuple.elems {
+				collect_bound_targets(elem, params, out);
+			}
+		}
+		Type::BareFn(bare_fn) => {
+			for arg in &bare_fn.inputs {
+				collect_bound_targets(&arg.ty, params, out);
+			}
+			if let ReturnType::Type(_, ret_ty) = &bare_fn.output {
+				collect_bound_targets(ret_ty, params, out);
+			}
+		}
+		Type::TraitObject(trait_obj) => {
+			for bound in &trait_obj.bounds {
+				collect_param_bound_targets(bound, params, out);
+			}
+		}
+		Type::ImplTrait(impl_trait) => {
+			for bound in &impl_trait.bounds {
+				collect_param_bound_targets(bound, params, out);
+			}
+		}
+		_ => {}
+	}
+}
+
+fn collect_path_arg_targets(
+	args: &PathArguments,
+	params: &HashSet<String>,
+	out: &mut Vec<Type>,
+) {
+	match args {
+		PathArguments::None => {}
+		PathArguments::AngleBracketed(angle) => {
+			for arg in &angle.args {
+				match arg {
+					GenericArgument::Type(ty) => collect_bound_targets(ty, params, out),
+					GenericArgument::AssocType(assoc) => {
+						collect_bound_targets(&assoc.ty, params, out);
+						if let Some(generics) = &assoc.generics {
+							for inner in &generics.args {
+								if let GenericArgument::Type(ty) = inner {
+									collect_bound_targets(ty, params, out);
+								}
+							}
+						}
+					}
+					GenericArgument::Constraint(constraint) => {
+						for bound in &constraint.bounds {
+							collect_param_bound_targets(bound, params, out);
+						}
+					}
+					_ => {}
+				}
+			}
+		}
+		PathArguments::Parenthesized(paren) => {
+			for ty in &paren.inputs {
+				collect_bound_targets(ty, params, out);
+			}
+			if let ReturnType::Type(_, ret_ty) = &paren.output {
+				collect_bound_targets(ret_ty, params, out);
+			}
+		}
+	}
+}
+
+fn collect_param_bound_targets(
+	bound: &TypeParamBound,
+	params: &HashSet<String>,
+	out: &mut Vec<Type>,
+) {
+	if let TypeParamBound::Trait(trait_bound) = bound {
+		for segment in &trait_bound.path.segments {
+			collect_path_arg_targets(&segment.arguments, params, out);
+		}
+	}
+}
+
+/// Collects `Default` bound targets for `#[bin_serialize(skip)]` fields.
+///
+/// Only bare type parameters (`U`), associated types (`T::Cache`, `<T as Trait>::Cache`),
+/// and their direct appearances inside tuples/arrays are bounded automatically. Composite
+/// container paths (`Option<T>`, `PhantomData<T>`, `Vec<T>`, `PrivateCache<T>`) are left
+/// unbounded so they neither over-constrain unconditional `Default` containers nor leak
+/// private types into public `where` clauses.
+fn collect_skipped_default_targets(
+	ty: &Type,
+	params: &HashSet<String>,
+	out: &mut Vec<Type>,
+) {
+	match ty {
+		Type::Group(group) => collect_skipped_default_targets(&group.elem, params, out),
+		Type::Paren(paren) => collect_skipped_default_targets(&paren.elem, params, out),
+		Type::Tuple(tuple) => {
+			for elem in &tuple.elems {
+				collect_skipped_default_targets(elem, params, out);
+			}
+		}
+		Type::Array(array) => collect_skipped_default_targets(&array.elem, params, out),
+		Type::Path(type_path) => {
+			if type_path.qself.is_some() {
+				if type_mentions_param(ty, params) && !type_contains_self_keyword(ty) {
+					out.push(ty.clone());
+				}
+				return;
+			}
+			if type_path.path.leading_colon.is_none()
+				&& let Some(first) = type_path.path.segments.first()
+				&& params.contains(&first.ident.to_string())
+				&& !type_contains_self_keyword(ty)
+			{
+				out.push(ty.clone());
+			}
+		}
+		_ => {}
+	}
 }
 
 fn type_mentions_param(ty: &Type, params: &HashSet<String>) -> bool {
@@ -1964,9 +2412,6 @@ fn type_mentions_param(ty: &Type, params: &HashSet<String>) -> bool {
 			.bounds
 			.iter()
 			.any(|bound| bound_mentions_param(bound, params)),
-		Type::Macro(_) | Type::Verbatim(_) => {
-			tokens_mention_any(ty.to_token_stream(), params)
-		}
 		_ => false,
 	}
 }
@@ -2019,84 +2464,132 @@ fn bound_mentions_param(bound: &TypeParamBound, params: &HashSet<String>) -> boo
 	}
 }
 
-fn type_mentions_self(ty: &Type, self_ident: &syn::Ident) -> bool {
-	let self_name = self_ident.to_string();
-	let targets: HashSet<String> =
-		[String::from("Self"), self_name].into_iter().collect();
-	tokens_mention_any(ty.to_token_stream(), &targets)
+fn type_contains_self_keyword(ty: &Type) -> bool {
+	let targets: HashSet<String> = [String::from("Self")].into_iter().collect();
+	type_mentions_param(ty, &targets)
 }
 
-fn tokens_mention_any(
-	tokens: proc_macro2::TokenStream,
-	names: &HashSet<String>,
-) -> bool {
-	for token in tokens {
-		match token {
-			proc_macro2::TokenTree::Ident(ident) => {
-				if names.contains(&ident.to_string()) {
-					return true;
-				}
-			}
-			proc_macro2::TokenTree::Group(group) => {
-				if tokens_mention_any(group.stream(), names) {
-					return true;
-				}
-			}
-			_ => {}
-		}
-	}
-	false
-}
-
-fn add_serialize_bounds(input: &DeriveInput) -> syn::Result<syn::Generics> {
+fn add_serialize_bounds(
+	input: &DeriveInput,
+	options: &SerializeTypeOptions,
+	parallel_struct_enabled: bool,
+) -> syn::Result<syn::Generics> {
 	let mut generics = input.generics.clone();
+	if let Some(custom_bounds) = &options.custom_bounds {
+		return Ok(apply_custom_bounds(generics, custom_bounds));
+	}
 	let type_params = type_param_names(&input.generics);
 	if type_params.is_empty() {
 		return Ok(generics);
 	}
-	let is_struct = matches!(input.data, Data::Struct(_));
 	let (serialized, skipped) = split_serialize_field_types(input)?;
-	for ty in serialized {
-		if !should_bound_type(&ty, &type_params, &input.ident) {
-			continue;
-		}
+	let mut serialized_targets = Vec::new();
+	for ty in &serialized {
+		collect_bound_targets(ty, &type_params, &mut serialized_targets);
+	}
+	let mut skipped_targets = Vec::new();
+	for ty in &skipped {
+		collect_skipped_default_targets(ty, &type_params, &mut skipped_targets);
+	}
+	if serialized_targets.is_empty() && skipped_targets.is_empty() {
+		return Ok(generics);
+	}
+	let mut seen = existing_where_keys(&generics);
+	let predicates = &mut generics.make_where_clause().predicates;
+	for target in &serialized_targets {
 		let predicate: syn::WherePredicate = syn::parse_quote! {
-			#ty: ::bin_serialize::BinSerialize<DeserTarget = #ty>
+			#target: ::bin_serialize::BinSerialize<DeserTarget = #target>
 		};
-		generics.make_where_clause().predicates.push(predicate);
-		if is_struct {
+		push_unique_predicate(predicates, &mut seen, predicate);
+		if parallel_struct_enabled {
 			let predicate: syn::WherePredicate = syn::parse_quote! {
-				#ty: ::std::marker::Send
+				#target: ::std::marker::Send
 			};
-			generics.make_where_clause().predicates.push(predicate);
+			push_unique_predicate(predicates, &mut seen, predicate);
 		}
 	}
-	for ty in skipped {
-		if !should_bound_type(&ty, &type_params, &input.ident) {
-			continue;
-		}
+	for target in &skipped_targets {
 		let predicate: syn::WherePredicate = syn::parse_quote! {
-			#ty: ::std::default::Default
+			#target: ::std::default::Default
 		};
-		generics.make_where_clause().predicates.push(predicate);
+		push_unique_predicate(predicates, &mut seen, predicate);
 	}
 	Ok(generics)
 }
 
-fn add_reflect_bounds(input: &DeriveInput) -> syn::Result<syn::Generics> {
+fn type_references_self_type(ty: &Type, self_ident: &syn::Ident) -> bool {
+	let targets: HashSet<String> = [String::from("Self"), self_ident.to_string()]
+		.into_iter()
+		.collect();
+	type_mentions_param(ty, &targets)
+}
+
+fn add_accessor_bounds(
+	input: &DeriveInput,
+	options: &SerializeTypeOptions,
+	parallel_struct_enabled: bool,
+) -> syn::Result<syn::Generics> {
 	let mut generics = input.generics.clone();
+	if let Some(custom_bounds) = &options.custom_bounds {
+		return Ok(apply_custom_bounds(generics, custom_bounds));
+	}
 	let type_params = type_param_names(&input.generics);
 	if type_params.is_empty() {
 		return Ok(generics);
 	}
-	for ty in reflect_field_types(input)? {
-		if !should_bound_type(&ty, &type_params, &input.ident) {
-			continue;
-		}
+	let (serialized, _) = split_serialize_field_types(input)?;
+	if serialized
+		.iter()
+		.any(|ty| type_references_self_type(ty, &input.ident))
+	{
+		// Accessors invoke `<FieldTy as BinSerialize>::serialized_len_at`, which for
+		// self-referential fields depends on `Self: BinSerialize` and its full bounds.
+		return add_serialize_bounds(input, options, parallel_struct_enabled);
+	}
+	let mut targets = Vec::new();
+	for ty in &serialized {
+		collect_bound_targets(ty, &type_params, &mut targets);
+	}
+	if targets.is_empty() {
+		return Ok(generics);
+	}
+	let mut seen = existing_where_keys(&generics);
+	let predicates = &mut generics.make_where_clause().predicates;
+	for target in &targets {
 		let predicate: syn::WherePredicate = syn::parse_quote! {
-			#ty: ::bin_serialize::BinSerialize<DeserTarget = #ty>
+			#target: ::bin_serialize::BinSerialize<DeserTarget = #target>
 		};
-		generics.make_where_clause().predicates.push(predicate);
+		push_unique_predicate(predicates, &mut seen, predicate);
+	}
+	Ok(generics)
+}
+
+fn add_reflect_bounds(
+	input: &DeriveInput,
+	options: &ReflectTypeOptions,
+) -> syn::Result<syn::Generics> {
+	let mut generics = input.generics.clone();
+	if let Some(custom_bounds) = &options.custom_bounds {
+		return Ok(apply_custom_bounds(generics, custom_bounds));
+	}
+	let type_params = type_param_names(&input.generics);
+	if type_params.is_empty() {
+		return Ok(generics);
+	}
+	let mut targets = Vec::new();
+	for ty in reflect_field_types(input)? {
+		collect_bound_targets(&ty, &type_params, &mut targets);
+	}
+	if targets.is_empty() {
+		return Ok(generics);
+	}
+	let mut seen = existing_where_keys(&generics);
+	let predicates = &mut generics.make_where_clause().predicates;
+	for target in &targets {
+		let predicate: syn::WherePredicate = syn::parse_quote! {
+			#target: ::bin_serialize::BinSerialize<DeserTarget = #target>
+		};
+		push_unique_predicate(predicates, &mut seen, predicate);
 	}
 	Ok(generics)
 }
@@ -2104,22 +2597,33 @@ fn add_reflect_bounds(input: &DeriveInput) -> syn::Result<syn::Generics> {
 fn add_version_bounds(
 	input: &DeriveInput,
 	data: &syn::DataEnum,
+	options: &VersionedTypeOptions,
 ) -> syn::Result<syn::Generics> {
 	let mut generics = input.generics.clone();
+	if let Some(custom_bounds) = &options.custom_bounds {
+		return Ok(apply_custom_bounds(generics, custom_bounds));
+	}
 	let type_params = type_param_names(&input.generics);
 	if type_params.is_empty() {
 		return Ok(generics);
 	}
+	let mut seen = existing_where_keys(&generics);
 	for window in data.variants.iter().collect::<Vec<_>>().windows(2) {
 		let from_ty = single_unnamed_field_type(window[0])?;
 		let to_ty = single_unnamed_field_type(window[1])?;
-		if should_bound_type(from_ty, &type_params, &input.ident)
-			|| should_bound_type(to_ty, &type_params, &input.ident)
-		{
+		let needs_bound = (type_mentions_param(from_ty, &type_params)
+			|| type_mentions_param(to_ty, &type_params))
+			&& !type_contains_self_keyword(from_ty)
+			&& !type_contains_self_keyword(to_ty);
+		if needs_bound {
 			let predicate: syn::WherePredicate = syn::parse_quote! {
 				#to_ty: ::std::convert::From<#from_ty>
 			};
-			generics.make_where_clause().predicates.push(predicate);
+			push_unique_predicate(
+				&mut generics.make_where_clause().predicates,
+				&mut seen,
+				predicate,
+			);
 		}
 	}
 	Ok(generics)
@@ -2205,8 +2709,9 @@ fn next_variant_tag(
 	Ok(tag)
 }
 
-fn parse_latest_type(input: &DeriveInput) -> syn::Result<Path> {
-	let mut latest: Option<Path> = None;
+fn parse_versioned_options(input: &DeriveInput) -> syn::Result<VersionedTypeOptions> {
+	let mut latest: Option<Type> = None;
+	let mut custom_bounds: Option<Vec<syn::WherePredicate>> = None;
 	for attr in &input.attrs {
 		if !attr.path().is_ident("bin_versioned") {
 			continue;
@@ -2224,7 +2729,14 @@ fn parse_latest_type(input: &DeriveInput) -> syn::Result<Path> {
 					return Err(meta.error("duplicate bin_versioned(latest = ...)"));
 				}
 				let value = meta.value()?;
-				latest = Some(value.parse::<Path>()?);
+				latest = Some(value.parse::<Type>()?);
+				found_in_attr = true;
+				Ok(())
+			} else if meta.path.is_ident("bound") {
+				let value = meta.value()?;
+				let lit: syn::LitStr = value.parse()?;
+				let preds = parse_where_predicates_lit(&lit)?;
+				custom_bounds.get_or_insert_with(Vec::new).extend(preds);
 				found_in_attr = true;
 				Ok(())
 			} else {
@@ -2238,8 +2750,12 @@ fn parse_latest_type(input: &DeriveInput) -> syn::Result<Path> {
 			));
 		}
 	}
-	latest.ok_or_else(|| {
+	let latest = latest.ok_or_else(|| {
 		syn::Error::new_spanned(input, "missing #[bin_versioned(latest = Type)]")
+	})?;
+	Ok(VersionedTypeOptions {
+		latest,
+		custom_bounds,
 	})
 }
 

@@ -154,7 +154,7 @@ fn rejects_invalid_type_level_attributes() {
 				x: u32,
 			}
 		},
-		"expected #[bin_serialize(debug_print)] or #[bin_serialize(fixed)]",
+		"expected #[bin_serialize(debug_print | fixed | par | bound = \"...\")]",
 	);
 	assert_serialize_err(
 		parse_quote! {
@@ -164,6 +164,33 @@ fn rejects_invalid_type_level_attributes() {
 			}
 		},
 		"expected #[bin_serialize(fixed)]",
+	);
+	assert_serialize_err(
+		parse_quote! {
+			#[bin_serialize(par = true)]
+			struct ParValue {
+				x: u32,
+			}
+		},
+		"expected #[bin_serialize(par)]",
+	);
+	assert_serialize_err(
+		parse_quote! {
+			#[bin_serialize(par)]
+			enum ParEnum {
+				A,
+			}
+		},
+		"#[bin_serialize(par)] only supports structs",
+	);
+	assert_serialize_err(
+		parse_quote! {
+			#[bin_serialize(bound = "T::")]
+			struct BadSerializeBound<T> {
+				x: T,
+			}
+		},
+		"invalid bound predicate",
 	);
 	assert_serialize_err(
 		parse_quote! {
@@ -191,6 +218,33 @@ fn rejects_invalid_type_level_attributes() {
 			}
 		},
 		"does not support unions",
+	);
+	assert_reflect_err(
+		parse_quote! {
+			#[bin_reflect(unknown)]
+			struct UnknownReflectAttr {
+				x: u32,
+			}
+		},
+		"unsupported bin_reflect attribute",
+	);
+	assert_reflect_err(
+		parse_quote! {
+			#[bin_reflect()]
+			struct EmptyReflectAttr {
+				x: u32,
+			}
+		},
+		"expected #[bin_reflect(bound = \"...\")]",
+	);
+	assert_reflect_err(
+		parse_quote! {
+			#[bin_reflect(bound = "T::")]
+			struct BadReflectBound<T> {
+				x: T,
+			}
+		},
+		"invalid bound predicate",
 	);
 	assert_reflect_err(
 		parse_quote! {
@@ -275,6 +329,15 @@ fn rejects_invalid_and_duplicate_bin_versioned_attributes() {
 		},
 		"unsupported bin_versioned attribute",
 	);
+	assert_versioned_err(
+		parse_quote! {
+			#[bin_versioned(latest = V1, bound = "T::")]
+			enum BadVersionBound<T> {
+				V1(V1<T>),
+			}
+		},
+		"invalid bound predicate",
+	);
 }
 
 #[test]
@@ -289,4 +352,201 @@ fn debug_print_emits_timing_code_for_reordered_structs() {
 	.expect("expand debug_print struct");
 	let rendered = tokens.to_string();
 	assert!(rendered.contains("deserialized in"));
+}
+
+#[test]
+fn default_struct_has_no_send_bound_or_rayon_scope() {
+	let tokens = expand_bin_serialize(&parse_quote! {
+		pub struct Pair<A, B> {
+			pub a: A,
+			pub b: B,
+		}
+	})
+	.expect("expand default generic struct");
+	let rendered = tokens.to_string();
+	assert!(
+		!rendered.contains("Send"),
+		"unexpected Send bound: {rendered}"
+	);
+	assert!(
+		!rendered.contains("rayon"),
+		"unexpected rayon::scope without #[bin_serialize(par)]: {rendered}"
+	);
+}
+
+#[test]
+fn par_attribute_adds_rayon_and_send_only_for_multiple_active_fields() {
+	let single_input: DeriveInput = parse_quote! {
+		#[bin_serialize(par)]
+		pub struct SingleActive<T, U> {
+			pub value: T,
+			#[bin_serialize(skip)]
+			pub cached: U,
+		}
+	};
+	let single =
+		expand_bin_serialize(&single_input).expect("expand single-field par");
+	let single_str = single.to_string();
+	assert!(
+		!single_str.contains("rayon"),
+		"1 active field should not spawn rayon: {single_str}"
+	);
+	assert!(
+		!single_str.contains("Send"),
+		"1 active field should not require Send: {single_str}"
+	);
+
+	let multi_input: DeriveInput = parse_quote! {
+		#[bin_serialize(par)]
+		pub struct MultiActive<T, U> {
+			pub a: T,
+			pub b: T,
+			#[bin_serialize(skip)]
+			pub cached: U,
+		}
+	};
+	let options = serialize_type_options(&multi_input).expect("options");
+	let trait_generics =
+		add_serialize_bounds(&multi_input, &options, true).expect("bounds");
+	let trait_where = trait_generics.where_clause.to_token_stream().to_string();
+	assert_eq!(
+		trait_where
+			.matches("T : :: bin_serialize :: BinSerialize")
+			.count(),
+		1,
+		"expected deduplicated BinSerialize bound: {trait_where}"
+	);
+	assert_eq!(
+		trait_where.matches("T : :: std :: marker :: Send").count(),
+		1,
+		"expected deduplicated Send bound: {trait_where}"
+	);
+	assert!(trait_where.contains("U : :: std :: default :: Default"));
+
+	let accessor_generics =
+		add_accessor_bounds(&multi_input, &options, true).expect("accessor bounds");
+	let accessor_where = accessor_generics.where_clause.to_token_stream().to_string();
+	assert!(
+		!accessor_where.contains("Send"),
+		"accessors must not require Send: {accessor_where}"
+	);
+	assert!(
+		!accessor_where.contains("Default"),
+		"accessors must not require Default: {accessor_where}"
+	);
+
+	let expanded =
+		expand_bin_serialize(&multi_input).expect("expand multi-field par");
+	assert!(expanded.to_string().contains("rayon"));
+}
+
+#[test]
+fn omits_empty_inherent_impl_for_enums_tuples_units_and_all_skipped_structs() {
+	let cases: Vec<DeriveInput> = vec![
+		parse_quote! { enum MyEnum { A(u32), B } },
+		parse_quote! { struct MyUnit; },
+		parse_quote! { struct MyTuple(u32, String); },
+		parse_quote! {
+			struct AllSkipped {
+				#[bin_serialize(skip)]
+				a: u32,
+			}
+		},
+	];
+	for input in cases {
+		let options = serialize_type_options(&input).expect("options");
+		let accessors =
+			expand_field_accessors_impl(&input, &options, false).expect("accessors");
+		assert!(
+			accessors.is_empty(),
+			"expected no inherent impl for {}, got: {accessors}",
+			input.ident
+		);
+	}
+}
+
+#[test]
+fn bounds_do_not_leak_private_wrapper_types_and_cap_accessor_visibility() {
+	let input: DeriveInput = parse_quote! {
+		pub(crate) struct CrateStruct<T> {
+			pub pub_field: u32,
+			inner: PrivateWrapper<T>,
+		}
+	};
+	let options = serialize_type_options(&input).expect("options");
+	let trait_generics =
+		add_serialize_bounds(&input, &options, false).expect("bounds");
+	let where_str = trait_generics.where_clause.to_token_stream().to_string();
+	assert!(
+		!where_str.contains("PrivateWrapper"),
+		"private field type leaked into where clause: {where_str}"
+	);
+	assert!(
+		where_str
+			.contains("T : :: bin_serialize :: BinSerialize < DeserTarget = T >")
+	);
+
+	let accessors = expand_field_accessors_impl(&input, &options, false)
+		.expect("accessors")
+		.to_string();
+	assert!(
+		accessors.contains("pub (crate) fn deserialize_pub_field"),
+		"expected capped pub(crate) accessor: {accessors}"
+	);
+	assert!(
+		!accessors.contains("pub fn deserialize_pub_field"),
+		"unexpected uncapped pub accessor: {accessors}"
+	);
+	assert!(
+		accessors.contains("fn deserialize_inner")
+			&& !accessors.contains("pub fn deserialize_inner")
+			&& !accessors.contains("pub (crate) fn deserialize_inner"),
+		"expected private accessor for private field: {accessors}"
+	);
+
+	let priv_struct_vis: syn::Visibility = syn::Visibility::Inherited;
+	let pub_field_vis: syn::Visibility = parse_quote! { pub };
+	assert_eq!(
+		effective_accessor_vis(&priv_struct_vis, &pub_field_vis)
+			.to_token_stream()
+			.to_string(),
+		""
+	);
+}
+
+#[test]
+fn custom_empty_bound_suppresses_auto_bounds() {
+	let ser_input: DeriveInput = parse_quote! {
+		#[bin_serialize(bound = "")]
+		pub struct NoBounds<T> {
+			pub value: CustomContainer<T>,
+		}
+	};
+	let ser_options = serialize_type_options(&ser_input).expect("options");
+	assert!(
+		add_serialize_bounds(&ser_input, &ser_options, false)
+			.expect("bounds")
+			.where_clause
+			.is_none()
+	);
+	assert!(
+		add_accessor_bounds(&ser_input, &ser_options, false)
+			.expect("accessor bounds")
+			.where_clause
+			.is_none()
+	);
+
+	let refl_input: DeriveInput = parse_quote! {
+		#[bin_reflect(bound = "")]
+		pub struct NoReflectBounds<T> {
+			pub value: CustomContainer<T>,
+		}
+	};
+	let refl_options = reflect_type_options(&refl_input).expect("options");
+	assert!(
+		add_reflect_bounds(&refl_input, &refl_options)
+			.expect("reflect bounds")
+			.where_clause
+			.is_none()
+	);
 }
