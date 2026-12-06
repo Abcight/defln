@@ -4,6 +4,7 @@ use crate::{BinError, BinReader, BinResult};
 pub(crate) const MAX_QUIC_LEN: u64 = 0x3fff_ffff_ffff_ffff;
 const MAX_PREALLOC_BYTES: usize = 1024 * 1024;
 
+#[inline]
 pub(crate) fn bounded_capacity_for<T>(len: usize, remaining_bytes: usize) -> usize {
 	let elem_size = std::mem::size_of::<T>();
 	if elem_size == 0 {
@@ -34,6 +35,7 @@ pub(crate) fn write_len(buffer: &mut Vec<u8>, len: usize) {
 	}
 }
 
+#[inline]
 pub(crate) fn serialized_len_prefix(len: usize) -> usize {
 	match len as u64 {
 		0..=0x3f => 1,
@@ -45,9 +47,17 @@ pub(crate) fn serialized_len_prefix(len: usize) -> usize {
 
 #[inline]
 pub(crate) fn read_len(reader: &mut BinReader<'_>) -> BinResult<usize> {
-	let first = reader.read_exact(1)?[0];
+	let first = reader.read_u8()?;
 	if first < 0x40 {
 		return Ok(usize::from(first));
+	}
+	if first < 0x80 {
+		let second = reader.read_u8()?;
+		let value = (usize::from(first & 0x3f) << 8) | usize::from(second);
+		if value < 0x40 {
+			return Err(BinError::NonCanonicalLength(value as u64));
+		}
+		return Ok(value);
 	}
 	read_len_multibyte(reader, first)
 }
@@ -62,11 +72,24 @@ fn read_len_multibyte(reader: &mut BinReader<'_>, first: u8) -> BinResult<usize>
 	validate_len(value, prefix_len)
 }
 
+#[inline]
 pub(crate) fn read_len_at_with_prefix_len(
 	bytes: &[u8],
 	offset: usize,
 ) -> BinResult<(usize, usize)> {
 	let first = read_u8_at(bytes, offset)?;
+	if first < 0x40 {
+		return Ok((usize::from(first), 1));
+	}
+	read_len_at_multibyte(bytes, offset, first)
+}
+
+#[cold]
+fn read_len_at_multibyte(
+	bytes: &[u8],
+	offset: usize,
+	first: u8,
+) -> BinResult<(usize, usize)> {
 	let prefix_len = 1usize << (first >> 6);
 	ensure_len_at(bytes, offset, prefix_len)?;
 	let mut value = u64::from(first & 0x3f);
@@ -90,6 +113,7 @@ pub(crate) fn validate_len(value: u64, prefix_len: usize) -> BinResult<usize> {
 	usize::try_from(value).map_err(|_| BinError::LengthOverflow(value))
 }
 
+#[inline]
 pub(crate) fn serialized_len_of_bytes(
 	bytes: &[u8],
 	offset: usize,
@@ -104,16 +128,20 @@ pub(crate) fn serialized_len_of_bytes(
 		.ok_or(BinError::LengthOverflow(len as u64))
 }
 
+#[inline]
 pub(crate) fn read_u8_at(bytes: &[u8], offset: usize) -> BinResult<u8> {
-	ensure_len_at(bytes, offset, 1)?;
-	Ok(bytes[offset])
+	if let Some(&byte) = bytes.get(offset) {
+		Ok(byte)
+	} else {
+		Err(BinError::UnexpectedEof {
+			needed: 1,
+			remaining: 0,
+		})
+	}
 }
 
-pub(crate) fn ensure_len_at(
-	bytes: &[u8],
-	offset: usize,
-	len: usize,
-) -> BinResult<()> {
+#[inline]
+pub fn ensure_len_at(bytes: &[u8], offset: usize, len: usize) -> BinResult<()> {
 	let remaining = bytes.len().saturating_sub(offset);
 	if offset > bytes.len() || remaining < len {
 		return Err(BinError::UnexpectedEof {
@@ -124,6 +152,7 @@ pub(crate) fn ensure_len_at(
 	Ok(())
 }
 
+#[inline]
 pub(crate) fn advance_by_value<T: BinSerialize + ?Sized>(
 	bytes: &[u8],
 	offset: usize,
@@ -286,6 +315,27 @@ mod tests {
 	fn write_len_panics_above_quic_maximum() {
 		let mut buf = Vec::new();
 		write_len(&mut buf, (MAX_QUIC_LEN + 1) as usize);
+	}
+
+	#[test]
+	fn packed_bool_arrays_round_trip_all_byte_patterns_and_lengths() {
+		for byte in 0u8..=255 {
+			let expected: [bool; 8] = std::array::from_fn(|bit| (byte & (1 << bit)) != 0);
+			let encoded = to_bytes(&expected);
+			assert_eq!(encoded, vec![byte]);
+			assert_eq!(from_bytes::<[bool; 8]>(&encoded), Ok(expected));
+			assert_eq!(<[bool; 8] as BinSerialize>::decode_region(&encoded), Ok(expected));
+		}
+
+		let arr17: [bool; 17] = std::array::from_fn(|i| (i * 5 + 1) % 3 == 0);
+		let encoded17 = to_bytes(&arr17);
+		assert_eq!(encoded17.len(), 3);
+		assert_eq!(from_bytes::<[bool; 17]>(&encoded17), Ok(arr17));
+
+		let arr0: [bool; 0] = [];
+		let encoded0 = to_bytes(&arr0);
+		assert!(encoded0.is_empty());
+		assert_eq!(from_bytes::<[bool; 0]>(&encoded0), Ok(arr0));
 	}
 
 	#[cfg(target_pointer_width = "64")]

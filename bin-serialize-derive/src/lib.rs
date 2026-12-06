@@ -7,6 +7,32 @@ use syn::{
 	Type, TypeParamBound, parse_macro_input, spanned::Spanned,
 };
 
+/// Derives `BinSerialize` for structs and enums, plus direct `deserialize_<field>`
+/// accessors for named structs.
+///
+/// # Layout
+///
+/// - **Default structs**: serialize all fixed-width active fields first in
+///   declaration order, followed by all variable-width active fields in
+///   declaration order.
+/// - **`#[bin_serialize(fixed)]` structs**: every active field must have a fixed
+///   width; fields serialize strictly in declaration order and `Vec<Self>` uses
+///   `FixedSequenceAlgorithm`.
+/// - **Enums**: serialize a 4-byte little-endian `u32` tag (starting at `0` and
+///   honoring explicit `u32` discriminants) followed by variant fields in
+///   declaration order.
+///
+/// # Attributes
+///
+/// - `#[bin_serialize(fixed)]` — fixed-width struct layout in declaration order.
+/// - `#[bin_serialize(par)]` — opt-in parallel field decoding inside
+///   `deserialize_par` / `from_bytes_par` (structs only).
+/// - `#[bin_serialize(skip)]` — omit a struct field from the wire format and
+///   populate it with `Default::default()` on deserialization.
+/// - `#[bin_serialize(bound = "...")]` — override automatically inferred `where`
+///   bounds (`bound = ""` suppresses automatic bounds).
+/// - `#[bin_serialize(debug_print)]` / `#[debug_print]` — print field offset
+///   diagnostics during deserialization.
 #[proc_macro_derive(BinSerialize, attributes(bin_serialize, debug_print))]
 pub fn derive_bin_serialize(input: TokenStream) -> TokenStream {
 	let input = parse_macro_input!(input as DeriveInput);
@@ -16,6 +42,14 @@ pub fn derive_bin_serialize(input: TokenStream) -> TokenStream {
 	}
 }
 
+/// Derives `BinReflect` for structs and enums.
+///
+/// # Attributes
+///
+/// - `#[bin_reflect(skip)]` — omit a struct field from reflected metadata and
+///   field access.
+/// - `#[bin_reflect(bound = "...")]` — override automatically inferred `where`
+///   bounds (`bound = ""` suppresses automatic bounds).
 #[proc_macro_derive(BinReflect, attributes(bin_reflect))]
 pub fn derive_bin_reflect(input: TokenStream) -> TokenStream {
 	let input = parse_macro_input!(input as DeriveInput);
@@ -25,6 +59,8 @@ pub fn derive_bin_reflect(input: TokenStream) -> TokenStream {
 	}
 }
 
+/// Convenience derive that expands both `#[derive(BinSerialize)]` and
+/// `#[derive(BinReflect)]`, satisfying the `BinFormat` blanket trait.
 #[proc_macro_derive(BinFormat, attributes(bin_reflect, bin_serialize, debug_print))]
 pub fn derive_bin_format(input: TokenStream) -> TokenStream {
 	let input = parse_macro_input!(input as DeriveInput);
@@ -42,6 +78,11 @@ pub fn derive_bin_format(input: TokenStream) -> TokenStream {
 	}
 }
 
+/// Derives `BinVersioned` for versioned single-field tuple enums.
+///
+/// Requires `#[bin_versioned(latest = TargetType)]` and chains `From`
+/// conversions sequentially from each earlier variant through later variants
+/// into `TargetType`. Supports `#[bin_versioned(bound = "...")]`.
 #[proc_macro_derive(BinVersioned, attributes(bin_versioned))]
 pub fn derive_bin_versioned(input: TokenStream) -> TokenStream {
 	let input = parse_macro_input!(input as DeriveInput);
@@ -128,15 +169,6 @@ fn expand_bin_serialize(
 	} else {
 		deserialize_par_body
 	};
-	let serialized_len_at_body = if !options.fixed {
-		if let Data::Struct(data) = &input.data {
-			expand_reordered_struct_len_at(&data.fields)?
-		} else {
-			serialized_len_at_body
-		}
-	} else {
-		serialized_len_at_body
-	};
 	let fixed_fields = match &input.data {
 		Data::Struct(data) => {
 			let mut types = Vec::new();
@@ -155,6 +187,22 @@ fn expand_bin_serialize(
 			::std::option::Option::None => panic!("fixed struct contains a variable-width field"),
 		}).expect("fixed binary size overflows usize"))*
 	};
+	let serialized_len_body = if options.fixed {
+		quote! { #fixed_size }
+	} else {
+		serialized_len_body
+	};
+	let serialized_len_at_body = if options.fixed {
+		quote! {
+			let size = #fixed_size;
+			::bin_serialize::__private::ensure_len_at(bytes, offset, size)?;
+			::std::result::Result::Ok(size)
+		}
+	} else if let Data::Struct(data) = &input.data {
+		expand_reordered_struct_len_at(&data.fields)?
+	} else {
+		serialized_len_at_body
+	};
 	let sequence_algorithm = if options.fixed {
 		quote! { ::bin_serialize::FixedSequenceAlgorithm }
 	} else {
@@ -166,11 +214,13 @@ fn expand_bin_serialize(
 		(
 			quote! { ::std::option::Option::Some(#fixed_size) },
 			quote! {
+				#[inline]
 				fn encode_region(&self, bytes: &mut [u8]) -> ::bin_serialize::BinResult<()> {
 					let value = self;
 					#fixed_serialize_body
 				}
 
+				#[inline]
 				fn decode_region(bytes: &[u8]) -> ::bin_serialize::BinResult<Self> {
 					#fixed_deserialize_body
 				}
