@@ -141,7 +141,7 @@ macro_rules! impl_fixed_number {
 			impl BinSerialize for $ty {
 				type DeserTarget = Self;
 				type ArrayAlgorithm<const N: usize> = StandardArrayAlgorithm;
-				type SequenceAlgorithm = FixedSequenceAlgorithm;
+				type SequenceAlgorithm = PrimitiveSequenceAlgorithm;
 				const FIXED_WIDTH: Option<usize> = Some($size);
 
 				#[inline]
@@ -492,13 +492,7 @@ impl BinSerialize for str {
 	fn deserialize(reader: &mut BinReader<'_>) -> BinResult<Self::DeserTarget> {
 		let len = read_len(reader)?;
 		let bytes = reader.read_exact(len)?;
-
-		#[cfg(feature = "simd-utf8")]
-		let text = simdutf8::basic::from_utf8(bytes).map_err(|_| BinError::InvalidUtf8)?;
-
-		#[cfg(not(feature = "simd-utf8"))]
-		let text = std::str::from_utf8(bytes).map_err(|_| BinError::InvalidUtf8)?;
-
+		let text = crate::algorithms::validate_utf8(bytes)?;
 		Ok(text.to_owned())
 	}
 }
@@ -586,6 +580,11 @@ where
 	fn deserialize(reader: &mut BinReader<'_>) -> BinResult<Self::DeserTarget> {
 		Ok(Cow::Owned(<[T] as BinSerialize>::deserialize(reader)?))
 	}
+
+	#[inline]
+	fn deserialize_par(reader: &mut BinReader<'_>) -> BinResult<Self::DeserTarget> {
+		Ok(Cow::Owned(<[T] as BinSerialize>::deserialize_par(reader)?))
+	}
 }
 
 impl<T> BinSerialize for [T]
@@ -616,6 +615,11 @@ where
 	fn deserialize(reader: &mut BinReader<'_>) -> BinResult<Self::DeserTarget> {
 		<T::SequenceAlgorithm as BinarySequenceAlgorithm<T>>::deserialize(reader)
 	}
+
+	#[inline]
+	fn deserialize_par(reader: &mut BinReader<'_>) -> BinResult<Self::DeserTarget> {
+		<T::SequenceAlgorithm as BinarySequenceAlgorithm<T>>::deserialize_par(reader)
+	}
 }
 
 impl<T, const N: usize> BinSerialize for [T; N]
@@ -624,7 +628,7 @@ where
 {
 	type DeserTarget = [T::DeserTarget; N];
 	type ArrayAlgorithm<const M: usize> = StandardArrayAlgorithm;
-	type SequenceAlgorithm = ScanningSequenceAlgorithm;
+	type SequenceAlgorithm = AdaptiveSequenceAlgorithm;
 	const FIXED_WIDTH: Option<usize> =
 		<T::ArrayAlgorithm<N> as BinaryArrayAlgorithm<T, N>>::FIXED_WIDTH;
 
@@ -648,6 +652,11 @@ where
 	#[inline]
 	fn deserialize(reader: &mut BinReader<'_>) -> BinResult<Self::DeserTarget> {
 		<T::ArrayAlgorithm<N> as BinaryArrayAlgorithm<T, N>>::deserialize(reader)
+	}
+
+	#[inline]
+	fn deserialize_par(reader: &mut BinReader<'_>) -> BinResult<Self::DeserTarget> {
+		<T::ArrayAlgorithm<N> as BinaryArrayAlgorithm<T, N>>::deserialize_par(reader)
 	}
 
 	#[inline]
@@ -692,6 +701,11 @@ where
 	fn deserialize(reader: &mut BinReader<'_>) -> BinResult<Self::DeserTarget> {
 		<T::SequenceAlgorithm as BinarySequenceAlgorithm<T>>::deserialize(reader)
 	}
+
+	#[inline]
+	fn deserialize_par(reader: &mut BinReader<'_>) -> BinResult<Self::DeserTarget> {
+		<T::SequenceAlgorithm as BinarySequenceAlgorithm<T>>::deserialize_par(reader)
+	}
 }
 
 impl<T> BinSerialize for VecDeque<T>
@@ -729,6 +743,17 @@ where
 		}
 		Ok(items)
 	}
+
+	fn deserialize_par(reader: &mut BinReader<'_>) -> BinResult<Self::DeserTarget> {
+		let len = read_len(reader)?;
+		let mut items = VecDeque::with_capacity(
+			bounded_capacity_for::<T::DeserTarget>(len, reader.remaining()),
+		);
+		for _ in 0..len {
+			items.push_back(T::deserialize_par(reader)?);
+		}
+		Ok(items)
+	}
 }
 
 impl<T> BinSerialize for LinkedList<T>
@@ -761,6 +786,15 @@ where
 		let mut items = LinkedList::new();
 		for _ in 0..len {
 			items.push_back(T::deserialize(reader)?);
+		}
+		Ok(items)
+	}
+
+	fn deserialize_par(reader: &mut BinReader<'_>) -> BinResult<Self::DeserTarget> {
+		let len = read_len(reader)?;
+		let mut items = LinkedList::new();
+		for _ in 0..len {
+			items.push_back(T::deserialize_par(reader)?);
 		}
 		Ok(items)
 	}
@@ -818,6 +852,15 @@ where
 		match reader.read_u8()? {
 			0 => Ok(None),
 			1 => Ok(Some(T::deserialize(reader)?)),
+			value => Err(BinError::InvalidBool(value)),
+		}
+	}
+
+	#[inline]
+	fn deserialize_par(reader: &mut BinReader<'_>) -> BinResult<Self::DeserTarget> {
+		match reader.read_u8()? {
+			0 => Ok(None),
+			1 => Ok(Some(T::deserialize_par(reader)?)),
 			value => Err(BinError::InvalidBool(value)),
 		}
 	}
@@ -888,6 +931,18 @@ where
 			}),
 		}
 	}
+
+	#[inline]
+	fn deserialize_par(reader: &mut BinReader<'_>) -> BinResult<Self::DeserTarget> {
+		match reader.read_u8()? {
+			0 => Ok(Ok(T::deserialize_par(reader)?)),
+			1 => Ok(Err(E::deserialize_par(reader)?)),
+			value => Err(BinError::InvalidEnumTag {
+				type_name: "core::result::Result",
+				tag: u32::from(value),
+			}),
+		}
+	}
 }
 
 macro_rules! impl_smart_pointer {
@@ -917,8 +972,17 @@ macro_rules! impl_smart_pointer {
 			}
 
 			#[inline]
-			fn deserialize(reader: &mut BinReader<'_>) -> BinResult<Self::DeserTarget> {
+			fn deserialize(
+				reader: &mut BinReader<'_>,
+			) -> BinResult<Self::DeserTarget> {
 				Ok($ptr::new(T::deserialize(reader)?))
+			}
+
+			#[inline]
+			fn deserialize_par(
+				reader: &mut BinReader<'_>,
+			) -> BinResult<Self::DeserTarget> {
+				Ok($ptr::new(T::deserialize_par(reader)?))
 			}
 		}
 
@@ -947,8 +1011,17 @@ macro_rules! impl_smart_pointer {
 			}
 
 			#[inline]
-			fn deserialize(reader: &mut BinReader<'_>) -> BinResult<Self::DeserTarget> {
+			fn deserialize(
+				reader: &mut BinReader<'_>,
+			) -> BinResult<Self::DeserTarget> {
 				Ok($ptr::from(<[T] as BinSerialize>::deserialize(reader)?))
+			}
+
+			#[inline]
+			fn deserialize_par(
+				reader: &mut BinReader<'_>,
+			) -> BinResult<Self::DeserTarget> {
+				Ok($ptr::from(<[T] as BinSerialize>::deserialize_par(reader)?))
 			}
 		}
 
@@ -974,7 +1047,9 @@ macro_rules! impl_smart_pointer {
 			}
 
 			#[inline]
-			fn deserialize(reader: &mut BinReader<'_>) -> BinResult<Self::DeserTarget> {
+			fn deserialize(
+				reader: &mut BinReader<'_>,
+			) -> BinResult<Self::DeserTarget> {
 				Ok($ptr::from(<str as BinSerialize>::deserialize(reader)?))
 			}
 		}
@@ -1031,6 +1106,21 @@ where
 		}
 		Ok(items)
 	}
+
+	fn deserialize_par(reader: &mut BinReader<'_>) -> BinResult<Self::DeserTarget> {
+		let len = read_len(reader)?;
+		let cap = bounded_capacity_for::<(K::DeserTarget, V::DeserTarget)>(
+			len,
+			reader.remaining(),
+		);
+		let mut items = HashMap::with_capacity_and_hasher(cap, S::default());
+		for _ in 0..len {
+			let key = K::deserialize_par(reader)?;
+			let value = V::deserialize_par(reader)?;
+			items.insert(key, value);
+		}
+		Ok(items)
+	}
 }
 
 impl<K, V> BinSerialize for BTreeMap<K, V>
@@ -1074,6 +1164,17 @@ where
 		}
 		Ok(items)
 	}
+
+	fn deserialize_par(reader: &mut BinReader<'_>) -> BinResult<Self::DeserTarget> {
+		let len = read_len(reader)?;
+		let mut items = BTreeMap::new();
+		for _ in 0..len {
+			let key = K::deserialize_par(reader)?;
+			let value = V::deserialize_par(reader)?;
+			items.insert(key, value);
+		}
+		Ok(items)
+	}
 }
 
 impl<T, S> BinSerialize for HashSet<T, S>
@@ -1112,6 +1213,16 @@ where
 		}
 		Ok(items)
 	}
+
+	fn deserialize_par(reader: &mut BinReader<'_>) -> BinResult<Self::DeserTarget> {
+		let len = read_len(reader)?;
+		let cap = bounded_capacity_for::<T::DeserTarget>(len, reader.remaining());
+		let mut items = HashSet::with_capacity_and_hasher(cap, S::default());
+		for _ in 0..len {
+			items.insert(T::deserialize_par(reader)?);
+		}
+		Ok(items)
+	}
 }
 
 impl<T> BinSerialize for BTreeSet<T>
@@ -1145,6 +1256,15 @@ where
 		let mut items = BTreeSet::new();
 		for _ in 0..len {
 			items.insert(T::deserialize(reader)?);
+		}
+		Ok(items)
+	}
+
+	fn deserialize_par(reader: &mut BinReader<'_>) -> BinResult<Self::DeserTarget> {
+		let len = read_len(reader)?;
+		let mut items = BTreeSet::new();
+		for _ in 0..len {
+			items.insert(T::deserialize_par(reader)?);
 		}
 		Ok(items)
 	}
@@ -1218,6 +1338,14 @@ impl<T: BinSerialize> BinSerialize for Range<T> {
 			end: T::deserialize(reader)?,
 		})
 	}
+
+	#[inline]
+	fn deserialize_par(reader: &mut BinReader<'_>) -> BinResult<Self::DeserTarget> {
+		Ok(Range {
+			start: T::deserialize_par(reader)?,
+			end: T::deserialize_par(reader)?,
+		})
+	}
 }
 
 impl<T: BinSerialize> BinSerialize for RangeInclusive<T> {
@@ -1250,6 +1378,13 @@ impl<T: BinSerialize> BinSerialize for RangeInclusive<T> {
 		let end = T::deserialize(reader)?;
 		Ok(RangeInclusive::new(start, end))
 	}
+
+	#[inline]
+	fn deserialize_par(reader: &mut BinReader<'_>) -> BinResult<Self::DeserTarget> {
+		let start = T::deserialize_par(reader)?;
+		let end = T::deserialize_par(reader)?;
+		Ok(RangeInclusive::new(start, end))
+	}
 }
 
 impl<T: BinSerialize> BinSerialize for RangeFrom<T> {
@@ -1277,6 +1412,13 @@ impl<T: BinSerialize> BinSerialize for RangeFrom<T> {
 	fn deserialize(reader: &mut BinReader<'_>) -> BinResult<Self::DeserTarget> {
 		Ok(RangeFrom {
 			start: T::deserialize(reader)?,
+		})
+	}
+
+	#[inline]
+	fn deserialize_par(reader: &mut BinReader<'_>) -> BinResult<Self::DeserTarget> {
+		Ok(RangeFrom {
+			start: T::deserialize_par(reader)?,
 		})
 	}
 }
@@ -1308,6 +1450,13 @@ impl<T: BinSerialize> BinSerialize for RangeTo<T> {
 			end: T::deserialize(reader)?,
 		})
 	}
+
+	#[inline]
+	fn deserialize_par(reader: &mut BinReader<'_>) -> BinResult<Self::DeserTarget> {
+		Ok(RangeTo {
+			end: T::deserialize_par(reader)?,
+		})
+	}
 }
 
 impl<T: BinSerialize> BinSerialize for RangeToInclusive<T> {
@@ -1335,6 +1484,13 @@ impl<T: BinSerialize> BinSerialize for RangeToInclusive<T> {
 	fn deserialize(reader: &mut BinReader<'_>) -> BinResult<Self::DeserTarget> {
 		Ok(RangeToInclusive {
 			end: T::deserialize(reader)?,
+		})
+	}
+
+	#[inline]
+	fn deserialize_par(reader: &mut BinReader<'_>) -> BinResult<Self::DeserTarget> {
+		Ok(RangeToInclusive {
+			end: T::deserialize_par(reader)?,
 		})
 	}
 }
@@ -1750,6 +1906,11 @@ macro_rules! impl_tuple {
 			#[inline]
 			fn deserialize(reader: &mut BinReader<'_>) -> BinResult<Self::DeserTarget> {
 				Ok(($($name::deserialize(reader)?,)+))
+			}
+
+			#[inline]
+			fn deserialize_par(reader: &mut BinReader<'_>) -> BinResult<Self::DeserTarget> {
+				Ok(($($name::deserialize_par(reader)?,)+))
 			}
 		}
 	};

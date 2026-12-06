@@ -730,10 +730,10 @@ fn error_display_reflect_error_source_and_error_report() {
 
 	let wrapped = BinReflectError::from(BinError::InvalidUtf8);
 	assert!(wrapped.source().is_some());
-	assert_eq!(wrapped.to_string(), "invalid utf-8");
+	assert_eq!(wrapped.to_string(), "failed to deserialize reflected field");
 
 	let report = BinErrorReport::from_error(&wrapped).context("loading config");
-	assert_eq!(report.message, "invalid utf-8");
+	assert_eq!(report.message, "failed to deserialize reflected field");
 	assert_eq!(
 		report.contexts,
 		vec![
@@ -743,7 +743,7 @@ fn error_display_reflect_error_source_and_error_report() {
 	);
 	assert_eq!(
 		report.to_string(),
-		"invalid utf-8: invalid utf-8: loading config"
+		"failed to deserialize reflected field: invalid utf-8: loading config"
 	);
 	assert_roundtrip_with_len(&report);
 
@@ -1108,5 +1108,391 @@ fn par_nested_and_error_propagation() {
 	assert_eq!(
 		from_bytes_par::<OuterPar>(&trailing),
 		Err(BinError::TrailingBytes(1))
+	);
+}
+
+
+#[test]
+fn deserialize_par_propagates_through_all_std_containers() {
+	use std::ops::{Range, RangeFrom, RangeInclusive, RangeTo, RangeToInclusive};
+	use std::sync::atomic::{AtomicUsize, Ordering};
+
+	static SEQ_CALLS: AtomicUsize = AtomicUsize::new(0);
+	static PAR_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+	#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+	struct TrackedPar(u32);
+
+	impl BinSerialize for TrackedPar {
+		type DeserTarget = Self;
+		type ArrayAlgorithm<const N: usize> = bin_serialize::StandardArrayAlgorithm;
+		type SequenceAlgorithm = ScanningSequenceAlgorithm;
+		const FIXED_WIDTH: Option<usize> = None;
+
+		fn serialize(&self, buffer: &mut Vec<u8>) {
+			self.0.serialize(buffer);
+		}
+
+		fn serialized_len(&self) -> usize {
+			4
+		}
+
+		fn serialized_len_at(bytes: &[u8], offset: usize) -> BinResult<usize> {
+			u32::serialized_len_at(bytes, offset)
+		}
+
+		fn deserialize(reader: &mut BinReader<'_>) -> BinResult<Self> {
+			SEQ_CALLS.fetch_add(1, Ordering::Relaxed);
+			Ok(Self(u32::deserialize(reader)?))
+		}
+
+		fn deserialize_par(reader: &mut BinReader<'_>) -> BinResult<Self> {
+			PAR_CALLS.fetch_add(1, Ordering::Relaxed);
+			Ok(Self(u32::deserialize(reader)?))
+		}
+	}
+
+	#[derive(Debug, Clone, PartialEq, Eq)]
+	struct TrackedFixedPar(u32);
+
+	impl BinSerialize for TrackedFixedPar {
+		type DeserTarget = Self;
+		type ArrayAlgorithm<const N: usize> = bin_serialize::StandardArrayAlgorithm;
+		type SequenceAlgorithm = FixedSequenceAlgorithm;
+		const FIXED_WIDTH: Option<usize> = Some(4);
+
+		fn serialize(&self, buffer: &mut Vec<u8>) {
+			self.0.serialize(buffer);
+		}
+
+		fn deserialize(reader: &mut BinReader<'_>) -> BinResult<Self> {
+			SEQ_CALLS.fetch_add(1, Ordering::Relaxed);
+			Ok(Self(u32::deserialize(reader)?))
+		}
+
+		fn encode_region(&self, destination: &mut [u8]) -> BinResult<()> {
+			self.0.encode_region(destination)
+		}
+
+		fn decode_region(bytes: &[u8]) -> BinResult<Self> {
+			SEQ_CALLS.fetch_add(1, Ordering::Relaxed);
+			Ok(Self(u32::decode_region(bytes)?))
+		}
+
+		fn deserialize_par(reader: &mut BinReader<'_>) -> BinResult<Self> {
+			PAR_CALLS.fetch_add(1, Ordering::Relaxed);
+			Ok(Self(u32::deserialize(reader)?))
+		}
+	}
+
+	let check = |expected_par: usize, f: &dyn Fn()| {
+		SEQ_CALLS.store(0, Ordering::Relaxed);
+		PAR_CALLS.store(0, Ordering::Relaxed);
+		f();
+		assert_eq!(SEQ_CALLS.load(Ordering::Relaxed), 0);
+		assert_eq!(PAR_CALLS.load(Ordering::Relaxed), expected_par);
+	};
+
+	check(1, &|| {
+		let v = Some(TrackedPar(1));
+		assert_eq!(from_bytes_par::<Option<TrackedPar>>(&to_bytes(&v)), Ok(v));
+	});
+	check(1, &|| {
+		let v: Result<TrackedPar, TrackedPar> = Ok(TrackedPar(2));
+		assert_eq!(
+			from_bytes_par::<Result<TrackedPar, TrackedPar>>(&to_bytes(&v)),
+			Ok(v)
+		);
+	});
+	check(1, &|| {
+		let v: Result<TrackedPar, TrackedPar> = Err(TrackedPar(3));
+		assert_eq!(
+			from_bytes_par::<Result<TrackedPar, TrackedPar>>(&to_bytes(&v)),
+			Ok(v)
+		);
+	});
+	check(1, &|| {
+		let v = Box::new(TrackedPar(4));
+		assert_eq!(from_bytes_par::<Box<TrackedPar>>(&to_bytes(&v)), Ok(v));
+	});
+	check(1, &|| {
+		let v = Arc::new(TrackedPar(5));
+		assert_eq!(from_bytes_par::<Arc<TrackedPar>>(&to_bytes(&v)), Ok(v));
+	});
+	check(1, &|| {
+		let v = Rc::new(TrackedPar(6));
+		assert_eq!(from_bytes_par::<Rc<TrackedPar>>(&to_bytes(&v)), Ok(v));
+	});
+	check(2, &|| {
+		let v = vec![TrackedPar(7), TrackedPar(8)];
+		assert_eq!(from_bytes_par::<Vec<TrackedPar>>(&to_bytes(&v)), Ok(v));
+	});
+	check(2, &|| {
+		let v = vec![TrackedFixedPar(9), TrackedFixedPar(10)];
+		assert_eq!(
+			from_bytes_par::<Vec<TrackedFixedPar>>(&to_bytes(&v)),
+			Ok(v)
+		);
+	});
+	check(2, &|| {
+		let v = [TrackedPar(11), TrackedPar(12)];
+		assert_eq!(from_bytes_par::<[TrackedPar; 2]>(&to_bytes(&v)), Ok(v));
+	});
+	check(2, &|| {
+		let v = vec![[TrackedFixedPar(13), TrackedFixedPar(14)]];
+		assert_eq!(
+			from_bytes_par::<Vec<[TrackedFixedPar; 2]>>(&to_bytes(&v)),
+			Ok(v)
+		);
+	});
+	check(2, &|| {
+		let v: Cow<'static, [TrackedPar]> = Cow::Owned(vec![TrackedPar(15), TrackedPar(16)]);
+		assert_eq!(
+			from_bytes_par::<Cow<'static, [TrackedPar]>>(&to_bytes(&v)),
+			Ok(v)
+		);
+	});
+	check(2, &|| {
+		let v: Box<[TrackedPar]> = vec![TrackedPar(17), TrackedPar(18)].into_boxed_slice();
+		assert_eq!(from_bytes_par::<Box<[TrackedPar]>>(&to_bytes(&v)), Ok(v));
+	});
+	check(2, &|| {
+		let v: Arc<[TrackedPar]> = Arc::from(vec![TrackedPar(19), TrackedPar(20)]);
+		assert_eq!(from_bytes_par::<Arc<[TrackedPar]>>(&to_bytes(&v)), Ok(v));
+	});
+	check(2, &|| {
+		let v: Rc<[TrackedPar]> = Rc::from(vec![TrackedPar(21), TrackedPar(22)]);
+		assert_eq!(from_bytes_par::<Rc<[TrackedPar]>>(&to_bytes(&v)), Ok(v));
+	});
+	check(2, &|| {
+		let v = VecDeque::from([TrackedPar(23), TrackedPar(24)]);
+		assert_eq!(from_bytes_par::<VecDeque<TrackedPar>>(&to_bytes(&v)), Ok(v));
+	});
+	check(2, &|| {
+		let v = LinkedList::from([TrackedPar(25), TrackedPar(26)]);
+		assert_eq!(
+			from_bytes_par::<LinkedList<TrackedPar>>(&to_bytes(&v)),
+			Ok(v)
+		);
+	});
+	check(2, &|| {
+		let mut v = HashMap::new();
+		v.insert(TrackedPar(27), TrackedPar(28));
+		assert_eq!(
+			from_bytes_par::<HashMap<TrackedPar, TrackedPar>>(&to_bytes(&v)),
+			Ok(v)
+		);
+	});
+	check(2, &|| {
+		let mut v = BTreeMap::new();
+		v.insert(TrackedPar(29), TrackedPar(30));
+		assert_eq!(
+			from_bytes_par::<BTreeMap<TrackedPar, TrackedPar>>(&to_bytes(&v)),
+			Ok(v)
+		);
+	});
+	check(2, &|| {
+		let v = HashSet::from([TrackedPar(31), TrackedPar(32)]);
+		assert_eq!(from_bytes_par::<HashSet<TrackedPar>>(&to_bytes(&v)), Ok(v));
+	});
+	check(2, &|| {
+		let v = BTreeSet::from([TrackedPar(33), TrackedPar(34)]);
+		assert_eq!(from_bytes_par::<BTreeSet<TrackedPar>>(&to_bytes(&v)), Ok(v));
+	});
+	check(2, &|| {
+		let v = TrackedPar(35)..TrackedPar(36);
+		assert_eq!(from_bytes_par::<Range<TrackedPar>>(&to_bytes(&v)), Ok(v));
+	});
+	check(2, &|| {
+		let v = TrackedPar(37)..=TrackedPar(38);
+		assert_eq!(
+			from_bytes_par::<RangeInclusive<TrackedPar>>(&to_bytes(&v)),
+			Ok(v)
+		);
+	});
+	check(1, &|| {
+		let v = TrackedPar(39)..;
+		assert_eq!(
+			from_bytes_par::<RangeFrom<TrackedPar>>(&to_bytes(&v)),
+			Ok(v)
+		);
+	});
+	check(1, &|| {
+		let v = ..TrackedPar(40);
+		assert_eq!(from_bytes_par::<RangeTo<TrackedPar>>(&to_bytes(&v)), Ok(v));
+	});
+	check(1, &|| {
+		let v = ..=TrackedPar(41);
+		assert_eq!(
+			from_bytes_par::<RangeToInclusive<TrackedPar>>(&to_bytes(&v)),
+			Ok(v)
+		);
+	});
+	check(3, &|| {
+		let v = (TrackedPar(42), TrackedPar(43), TrackedPar(44));
+		assert_eq!(
+			from_bytes_par::<(TrackedPar, TrackedPar, TrackedPar)>(&to_bytes(&v)),
+			Ok(v)
+		);
+	});
+}
+
+#[test]
+fn default_serialized_len_uses_fixed_width_fast_path() {
+	#[derive(Debug, PartialEq)]
+	struct MinimalFixed(u32);
+
+	impl BinSerialize for MinimalFixed {
+		type DeserTarget = Self;
+		type ArrayAlgorithm<const N: usize> = bin_serialize::StandardArrayAlgorithm;
+		type SequenceAlgorithm = FixedSequenceAlgorithm;
+		const FIXED_WIDTH: Option<usize> = Some(4);
+
+		fn serialize(&self, _buffer: &mut Vec<u8>) {
+			panic!("serialized_len should not call serialize when FIXED_WIDTH is Some");
+		}
+
+		fn deserialize(_reader: &mut BinReader<'_>) -> BinResult<Self> {
+			panic!("serialized_len_at should not call deserialize when FIXED_WIDTH is Some");
+		}
+	}
+
+	assert_eq!(MinimalFixed(7).serialized_len(), 4);
+	assert_eq!(MinimalFixed::serialized_len_at(&[0, 1, 2, 3], 0), Ok(4));
+	assert_eq!(
+		MinimalFixed::serialized_len_at(&[0, 1, 2], 0),
+		Err(BinError::UnexpectedEof {
+			needed: 4,
+			remaining: 3,
+		})
+	);
+}
+
+#[test]
+fn primitive_sequence_and_adaptive_array_sequences_round_trip() {
+	// Test all primitive numeric Vec types including unaligned prefixes inside a tuple.
+	let payload = (
+		0xABu8, // forces 1-byte misalignment for following slices
+		vec![1u16, 2, u16::MAX],
+		vec![10u32, 20, u32::MAX],
+		vec![100u64, 200, u64::MAX],
+		vec![1000u128, u128::MAX],
+		vec![-1i8, 0, i8::MAX],
+		vec![-2i16, 0, i16::MAX],
+		vec![-3i32, 0, i32::MAX],
+		vec![-4i64, 0, i64::MAX],
+		vec![-5i128, 0, i128::MAX],
+		vec![-1.5f32, 0.0, 42.25],
+		vec![-2.5f64, 0.0, 99.125],
+	);
+	let bytes = assert_roundtrip_with_len(&payload);
+	fn assert_par_eq<T: BinSerialize<DeserTarget = T> + PartialEq + std::fmt::Debug>(bytes: &[u8], expected: T) {
+		assert_eq!(from_bytes_par::<T>(bytes), Ok(expected));
+	}
+	assert_par_eq(&bytes, payload);
+
+	// Empty primitive Vecs and truncated buffers.
+	assert_roundtrip_with_len(&Vec::<u64>::new());
+	assert_eq!(
+		from_bytes::<Vec<u32>>(&[2, 1, 2, 3]),
+		Err(BinError::UnexpectedEof {
+			needed: 8,
+			remaining: 3,
+		})
+	);
+
+	// AdaptiveSequenceAlgorithm on fixed-width and variable-width arrays.
+	let fixed_vecs: Vec<[f32; 3]> = vec![[1.0, 2.0, 3.0], [-4.5, 0.0, 9.25]];
+	let fixed_bytes = assert_roundtrip_with_len(&fixed_vecs);
+	assert_eq!(
+		deserialize_vec_element::<[f32; 3]>(&fixed_bytes, 1),
+		Ok([-4.5, 0.0, 9.25])
+	);
+
+	let bool_vecs: Vec<[bool; 16]> = vec![
+		[true, false, true, false, false, true, false, true, true, true, false, false, true, false, true, false],
+		[false; 16],
+	];
+	let bool_bytes = assert_roundtrip_with_len(&bool_vecs);
+	assert_eq!(bool_bytes.len(), 1 + 2 * 2);
+
+	let var_vecs: Vec<[String; 2]> = vec![
+		[String::from("short"), "a".repeat(80)],
+		[String::from(""), String::from("日本語テスト")],
+	];
+	let var_bytes = assert_roundtrip_with_len(&var_vecs);
+	assert_eq!(
+		deserialize_vec_element::<[String; 2]>(&var_bytes, 1),
+		Ok([String::from(""), String::from("日本語テスト")])
+	);
+
+	// StandardArrayAlgorithm encode_region/decode_region for fixed & variable arrays.
+	let arr_fixed = [10u32, 20u32, 30u32];
+	let mut fixed_reg = vec![0u8; 12];
+	arr_fixed.encode_region(&mut fixed_reg).unwrap();
+	assert_eq!(<[u32; 3]>::decode_region(&fixed_reg), Ok(arr_fixed));
+	assert_eq!(
+		arr_fixed.encode_region(&mut [0u8; 8]),
+		Err(BinError::InvalidRegionLength {
+			expected: 12,
+			actual: 8,
+		})
+	);
+
+	let arr_var = [Some(String::from("hi")), None];
+	let var_reg_len = arr_var.serialized_len();
+	let mut var_reg = vec![0u8; var_reg_len];
+	arr_var.encode_region(&mut var_reg).unwrap();
+	assert_eq!(
+		<[Option<String>; 2]>::decode_region(&var_reg),
+		Ok(arr_var.clone())
+	);
+	var_reg.push(0);
+	assert_eq!(
+		<[Option<String>; 2]>::decode_region(&var_reg),
+		Err(BinError::InvalidRegionLength {
+			expected: var_reg_len,
+			actual: var_reg_len + 1,
+		})
+	);
+
+	// StringCollectionAlgorithm: empty, all-short, mixed short+long, multi-byte UTF-8.
+	assert_roundtrip_with_len(&Vec::<String>::new());
+	let short_only: Vec<String> = (0..100).map(|i| format!("s-{i}")).collect();
+	assert_roundtrip_with_len(&short_only);
+	let mixed_strings = vec![
+		String::new(),
+		String::from("short"),
+		"x".repeat(63),
+		"y".repeat(64),
+		"Zażółć gęślą jaźń — こんにちは世界".repeat(4),
+	];
+	assert_roundtrip_with_len(&mixed_strings);
+}
+
+#[derive(Debug, PartialEq, BinSerialize)]
+#[bin_serialize(fixed, par)]
+struct AllTinyFixedPar {
+	a: u32,
+	b: u64,
+	c: bool,
+}
+
+#[test]
+fn par_structs_all_tiny_fixed_and_mixed_error_paths() {
+	let tiny = AllTinyFixedPar {
+		a: 10,
+		b: 20,
+		c: true,
+	};
+	let bytes = assert_roundtrip_with_len(&tiny);
+	assert_eq!(from_bytes_par::<AllTinyFixedPar>(&bytes), Ok(tiny));
+
+	// Corrupt bool byte on the last inline field.
+	let mut bad = bytes;
+	*bad.last_mut().unwrap() = 2;
+	assert_eq!(
+		from_bytes_par::<AllTinyFixedPar>(&bad),
+		Err(BinError::InvalidBool(2))
 	);
 }

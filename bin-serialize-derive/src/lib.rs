@@ -31,7 +31,7 @@ use syn::{
 ///   populate it with `Default::default()` on deserialization.
 /// - `#[bin_serialize(bound = "...")]` — override automatically inferred `where`
 ///   bounds (`bound = ""` suppresses automatic bounds).
-/// - `#[bin_serialize(debug_print)]` / `#[debug_print]` — print field offset
+/// - `#[bin_serialize(debug_print)]` / `#[debug_print]` — print per-field timing
 ///   diagnostics during deserialization.
 #[proc_macro_derive(BinSerialize, attributes(bin_serialize, debug_print))]
 pub fn derive_bin_serialize(input: TokenStream) -> TokenStream {
@@ -145,8 +145,33 @@ fn expand_bin_serialize(
 	} else {
 		general_serialize_body
 	};
+	let fixed_fields = match &input.data {
+		Data::Struct(data) => {
+			let mut types = Vec::new();
+			for field in &data.fields {
+				if !field_skip_serialize(field)? {
+					types.push(&field.ty);
+				}
+			}
+			types
+		}
+		Data::Enum(_) | Data::Union(_) => Vec::new(),
+	};
+	let fixed_size = quote! {
+		0usize #(.checked_add(match <#fixed_fields as ::bin_serialize::BinSerialize>::FIXED_WIDTH {
+			::std::option::Option::Some(width) => width,
+			::std::option::Option::None => panic!("fixed struct contains a variable-width field"),
+		}).expect("fixed binary size overflows usize"))*
+	};
 	let deserialize_body = if options.fixed {
-		deserialize_body
+		if options.debug_print {
+			deserialize_body
+		} else {
+			quote! {
+				let bytes = reader.read_exact(#fixed_size)?;
+				<Self as ::bin_serialize::BinSerialize>::decode_region(bytes)
+			}
+		}
 	} else if let Data::Struct(data) = &input.data {
 		expand_reordered_struct_deserialize(
 			ident,
@@ -168,24 +193,6 @@ fn expand_bin_serialize(
 		)?
 	} else {
 		deserialize_par_body
-	};
-	let fixed_fields = match &input.data {
-		Data::Struct(data) => {
-			let mut types = Vec::new();
-			for field in &data.fields {
-				if !field_skip_serialize(field)? {
-					types.push(&field.ty);
-				}
-			}
-			types
-		}
-		Data::Enum(_) | Data::Union(_) => Vec::new(),
-	};
-	let fixed_size = quote! {
-		0usize #(.checked_add(match <#fixed_fields as ::bin_serialize::BinSerialize>::FIXED_WIDTH {
-			::std::option::Option::Some(width) => width,
-			::std::option::Option::None => panic!("fixed struct contains a variable-width field"),
-		}).expect("fixed binary size overflows usize"))*
 	};
 	let serialized_len_body = if options.fixed {
 		quote! { #fixed_size }
@@ -242,12 +249,8 @@ fn expand_bin_serialize(
 	};
 	let serialize_body = if options.fixed {
 		quote! {
-			let start = buffer.len();
-			let size = #fixed_size;
-			let end = start.checked_add(size).expect("fixed binary size overflows buffer length");
-			buffer.resize(end, 0);
-			<Self as ::bin_serialize::BinSerialize>::encode_region(self, &mut buffer[start..end])
-				.expect("fixed encoder produced the wrong size");
+			buffer.reserve(#fixed_size);
+			#general_serialize_body
 		}
 	} else {
 		general_serialize_body
@@ -474,12 +477,8 @@ fn expand_field_accessors_impl(
 				.filter(|(i, _)| active_flags[*i])
 				.map(|(_, f)| f)
 				.collect::<Vec<_>>();
-			let fixed_preceding = preceding_fields.iter().map(|f| {
-				let preceding_ty = &f.ty;
-				quote! {
-					cursor += <#preceding_ty as ::bin_serialize::BinSerialize>::serialized_len_at(bytes, cursor)?;
-				}
-			});
+			let preceding_sizes = preceding_fields.iter().map(|f| fixed_size_of(&f.ty));
+			let target_size = fixed_size_of(ty);
 			let method_where = if options.custom_bounds.is_none() && !type_params.is_empty() {
 				let mut targets = Vec::new();
 				for preceding in &preceding_fields {
@@ -507,11 +506,10 @@ fn expand_field_accessors_impl(
 				#vis fn #method(bytes: &[u8]) -> ::bin_serialize::BinResult<#ty>
 				#method_where
 				{
-					let mut cursor = 0usize;
-					#(#fixed_preceding)*
-					let mut reader = ::bin_serialize::BinReader::new(bytes);
-					reader.skip(cursor)?;
-					<#ty as ::bin_serialize::BinSerialize>::deserialize(&mut reader)
+					let offset = 0usize #(.checked_add(#preceding_sizes).expect("fixed binary offset overflows usize"))*;
+					let size = #target_size;
+					::bin_serialize::__private::ensure_len_at(bytes, offset, size)?;
+					<#ty as ::bin_serialize::BinSerialize>::decode_region(&bytes[offset..offset + size])
 				}
 			});
 		} else {
@@ -1850,10 +1848,14 @@ where
 	let mut scan_decls = Vec::new();
 	let mut scan_fixed_fields = Vec::new();
 	let mut scan_variable_fields = Vec::new();
-	let mut mutex_decls = Vec::new();
-	let mut spawn_fields = Vec::new();
+	let mut slot_decls = Vec::new();
+	let mut needs_scope_checks = Vec::new();
+	let mut scoped_earlier = Vec::new();
+	let mut inline_all = Vec::new();
 	let mut take_fields = Vec::new();
 	let mut values = Vec::new();
+	let last_index = fields.len() - 1;
+	let mut scoped_last = quote! {};
 
 	for (index, (field_name, ty)) in fields.iter().enumerate() {
 		let start = format_ident!("__bin_field_{index}_start");
@@ -1877,43 +1879,72 @@ where
 		scan_fixed_fields.push(quote! {
 			if #fixed {
 				#start = __bin_cursor;
-				__bin_cursor += <#ty as ::bin_serialize::BinSerialize>::serialized_len_at(__bin_bytes, __bin_cursor)?;
+				let __bin_len = <#ty as ::bin_serialize::BinSerialize>::serialized_len_at(__bin_bytes, __bin_cursor)?;
+				__bin_cursor = __bin_cursor
+					.checked_add(__bin_len)
+					.ok_or(::bin_serialize::BinError::LengthOverflow(__bin_len as u64))?;
+				::bin_serialize::__private::ensure_len_at(__bin_bytes, __bin_cursor, 0)?;
 				#end = __bin_cursor;
 			}
 		});
 		scan_variable_fields.push(quote! {
 			if !#fixed {
 				#start = __bin_cursor;
-				__bin_cursor += <#ty as ::bin_serialize::BinSerialize>::serialized_len_at(__bin_bytes, __bin_cursor)?;
+				let __bin_len = <#ty as ::bin_serialize::BinSerialize>::serialized_len_at(__bin_bytes, __bin_cursor)?;
+				__bin_cursor = __bin_cursor
+					.checked_add(__bin_len)
+					.ok_or(::bin_serialize::BinError::LengthOverflow(__bin_len as u64))?;
+				::bin_serialize::__private::ensure_len_at(__bin_bytes, __bin_cursor, 0)?;
 				#end = __bin_cursor;
 			}
 		});
-		mutex_decls.push(quote! {
-			let #result: ::std::sync::Mutex<
-				::std::option::Option<::bin_serialize::BinResult<#ty>>
-			> = ::std::sync::Mutex::new(::std::option::Option::None);
+		slot_decls.push(quote! {
+			let mut #result: ::std::option::Option<::bin_serialize::BinResult<#ty>> =
+				::std::option::Option::None;
 		});
-		spawn_fields.push(quote! {
-			scope.spawn(|_| {
-				let value = (|| -> ::bin_serialize::BinResult<#ty> {
-					let mut __bin_field_reader =
-						::bin_serialize::BinReader::new(&__bin_bytes[#start..#end]);
-					let value = #deserialize;
-					if !__bin_field_reader.is_empty() {
-						return ::std::result::Result::Err(::bin_serialize::BinError::TrailingBytes(
-							__bin_field_reader.remaining(),
-						));
-					}
-					::std::result::Result::Ok(value)
-				})();
-				*#result.lock().expect("bin field result lock poisoned") =
-					::std::option::Option::Some(value);
+		let decode_field = quote! {
+			(|| -> ::bin_serialize::BinResult<#ty> {
+				let mut __bin_field_reader =
+					::bin_serialize::BinReader::new(&__bin_bytes[#start..#end]);
+				let value = #deserialize;
+				if !__bin_field_reader.is_empty() {
+					return ::std::result::Result::Err(::bin_serialize::BinError::TrailingBytes(
+						__bin_field_reader.remaining(),
+					));
+				}
+				::std::result::Result::Ok(value)
+			})()
+		};
+		inline_all.push(quote! {
+			#result = ::std::option::Option::Some(#decode_field);
+		});
+		if index < last_index {
+			let is_tiny_fixed = quote! {
+				::std::matches!(
+					<#ty as ::bin_serialize::BinSerialize>::FIXED_WIDTH,
+					::std::option::Option::Some(width) if width <= 64
+				)
+			};
+			needs_scope_checks.push(quote! {
+				|| !#is_tiny_fixed
 			});
-		});
+			scoped_earlier.push(quote! {
+				if #is_tiny_fixed {
+					#result = ::std::option::Option::Some(#decode_field);
+				} else {
+					let __bin_slot = &mut #result;
+					scope.spawn(move |_| {
+						*__bin_slot = ::std::option::Option::Some(#decode_field);
+					});
+				}
+			});
+		} else {
+			scoped_last = quote! {
+				#result = ::std::option::Option::Some(#decode_field);
+			};
+		}
 		take_fields.push(quote! {
 			let #value = #result
-				.into_inner()
-				.expect("bin field result lock poisoned")
 				.expect("bin field worker did not write result")?;
 		});
 		values.push(quote! { #value });
@@ -1927,10 +1958,16 @@ where
 		#(#scan_decls)*
 		#(#scan_fixed_fields)*
 		#(#scan_variable_fields)*
-		#(#mutex_decls)*
-		::bin_serialize::__private::rayon::scope(|scope| {
-			#(#spawn_fields)*
-		});
+		#(#slot_decls)*
+		let __bin_needs_scope = false #(#needs_scope_checks)*;
+		if __bin_needs_scope {
+			::bin_serialize::__private::rayon::scope(|scope| {
+				#(#scoped_earlier)*
+				#scoped_last
+			});
+		} else {
+			#(#inline_all)*
+		}
 		reader.skip(__bin_cursor - __bin_base)?;
 		#(#take_fields)*
 		#build_value

@@ -177,6 +177,9 @@ pub trait BinSerialize {
 
 	/// Returns the exact number of bytes [`Self::serialize`] will write.
 	fn serialized_len(&self) -> usize {
+		if let Some(width) = Self::FIXED_WIDTH {
+			return width;
+		}
 		let mut buffer = Vec::new();
 		self.serialize(&mut buffer);
 		buffer.len()
@@ -185,6 +188,10 @@ pub trait BinSerialize {
 	/// Returns the serialized byte length of the value starting at `offset` in
 	/// `bytes` without fully materializing it where possible.
 	fn serialized_len_at(bytes: &[u8], offset: usize) -> BinResult<usize> {
+		if let Some(width) = Self::FIXED_WIDTH {
+			crate::format::ensure_len_at(bytes, offset, width)?;
+			return Ok(width);
+		}
 		crate::format::ensure_len_at(bytes, offset, 0)?;
 		let mut reader = BinReader::new(&bytes[offset..]);
 		let _ = Self::deserialize(&mut reader)?;
@@ -256,6 +263,10 @@ pub trait BinarySequenceAlgorithm<T: BinSerialize> {
 
 	fn deserialize(reader: &mut BinReader<'_>) -> BinResult<Vec<T::DeserTarget>>;
 
+	fn deserialize_par(reader: &mut BinReader<'_>) -> BinResult<Vec<T::DeserTarget>> {
+		Self::deserialize(reader)
+	}
+
 	fn deserialize_element(
 		bytes: &[u8],
 		offset: usize,
@@ -278,6 +289,9 @@ pub trait BinaryArrayAlgorithm<T: BinSerialize, const N: usize> {
 	fn serialized_len(values: &[T; N]) -> usize;
 	fn serialized_len_at(bytes: &[u8], offset: usize) -> BinResult<usize>;
 	fn deserialize(reader: &mut BinReader<'_>) -> BinResult<[T::DeserTarget; N]>;
+	fn deserialize_par(reader: &mut BinReader<'_>) -> BinResult<[T::DeserTarget; N]> {
+		Self::deserialize(reader)
+	}
 	fn encode_region(values: &[T; N], destination: &mut [u8]) -> BinResult<()>;
 	fn decode_region(bytes: &[u8]) -> BinResult<[T::DeserTarget; N]>;
 }
@@ -308,7 +322,9 @@ impl fmt::Display for BinReflectError {
 			Self::InactiveVariant { index } => {
 				write!(f, "reflected enum variant {index} is not active")
 			}
-			Self::Deserialize(error) => write!(f, "{error}"),
+			Self::Deserialize(_) => {
+				write!(f, "failed to deserialize reflected field")
+			}
 		}
 	}
 }
@@ -396,7 +412,8 @@ pub trait BinReflect {
 		None
 	}
 
-	/// Serializes the field or active variant payload at `index` into `buffer`.
+	/// Appends the serialized field or active variant payload at `index` to
+	/// `buffer` without clearing existing contents.
 	fn get_field(
 		&self,
 		index: usize,

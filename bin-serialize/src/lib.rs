@@ -38,7 +38,10 @@
 //!
 //! # Wire Format
 //!
-//! The wire format is self-consistent and deterministic for any given schema.
+//! The wire format is self-consistent and deterministic for any given schema,
+//! except for unordered hash collections (`HashMap`, `HashSet`) whose entry
+//! order follows their hasher's iteration order (use `BTreeMap` / `BTreeSet`
+//! when byte-for-byte determinism is required).
 //!
 //! ## Primitives & Markers
 //!
@@ -92,19 +95,25 @@
 //!   bits in the final byte are zeroed on encode and ignored on decode.
 //! - Other `[T; N]` ([`StandardArrayAlgorithm`]): `N` elements back-to-back
 //!   with no length prefix; `FIXED_WIDTH = Some(width * N)` when `T` is
-//!   fixed-width.
+//!   fixed-width. Sequences of `[T; N]` use [`AdaptiveSequenceAlgorithm`],
+//!   selecting fixed-width bulk encoding when `[T; N]` has a fixed width.
 //! - `Vec<u8>` / `[u8]` ([`ByteSequenceAlgorithm`]): QUIC byte length followed
 //!   by raw bytes.
 //! - `Vec<bool>`: uses [`FixedSequenceAlgorithm`] (1 byte per `bool`, **not**
 //!   bit-packed).
 //! - `Vec<T>`, `[T]`, `Cow<'a, [T]>`, `Box<[T]>`, `Arc<[T]>`, `Rc<[T]>`:
 //!   delegates to `T::SequenceAlgorithm` (identical wire layout to `[T]`,
-//!   including [`ByteSequenceAlgorithm`] for `[u8]` and
+//!   including [`ByteSequenceAlgorithm`] for `[u8]`,
+//!   [`PrimitiveSequenceAlgorithm`] for fixed-width numeric primitives, and
 //!   [`StringCollectionAlgorithm`] for `[String]`).
 //! - `VecDeque<T>`, `LinkedList<T>`, `HashSet<T, S>`, `BTreeSet<T>`: QUIC
 //!   element count followed by elements (any `S: BuildHasher + Default`).
+//!   `HashSet` serializes in iteration order (non-deterministic with
+//!   `RandomState`); use `BTreeSet` for deterministic output.
 //! - `HashMap<K, V, S>`, `BTreeMap<K, V>`: QUIC entry count followed by
 //!   alternating `(key, value)` pairs (any `S: BuildHasher + Default`).
+//!   `HashMap` serializes in iteration order (non-deterministic with
+//!   `RandomState`); use `BTreeMap` for deterministic output.
 //! - `Option<T>`: 1-byte `bool` tag (`0` = `None`, `1` = `Some` followed by `T`).
 //! - `Result<T, E>`: 1-byte tag (`0` = `Ok` followed by `T`, `1` = `Err`
 //!   followed by `E`); any other byte returns [`BinError::InvalidEnumTag`].
@@ -112,7 +121,9 @@
 //!   `FIXED_WIDTH = None`).
 //! - Ranges: `RangeFull` (`FIXED_WIDTH = Some(0)`), `Range<T>` and
 //!   `RangeInclusive<T>` (`start` followed by `end`), `RangeFrom<T>` (`start`),
-//!   `RangeTo<T>` and `RangeToInclusive<T>` (`end`).
+//!   `RangeTo<T>` and `RangeToInclusive<T>` (`end`). `RangeInclusive<T>`
+//!   deserializes via `RangeInclusive::new(start, end)`, so any exhausted
+//!   iterator state is not preserved across round-trips.
 //! - Tuples `(A,)` through `(A, B, C, D, E, F, G, H, I, J, K, L)` (1 to 12
 //!   elements): elements concatenated in order (`FIXED_WIDTH = None`).
 //!
@@ -165,15 +176,16 @@
 //! - `#[bin_serialize(par)]` (struct): opt-in parallel field decoding inside
 //!   [`from_bytes_par`] / [`BinSerialize::deserialize_par`] using `rayon::scope`
 //!   (requires `Send` on active generic field types when the struct has at
-//!   least two active fields). Structs without `par` impose no `Send` bounds
-//!   and propagate `deserialize_par` sequentially into nested fields.
+//!   least two active fields). Structs without `par` and standard containers
+//!   impose no `Send` bounds and propagate `deserialize_par` sequentially into
+//!   nested values.
 //! - `#[bin_serialize(skip)]` (struct field): omit from wire format and restore
 //!   via [`Default::default()`].
 //! - `#[bin_serialize(bound = "...")]`, `#[bin_reflect(bound = "...")]`,
 //!   `#[bin_versioned(bound = "...")]`: replace automatically inferred `where`
 //!   bounds (pass `bound = ""` to suppress automatic bounds entirely).
 //! - `#[bin_serialize(debug_print)]` or `#[debug_print]`: print per-field
-//!   offset diagnostics during deserialization.
+//!   timing diagnostics during deserialization.
 //! - `#[bin_reflect(skip)]` (struct field): omit from [`BinReflect`] metadata
 //!   and field access.
 //! - `#[bin_versioned(latest = TargetType)]` (enum): derive [`BinVersioned`]
@@ -192,8 +204,9 @@ mod impls;
 mod reader;
 
 pub use algorithms::{
-	ByteSequenceAlgorithm, FixedSequenceAlgorithm, PackedBoolArrayAlgorithm,
-	ScanningSequenceAlgorithm, StandardArrayAlgorithm, StringCollectionAlgorithm,
+	AdaptiveSequenceAlgorithm, ByteSequenceAlgorithm, FixedSequenceAlgorithm,
+	PackedBoolArrayAlgorithm, PrimitiveSequenceAlgorithm, ScanningSequenceAlgorithm,
+	StandardArrayAlgorithm, StringCollectionAlgorithm,
 };
 pub use api::*;
 pub use bin_serialize_derive::{BinFormat, BinReflect, BinSerialize, BinVersioned};
