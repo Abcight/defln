@@ -217,6 +217,7 @@ pub mod __private {
 	pub use crate::algorithms::{
 		decode_region_via_deserialize, encode_region_via_serialize,
 	};
+	pub use crate::api::ValidatedRegionMode;
 	pub use crate::format::ensure_len_at;
 	pub use rayon;
 }

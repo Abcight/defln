@@ -137,6 +137,24 @@ impl fmt::Display for BinError {
 
 impl Error for BinError {}
 
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ValidatedRegionMode {
+	Unsupported,
+	Infallible,
+	ValidateFirst,
+}
+
+impl ValidatedRegionMode {
+	pub const fn combine(self, other: Self) -> Self {
+		match (self, other) {
+			(Self::Unsupported, _) | (_, Self::Unsupported) => Self::Unsupported,
+			(Self::ValidateFirst, _) | (_, Self::ValidateFirst) => Self::ValidateFirst,
+			(Self::Infallible, Self::Infallible) => Self::Infallible,
+		}
+	}
+}
+
 /// Binary serialization and deserialization trait.
 ///
 /// Most user types should use `#[derive(BinSerialize)]` (see crate-level docs
@@ -157,6 +175,9 @@ pub trait BinSerialize {
 	/// `Some(width)` when every serialized value occupies exactly that many
 	/// bytes; `None` for variable-width layouts.
 	const FIXED_WIDTH: Option<usize>;
+
+	#[doc(hidden)]
+	const VALIDATED_REGION_MODE: ValidatedRegionMode = ValidatedRegionMode::Unsupported;
 
 	/// Appends the serialized representation of `self` to `buffer`.
 	fn serialize(&self, buffer: &mut Vec<u8>);
@@ -209,6 +230,25 @@ pub trait BinSerialize {
 	/// Decodes one value from an exact-sized `bytes` slice.
 	fn decode_region(bytes: &[u8]) -> BinResult<Self::DeserTarget> {
 		crate::algorithms::decode_region_via_deserialize::<Self>(bytes)
+	}
+
+	#[doc(hidden)]
+	#[inline]
+	fn validate_region(bytes: &[u8]) -> BinResult<()> {
+		Self::decode_region(bytes).map(|_| ())
+	}
+
+	#[doc(hidden)]
+	#[inline]
+	fn is_valid_region(bytes: &[u8]) -> bool {
+		Self::validate_region(bytes).is_ok()
+	}
+
+	#[doc(hidden)]
+	#[inline]
+	fn decode_validated_region(bytes: &[u8]) -> Self::DeserTarget {
+		Self::decode_region(bytes)
+			.expect("decode_validated_region called without prior validate_region")
 	}
 
 	/// Deserializes `self` using parallel decoding for structs annotated with
@@ -285,6 +325,9 @@ pub trait BinarySequenceAlgorithm<T: BinSerialize> {
 pub trait BinaryArrayAlgorithm<T: BinSerialize, const N: usize> {
 	const FIXED_WIDTH: Option<usize>;
 
+	#[doc(hidden)]
+	const VALIDATED_REGION_MODE: ValidatedRegionMode = ValidatedRegionMode::Unsupported;
+
 	fn serialize(values: &[T; N], buffer: &mut Vec<u8>);
 	fn serialized_len(values: &[T; N]) -> usize;
 	fn serialized_len_at(bytes: &[u8], offset: usize) -> BinResult<usize>;
@@ -294,6 +337,25 @@ pub trait BinaryArrayAlgorithm<T: BinSerialize, const N: usize> {
 	}
 	fn encode_region(values: &[T; N], destination: &mut [u8]) -> BinResult<()>;
 	fn decode_region(bytes: &[u8]) -> BinResult<[T::DeserTarget; N]>;
+
+	#[doc(hidden)]
+	#[inline]
+	fn validate_region(bytes: &[u8]) -> BinResult<()> {
+		Self::decode_region(bytes).map(|_| ())
+	}
+
+	#[doc(hidden)]
+	#[inline]
+	fn is_valid_region(bytes: &[u8]) -> bool {
+		Self::validate_region(bytes).is_ok()
+	}
+
+	#[doc(hidden)]
+	#[inline]
+	fn decode_validated_region(bytes: &[u8]) -> [T::DeserTarget; N] {
+		Self::decode_region(bytes)
+			.expect("decode_validated_region called without prior validate_region")
+	}
 }
 
 /// Error returned by [`BinReflect::get_field`] and [`BinReflect::set_field`].

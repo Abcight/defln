@@ -19,6 +19,24 @@ fn panic_quic_len_overflow(value: u64) -> ! {
 	panic!("binary length {value} exceeds QUIC varint maximum {MAX_QUIC_LEN}");
 }
 
+#[cold]
+#[inline(never)]
+fn unexpected_eof_at(needed: usize, remaining: usize) -> BinError {
+	BinError::UnexpectedEof { needed, remaining }
+}
+
+#[cold]
+#[inline(never)]
+fn non_canonical_length(value: u64) -> BinError {
+	BinError::NonCanonicalLength(value)
+}
+
+#[cold]
+#[inline(never)]
+fn length_overflow(value: u64) -> BinError {
+	BinError::LengthOverflow(value)
+}
+
 #[inline]
 pub(crate) fn write_len(buffer: &mut Vec<u8>, len: usize) {
 	let value = len as u64;
@@ -55,7 +73,7 @@ pub(crate) fn read_len(reader: &mut BinReader<'_>) -> BinResult<usize> {
 		let second = reader.read_u8()?;
 		let value = (usize::from(first & 0x3f) << 8) | usize::from(second);
 		if value < 0x40 {
-			return Err(BinError::NonCanonicalLength(value as u64));
+			return Err(non_canonical_length(value as u64));
 		}
 		return Ok(value);
 	}
@@ -133,10 +151,7 @@ pub(crate) fn read_u8_at(bytes: &[u8], offset: usize) -> BinResult<u8> {
 	if let Some(&byte) = bytes.get(offset) {
 		Ok(byte)
 	} else {
-		Err(BinError::UnexpectedEof {
-			needed: 1,
-			remaining: 0,
-		})
+		Err(unexpected_eof_at(1, 0))
 	}
 }
 
@@ -144,10 +159,7 @@ pub(crate) fn read_u8_at(bytes: &[u8], offset: usize) -> BinResult<u8> {
 pub fn ensure_len_at(bytes: &[u8], offset: usize, len: usize) -> BinResult<()> {
 	let remaining = bytes.len().saturating_sub(offset);
 	if offset > bytes.len() || remaining < len {
-		return Err(BinError::UnexpectedEof {
-			needed: len,
-			remaining,
-		});
+		return Err(unexpected_eof_at(len, remaining));
 	}
 	Ok(())
 }
@@ -227,7 +239,19 @@ pub(crate) fn serialized_len_of_pairs<K: BinSerialize, V: BinSerialize>(
 	let (len, prefix_len) = read_len_at_with_prefix_len(bytes, offset)?;
 	let mut cursor = offset
 		.checked_add(prefix_len)
-		.ok_or(BinError::LengthOverflow(prefix_len as u64))?;
+		.ok_or_else(|| length_overflow(prefix_len as u64))?;
+	if let (Some(key_width), Some(val_width)) = (K::FIXED_WIDTH, V::FIXED_WIDTH) {
+		let entry_width = key_width
+			.checked_add(val_width)
+			.ok_or_else(|| length_overflow(val_width as u64))?;
+		let payload_len = len
+			.checked_mul(entry_width)
+			.ok_or_else(|| length_overflow(len as u64))?;
+		ensure_len_at(bytes, cursor, payload_len)?;
+		return prefix_len
+			.checked_add(payload_len)
+			.ok_or_else(|| length_overflow(payload_len as u64));
+	}
 	for _ in 0..len {
 		cursor = advance_by_value::<K>(bytes, cursor)?;
 		cursor = advance_by_value::<V>(bytes, cursor)?;

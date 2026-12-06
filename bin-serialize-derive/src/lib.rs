@@ -215,11 +215,18 @@ fn expand_bin_serialize(
 	} else {
 		quote! { ::bin_serialize::ScanningSequenceAlgorithm }
 	};
-	let (fixed_width, region_methods) = if options.fixed {
+	let (fixed_width, validated_region_mode, region_methods) = if options.fixed {
 		let fixed_serialize_body = expand_fixed_struct_serialize(&input.data)?;
 		let fixed_deserialize_body = expand_fixed_struct_deserialize(&input.data)?;
+		let fixed_validate_body = expand_fixed_struct_validate(&input.data)?;
+		let fixed_is_valid_body = expand_fixed_struct_is_valid(&input.data)?;
+		let fixed_decode_validated_body = expand_fixed_struct_decode_validated(&input.data)?;
 		(
 			quote! { ::std::option::Option::Some(#fixed_size) },
+			quote! {
+				::bin_serialize::__private::ValidatedRegionMode::Infallible
+					#(.combine(<#fixed_fields as ::bin_serialize::BinSerialize>::VALIDATED_REGION_MODE))*
+			},
 			quote! {
 				#[inline]
 				fn encode_region(&self, bytes: &mut [u8]) -> ::bin_serialize::BinResult<()> {
@@ -231,11 +238,27 @@ fn expand_bin_serialize(
 				fn decode_region(bytes: &[u8]) -> ::bin_serialize::BinResult<Self> {
 					#fixed_deserialize_body
 				}
+
+				#[inline]
+				fn validate_region(bytes: &[u8]) -> ::bin_serialize::BinResult<()> {
+					#fixed_validate_body
+				}
+
+				#[inline]
+				fn is_valid_region(bytes: &[u8]) -> bool {
+					#fixed_is_valid_body
+				}
+
+				#[inline]
+				fn decode_validated_region(bytes: &[u8]) -> Self {
+					#fixed_decode_validated_body
+				}
 			},
 		)
 	} else {
 		(
 			quote! { ::std::option::Option::None },
+			quote! { ::bin_serialize::__private::ValidatedRegionMode::Unsupported },
 			quote! {
 				fn encode_region(&self, bytes: &mut [u8]) -> ::bin_serialize::BinResult<()> {
 					::bin_serialize::__private::encode_region_via_serialize(self, bytes)
@@ -263,15 +286,18 @@ fn expand_bin_serialize(
 			type ArrayAlgorithm<const __BIN_ARRAY_LEN: usize> = ::bin_serialize::StandardArrayAlgorithm;
 			type SequenceAlgorithm = #sequence_algorithm;
 			const FIXED_WIDTH: ::std::option::Option<usize> = #fixed_width;
+			const VALIDATED_REGION_MODE: ::bin_serialize::__private::ValidatedRegionMode = #validated_region_mode;
 
 			fn serialize(&self, buffer: &mut ::std::vec::Vec<u8>) {
 				#serialize_body
 			}
 
+			#[inline]
 			fn serialized_len(&self) -> usize {
 				#serialized_len_body
 			}
 
+			#[inline]
 			fn serialized_len_at(
 				bytes: &[u8],
 				offset: usize,
@@ -409,6 +435,132 @@ fn expand_fixed_struct_deserialize(
 	})
 }
 
+fn expand_fixed_struct_validate(
+	data: &Data,
+) -> syn::Result<proc_macro2::TokenStream> {
+	let Data::Struct(data) = data else {
+		return Ok(quote! {});
+	};
+	let mut sizes = Vec::new();
+	let mut start = quote! { 0usize };
+	let mut checks = Vec::new();
+	for field in &data.fields {
+		if !field_skip_serialize(field)? {
+			let ty = &field.ty;
+			let size = fixed_size_of(ty);
+			sizes.push(size.clone());
+			let end = quote! { #start + #size };
+			checks.push(quote! {
+				if !matches!(
+					<#ty as ::bin_serialize::BinSerialize>::VALIDATED_REGION_MODE,
+					::bin_serialize::__private::ValidatedRegionMode::Infallible
+				) {
+					<#ty as ::bin_serialize::BinSerialize>::validate_region(&bytes[#start..#end])?;
+				}
+			});
+			start = end;
+		}
+	}
+	let expected = quote! { 0usize #(+ #sizes)* };
+	Ok(quote! {
+		if bytes.len() != #expected {
+			return ::std::result::Result::Err(::bin_serialize::BinError::InvalidRegionLength {
+				expected: #expected,
+				actual: bytes.len(),
+			});
+		}
+		#(#checks)*
+		::std::result::Result::Ok(())
+	})
+}
+
+fn expand_fixed_struct_is_valid(
+	data: &Data,
+) -> syn::Result<proc_macro2::TokenStream> {
+	let Data::Struct(data) = data else {
+		return Ok(quote! { false });
+	};
+	let mut sizes = Vec::new();
+	let mut start = quote! { 0usize };
+	let mut checks = Vec::new();
+	for field in &data.fields {
+		if !field_skip_serialize(field)? {
+			let ty = &field.ty;
+			let size = fixed_size_of(ty);
+			sizes.push(size.clone());
+			let end = quote! { #start + #size };
+			checks.push(quote! {
+				(matches!(
+					<#ty as ::bin_serialize::BinSerialize>::VALIDATED_REGION_MODE,
+					::bin_serialize::__private::ValidatedRegionMode::Infallible
+				) || <#ty as ::bin_serialize::BinSerialize>::is_valid_region(&bytes[#start..#end]))
+			});
+			start = end;
+		}
+	}
+	let expected = quote! { 0usize #(+ #sizes)* };
+	Ok(quote! {
+		if bytes.len() != #expected {
+			return false;
+		}
+		let mut ok = true;
+		#(ok &= #checks;)*
+		ok
+	})
+}
+
+fn expand_fixed_struct_decode_validated(
+	data: &Data,
+) -> syn::Result<proc_macro2::TokenStream> {
+	let Data::Struct(data) = data else {
+		return Ok(quote! {});
+	};
+	let mut sizes = Vec::new();
+	let mut start = quote! { 0usize };
+	let mut values = Vec::new();
+	for field in &data.fields {
+		if field_skip_serialize(field)? {
+			values.push(quote! { ::std::default::Default::default() });
+		} else {
+			let ty = &field.ty;
+			let size = fixed_size_of(ty);
+			sizes.push(size.clone());
+			let end = quote! { #start + #size };
+			values.push(quote! {
+				<#ty as ::bin_serialize::BinSerialize>::decode_validated_region(&bytes[#start..#end])
+			});
+			start = end;
+		}
+	}
+	let expected = quote! { 0usize #(+ #sizes)* };
+	let check = quote! {
+		assert_eq!(bytes.len(), #expected, "validated fixed struct region length");
+	};
+	Ok(match &data.fields {
+		Fields::Named(fields) => {
+			let fields =
+				fields
+					.named
+					.iter()
+					.zip(values.iter())
+					.map(|(field, value)| {
+						let name = field.ident.as_ref().expect("named field");
+						quote! { #name: #value }
+					});
+			quote! { #check Self { #(#fields,)* } }
+		}
+		Fields::Unnamed(fields) => {
+			let fields = fields
+				.unnamed
+				.iter()
+				.zip(values.iter())
+				.map(|(_, value)| value);
+			quote! { #check Self(#(#fields,)*) }
+		}
+		Fields::Unit => quote! { #check Self },
+	})
+}
+
 fn fixed_size_of(ty: &Type) -> proc_macro2::TokenStream {
 	quote! {
 		match <#ty as ::bin_serialize::BinSerialize>::FIXED_WIDTH {
@@ -502,6 +654,7 @@ fn expand_field_accessors_impl(
 				quote! {}
 			};
 			accessors.push(quote! {
+				#[inline]
 				#[allow(dead_code, unused_mut, non_snake_case)]
 				#vis fn #method(bytes: &[u8]) -> ::bin_serialize::BinResult<#ty>
 				#method_where

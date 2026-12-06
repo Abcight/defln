@@ -870,6 +870,22 @@ fn string_collection_multibyte_lengths_and_element_access() {
 		deserialize_vec_element::<String>(&split_utf8, 1),
 		Err(BinError::InvalidUtf8)
 	);
+
+	// Exhaustively exercise all short string lengths 0..=63 (all_short fast path)
+	// and mixed short + >=64 lengths (general path with <=32 inline copy).
+	let all_short: Vec<String> = (0..64)
+		.map(|len| {
+			(0..len)
+				.map(|i| (b'a' + ((len + i) % 26) as u8) as char)
+				.collect()
+		})
+		.collect();
+	assert_roundtrip_with_len(&all_short);
+
+	let mut mixed = all_short;
+	mixed.push("Z".repeat(64));
+	mixed.push("Y".repeat(129));
+	assert_roundtrip_with_len(&mixed);
 }
 
 #[test]
@@ -1495,4 +1511,140 @@ fn par_structs_all_tiny_fixed_and_mixed_error_paths() {
 		from_bytes_par::<AllTinyFixedPar>(&bad),
 		Err(BinError::InvalidBool(2))
 	);
+}
+
+#[derive(Debug, PartialEq, BinSerialize)]
+#[bin_serialize(fixed)]
+struct FixedWithDropSkip {
+	id: u32,
+	flag: bool,
+	nz: NonZeroU32,
+	pair: [char; 2],
+	dur: Duration,
+	#[bin_serialize(skip)]
+	cache: String,
+}
+
+#[derive(Debug, PartialEq)]
+struct ManualFixedNonZero(u32);
+
+impl BinSerialize for ManualFixedNonZero {
+	type DeserTarget = Self;
+	type ArrayAlgorithm<const N: usize> = bin_serialize::StandardArrayAlgorithm;
+	type SequenceAlgorithm = FixedSequenceAlgorithm;
+	const FIXED_WIDTH: Option<usize> = Some(4);
+
+	fn serialize(&self, buffer: &mut Vec<u8>) {
+		self.0.serialize(buffer);
+	}
+
+	fn deserialize(reader: &mut BinReader<'_>) -> BinResult<Self> {
+		let value = u32::deserialize(reader)?;
+		if value == 0 {
+			return Err(BinError::InvalidValue {
+				type_name: "ManualFixedNonZero",
+				detail: "must be non-zero",
+			});
+		}
+		Ok(Self(value))
+	}
+}
+
+#[derive(Debug, PartialEq, BinSerialize)]
+#[bin_serialize(fixed)]
+struct FixedWrappingManual {
+	head: u16,
+	manual: ManualFixedNonZero,
+}
+
+#[test]
+fn validated_fixed_sequence_modes_and_error_positions() {
+	// 1. ValidateFirst struct with Drop skipped field, bool, NonZero, [char; 2], Duration.
+	let items: Vec<FixedWithDropSkip> = (0..7)
+		.map(|i| FixedWithDropSkip {
+			id: i,
+			flag: i % 2 == 0,
+			nz: NonZeroU32::new(i + 1).unwrap(),
+			pair: ['a', char::from_u32('A' as u32 + i).unwrap()],
+			dur: Duration::new(u64::from(i), i * 1000),
+			cache: String::new(),
+		})
+		.collect();
+	let encoded = assert_roundtrip_with_len(&items);
+	let elem_width = FixedWithDropSkip::FIXED_WIDTH.unwrap();
+	assert_eq!(encoded.len(), 1 + items.len() * elem_width);
+
+	// Corrupt the bool byte in every position (0..7: covers 4-element group and remainder)
+	// and verify the exact first invalid error is reported.
+	for bad_idx in 0..items.len() {
+		let mut bad = encoded.clone();
+		let bool_offset = 1 + bad_idx * elem_width + 4;
+		bad[bool_offset] = (bad_idx as u8) + 2;
+		if bad_idx + 1 < items.len() {
+			// Also corrupt a later element to prove we report the first invalid index.
+			bad[1 + (bad_idx + 1) * elem_width + 4] = 99;
+		}
+		assert_eq!(
+			from_bytes::<Vec<FixedWithDropSkip>>(&bad),
+			Err(BinError::InvalidBool((bad_idx as u8) + 2))
+		);
+	}
+
+	// Corrupt NonZero, char, and Duration in remainder and group positions.
+	let mut bad_nz = encoded.clone();
+	bad_nz[1 + 5 * elem_width + 5..1 + 5 * elem_width + 9].copy_from_slice(&0u32.to_le_bytes());
+	assert!(matches!(
+		from_bytes::<Vec<FixedWithDropSkip>>(&bad_nz),
+		Err(BinError::InvalidValue { type_name: "NonZeroU32", .. })
+	));
+
+	let mut bad_char = encoded.clone();
+	bad_char[1 + 2 * elem_width + 13..1 + 2 * elem_width + 17]
+		.copy_from_slice(&0xD800u32.to_le_bytes());
+	assert_eq!(
+		from_bytes::<Vec<FixedWithDropSkip>>(&bad_char),
+		Err(BinError::InvalidChar(0xD800))
+	);
+
+	let mut bad_dur = encoded.clone();
+	bad_dur[1 + 6 * elem_width + 25..1 + 6 * elem_width + 29]
+		.copy_from_slice(&1_000_000_000u32.to_le_bytes());
+	assert!(matches!(
+		from_bytes::<Vec<FixedWithDropSkip>>(&bad_dur),
+		Err(BinError::InvalidValue { type_name: "Duration", .. })
+	));
+
+	// 2. width == 1 (Vec<bool>) happy path and first-invalid error reporting.
+	let bools = vec![true, false, true, true, false, false, true, false, true];
+	let bool_bytes = assert_roundtrip_with_len(&bools);
+	let mut bad_bools = bool_bytes.clone();
+	bad_bools[1 + 3] = 7;
+	bad_bools[1 + 7] = 9;
+	assert_eq!(
+		from_bytes::<Vec<bool>>(&bad_bools),
+		Err(BinError::InvalidBool(7))
+	);
+
+	// 3. Manual BinSerialize without VALIDATED_REGION_MODE override (Unsupported fallback),
+	// both standalone and embedded inside a derived fixed struct.
+	let manual = vec![ManualFixedNonZero(1), ManualFixedNonZero(42)];
+	let manual_bytes = assert_roundtrip_with_len(&manual);
+	let mut bad_manual = manual_bytes.clone();
+	bad_manual[5..9].copy_from_slice(&0u32.to_le_bytes());
+	assert!(matches!(
+		from_bytes::<Vec<ManualFixedNonZero>>(&bad_manual),
+		Err(BinError::InvalidValue { type_name: "ManualFixedNonZero", .. })
+	));
+
+	let wrapped = vec![
+		FixedWrappingManual { head: 1, manual: ManualFixedNonZero(10) },
+		FixedWrappingManual { head: 2, manual: ManualFixedNonZero(20) },
+	];
+	let wrapped_bytes = assert_roundtrip_with_len(&wrapped);
+	let mut bad_wrapped = wrapped_bytes.clone();
+	bad_wrapped[1 + 6 + 2..1 + 6 + 6].copy_from_slice(&0u32.to_le_bytes());
+	assert!(matches!(
+		from_bytes::<Vec<FixedWrappingManual>>(&bad_wrapped),
+		Err(BinError::InvalidValue { type_name: "ManualFixedNonZero", .. })
+	));
 }
