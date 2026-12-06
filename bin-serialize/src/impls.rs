@@ -293,23 +293,18 @@ impl BinSerialize for str {
 		serialized_len_of_bytes(bytes, offset)
 	}
 
+	#[inline]
 	fn deserialize(reader: &mut BinReader<'_>) -> BinResult<Self::DeserTarget> {
 		let len = read_len(reader)?;
 		let bytes = reader.read_exact(len)?;
 
 		#[cfg(feature = "simd-utf8")]
-		{
-			simdutf8::basic::from_utf8(bytes)
-				.map(str::to_owned)
-				.map_err(|_| BinError::InvalidUtf8)
-		}
+		let text = simdutf8::basic::from_utf8(bytes).map_err(|_| BinError::InvalidUtf8)?;
 
 		#[cfg(not(feature = "simd-utf8"))]
-		{
-			std::str::from_utf8(bytes)
-				.map(str::to_owned)
-				.map_err(|_| BinError::InvalidUtf8)
-		}
+		let text = std::str::from_utf8(bytes).map_err(|_| BinError::InvalidUtf8)?;
+
+		Ok(text.to_owned())
 	}
 }
 
@@ -331,6 +326,7 @@ impl BinSerialize for String {
 		<str as BinSerialize>::serialized_len_at(bytes, offset)
 	}
 
+	#[inline]
 	fn deserialize(reader: &mut BinReader<'_>) -> BinResult<Self::DeserTarget> {
 		<str as BinSerialize>::deserialize(reader)
 	}

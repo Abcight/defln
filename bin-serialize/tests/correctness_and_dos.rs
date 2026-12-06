@@ -603,7 +603,9 @@ fn spawn_deserialize_range_handles_invalid_ranges_and_repoll() {
 
 #[test]
 fn packed_bool_array_ignores_unused_padding_bits() {
-	let expected = [false, true, false, true, false, true, false, true, true, true];
+	let expected = [
+		false, true, false, true, false, true, false, true, true, true,
+	];
 	let clean = [0b1010_1010u8, 0b0000_0011u8];
 	let dirty = [0b1010_1010u8, 0b1111_1111u8];
 	assert_eq!(from_bytes::<[bool; 10]>(&clean), Ok(expected));

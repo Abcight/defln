@@ -12,24 +12,26 @@ pub(crate) fn bounded_capacity_for<T>(len: usize, remaining_bytes: usize) -> usi
 	len.min(remaining_bytes).min(MAX_PREALLOC_BYTES / elem_size)
 }
 
+#[cold]
+#[inline(never)]
+fn panic_quic_len_overflow(value: u64) -> ! {
+	panic!("binary length {value} exceeds QUIC varint maximum {MAX_QUIC_LEN}");
+}
+
+#[inline]
 pub(crate) fn write_len(buffer: &mut Vec<u8>, len: usize) {
 	let value = len as u64;
-	assert!(
-		value <= MAX_QUIC_LEN,
-		"binary length {value} exceeds QUIC varint maximum {MAX_QUIC_LEN}"
-	);
-	let prefix_len = serialized_len_prefix(len);
-	let tag = match prefix_len {
-		1 => 0b00,
-		2 => 0b01,
-		4 => 0b10,
-		8 => 0b11,
-		_ => unreachable!("QUIC lengths have a 1, 2, 4, or 8 byte prefix"),
-	};
-	let encoded = value.to_be_bytes();
-	let start = encoded.len() - prefix_len;
-	buffer.push(encoded[start] | (tag << 6));
-	buffer.extend_from_slice(&encoded[start + 1..]);
+	if value <= 0x3f {
+		buffer.push(value as u8);
+	} else if value <= 0x3fff {
+		buffer.extend_from_slice(&((value as u16) | (0b01 << 14)).to_be_bytes());
+	} else if value <= 0x3fff_ffff {
+		buffer.extend_from_slice(&((value as u32) | (0b10 << 30)).to_be_bytes());
+	} else if value <= MAX_QUIC_LEN {
+		buffer.extend_from_slice(&(value | (0b11 << 62)).to_be_bytes());
+	} else {
+		panic_quic_len_overflow(value);
+	}
 }
 
 pub(crate) fn serialized_len_prefix(len: usize) -> usize {
@@ -41,8 +43,17 @@ pub(crate) fn serialized_len_prefix(len: usize) -> usize {
 	}
 }
 
+#[inline]
 pub(crate) fn read_len(reader: &mut BinReader<'_>) -> BinResult<usize> {
 	let first = reader.read_exact(1)?[0];
+	if first < 0x40 {
+		return Ok(usize::from(first));
+	}
+	read_len_multibyte(reader, first)
+}
+
+#[cold]
+fn read_len_multibyte(reader: &mut BinReader<'_>, first: u8) -> BinResult<usize> {
 	let prefix_len = 1usize << (first >> 6);
 	let mut value = u64::from(first & 0x3f);
 	for byte in reader.read_exact(prefix_len - 1)? {
