@@ -661,8 +661,7 @@ impl BinSerialize for str {
 	fn deserialize(reader: &mut BinReader<'_>) -> BinResult<Self::DeserTarget> {
 		let len = read_len(reader)?;
 		let bytes = reader.read_exact(len)?;
-		let text = crate::algorithms::validate_utf8(bytes)?;
-		Ok(text.to_owned())
+		crate::algorithms::decode_owned_utf8(bytes)
 	}
 }
 

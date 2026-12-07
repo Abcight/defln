@@ -1,41 +1,40 @@
 use crate::format::*;
 use crate::*;
 
-use std::mem::{self, ManuallyDrop, MaybeUninit};
-
-struct ArrayInitGuard<T, const N: usize> {
-	items: [MaybeUninit<T>; N],
-	initialized: usize,
-}
-
-impl<T, const N: usize> Drop for ArrayInitGuard<T, N> {
-	fn drop(&mut self) {
-		for slot in &mut self.items[..self.initialized] {
-			// SAFETY: `self.items[..self.initialized]` were all initialized via `MaybeUninit::write`.
-			unsafe {
-				slot.assume_init_drop();
-			}
-		}
-	}
-}
+use std::mem;
 
 #[inline]
 fn try_init_array<T, E, const N: usize>(
 	mut init: impl FnMut(usize) -> Result<T, E>,
 ) -> Result<[T; N], E> {
-	let mut guard = ArrayInitGuard {
-		items: [const { MaybeUninit::uninit() }; N],
-		initialized: 0,
-	};
-	for index in 0..N {
-		let value = init(index)?;
-		guard.items[index].write(value);
-		guard.initialized += 1;
+	if N.saturating_mul(mem::size_of::<Option<T>>()) <= 4096 {
+		let mut error = None;
+		let items: [Option<T>; N] = std::array::from_fn(|index| {
+			if error.is_some() {
+				return None;
+			}
+			match init(index) {
+				Ok(value) => Some(value),
+				Err(err) => {
+					error = Some(err);
+					None
+				}
+			}
+		});
+		if let Some(err) = error {
+			return Err(err);
+		}
+		return Ok(items.map(|item| {
+			item.expect("all array elements initialized without error")
+		}));
 	}
-	let guard = ManuallyDrop::new(guard);
-	// SAFETY: All `N` elements are initialized, `ManuallyDrop` suppresses double-drop,
-	// and `[MaybeUninit<T>; N]` has identical layout to `[T; N]`.
-	Ok(unsafe { guard.items.as_ptr().cast::<[T; N]>().read() })
+	let mut items = Vec::with_capacity(N);
+	for index in 0..N {
+		items.push(init(index)?);
+	}
+	Ok(items
+		.try_into()
+		.unwrap_or_else(|_| unreachable!("pushed exact array length")))
 }
 
 pub fn encode_region_via_serialize<T: BinSerialize + ?Sized>(
@@ -591,7 +590,7 @@ impl BinarySequenceAlgorithm<String> for StringCollectionAlgorithm {
 		let payload =
 			&bytes[layout.payload_offset..layout.payload_offset + layout.payload_len];
 		let (start, len) = layout.element.expect("requested string element");
-		Ok(validate_utf8(&payload[start..start + len])?.to_owned())
+		decode_owned_utf8(&payload[start..start + len])
 	}
 }
 
@@ -614,26 +613,40 @@ impl<const N: usize> BinaryArrayAlgorithm<String, N> for StringCollectionAlgorit
 	}
 
 	fn deserialize(reader: &mut BinReader<'_>) -> BinResult<[String; N]> {
-		let (lengths_bytes, mut rest) = scan_string_payload(reader, N)?;
+		let (lengths_bytes, payload) = scan_string_payload(reader, N)?;
 		if lengths_bytes.len() == N {
-			try_init_array(|index| {
+			let mut cursor = 0usize;
+			for &len_byte in lengths_bytes {
+				cursor += usize::from(len_byte);
+				if !payload.is_char_boundary(cursor) {
+					return Err(BinError::InvalidUtf8);
+				}
+			}
+			let mut offset = 0usize;
+			Ok(std::array::from_fn(|index| {
 				let len = usize::from(lengths_bytes[index]);
-				let (slice, tail) = rest
-					.split_at_checked(len)
-					.ok_or(BinError::InvalidUtf8)?;
-				rest = tail;
-				Ok(slice.to_owned())
-			})
+				let slice = &payload[offset..offset + len];
+				offset += len;
+				slice.to_owned()
+			}))
 		} else {
+			let mut check_reader = BinReader::new(lengths_bytes);
+			let mut cursor = 0usize;
+			for _ in 0..N {
+				cursor += read_len(&mut check_reader)?;
+				if !payload.is_char_boundary(cursor) {
+					return Err(BinError::InvalidUtf8);
+				}
+			}
 			let mut len_reader = BinReader::new(lengths_bytes);
-			try_init_array(|_| {
-				let len = read_len(&mut len_reader)?;
-				let (slice, tail) = rest
-					.split_at_checked(len)
-					.ok_or(BinError::InvalidUtf8)?;
-				rest = tail;
-				Ok(slice.to_owned())
-			})
+			let mut offset = 0usize;
+			Ok(std::array::from_fn(|_| {
+				let len = read_len(&mut len_reader)
+					.expect("validated string array length prefix");
+				let slice = &payload[offset..offset + len];
+				offset += len;
+				slice.to_owned()
+			}))
 		}
 	}
 
@@ -909,12 +922,45 @@ pub(crate) fn validate_utf8(bytes: &[u8]) -> BinResult<&str> {
 		}
 	}
 
-	if bytes.len() < 32 && bytes.is_ascii() {
-		// SAFETY: Every ASCII byte (< 0x80) is valid UTF-8.
-		return Ok(unsafe { std::str::from_utf8_unchecked(bytes) });
-	}
-
 	std::str::from_utf8(bytes).map_err(|_| BinError::InvalidUtf8)
+}
+
+#[inline(always)]
+fn copy_le16(dst: &mut [u8; 16], src: &[u8]) {
+	let len = src.len();
+	if len > 8 {
+		dst[..8].copy_from_slice(&src[..8]);
+		dst[len - 8..len].copy_from_slice(&src[len - 8..]);
+	} else if len >= 4 {
+		dst[..4].copy_from_slice(&src[..4]);
+		dst[len - 4..len].copy_from_slice(&src[len - 4..]);
+	} else if len > 0 {
+		dst[0] = src[0];
+		dst[len >> 1] = src[len >> 1];
+		dst[len - 1] = src[len - 1];
+	}
+}
+
+#[inline]
+pub(crate) fn decode_owned_utf8(bytes: &[u8]) -> BinResult<String> {
+	let len = bytes.len();
+	if len <= 16 {
+		if len == 0 {
+			return Ok(String::new());
+		}
+		// Pad short strings with NUL bytes to a fixed 16-byte buffer and
+		// validate in place. NUL is valid 1-byte UTF-8 and cannot complete a
+		// truncated multi-byte sequence, so UTF-8 validity is preserved and
+		// `len` is guaranteed to be a char boundary. Passing a fixed 16-byte
+		// heap slice avoids `memcpy` and lets `str::from_utf8` take its
+		// aligned 16-byte word-wise fast path with no alignment/tail loop.
+		let mut buf = [0u8; 16];
+		copy_le16(&mut buf, bytes);
+		let mut text = String::from_utf8(Vec::from(buf)).map_err(|_| BinError::InvalidUtf8)?;
+		text.truncate(len);
+		return Ok(text);
+	}
+	Ok(validate_utf8(bytes)?.to_owned())
 }
 
 /// The default fixed-length array algorithm.
@@ -972,6 +1018,16 @@ where
 
 	#[inline]
 	fn deserialize(reader: &mut BinReader<'_>) -> BinResult<[T::DeserTarget; N]> {
+		if let Some(width) = <Self as BinaryArrayAlgorithm<T, N>>::FIXED_WIDTH
+			&& !matches!(
+				<Self as BinaryArrayAlgorithm<T, N>>::VALIDATED_REGION_MODE,
+				ValidatedRegionMode::Unsupported
+			)
+		{
+			let bytes = reader.read_exact(width)?;
+			<Self as BinaryArrayAlgorithm<T, N>>::validate_region(bytes)?;
+			return Ok(<Self as BinaryArrayAlgorithm<T, N>>::decode_validated_region(bytes));
+		}
 		deserialize_array_values::<T, N, _>(reader, T::deserialize)
 	}
 
@@ -1266,6 +1322,15 @@ fn deserialize_array_region<T, const N: usize>(
 where
 	T: BinSerialize,
 {
+	if !matches!(
+		<StandardArrayAlgorithm as BinaryArrayAlgorithm<T, N>>::VALIDATED_REGION_MODE,
+		ValidatedRegionMode::Unsupported
+	) {
+		<StandardArrayAlgorithm as BinaryArrayAlgorithm<T, N>>::validate_region(bytes)?;
+		return Ok(
+			<StandardArrayAlgorithm as BinaryArrayAlgorithm<T, N>>::decode_validated_region(bytes),
+		);
+	}
 	let element_width =
 		T::FIXED_WIDTH.expect("variable array layout used for fixed region");
 	let expected = element_width

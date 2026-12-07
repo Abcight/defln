@@ -1648,3 +1648,62 @@ fn validated_fixed_sequence_modes_and_error_positions() {
 		Err(BinError::InvalidValue { type_name: "ManualFixedNonZero", .. })
 	));
 }
+
+#[test]
+fn short_string_utf8_boundaries_and_invalid_sequences() {
+	// Valid ASCII across every length 0..=40 (covers 0, 1..=3, 4..=8, 9..=16, 17..=31, 32+).
+	for len in 0..=40usize {
+		let s: String = (0..len).map(|i| (b'a' + (i % 26) as u8) as char).collect();
+		assert_roundtrip_with_len(&s);
+	}
+
+	// Valid embedded/trailing NUL bytes and multi-byte UTF-8 across the 16-byte boundary.
+	let sixteen_nuls = "\0".repeat(16);
+	let valid_samples = [
+		"",
+		"\0",
+		"a\0",
+		"\0\0\0\0",
+		"abc\0def\0",
+		sixteen_nuls.as_str(),
+		"é",
+		"€",
+		"🦀",
+		"a🦀b",
+		"éééééééé",       // 16 bytes (8 x 2-byte)
+		"🦀🦀🦀🦀",         // 16 bytes (4 x 4-byte)
+		"🦀🦀🦀🦀a",        // 17 bytes
+		"€€€€€a",         // 16 bytes (5 x 3-byte + 1)
+		"Zażółć gęślą",   // 16 bytes
+		"Zażółć gęślą jaźń",
+	];
+	for sample in valid_samples {
+		let owned = String::from(sample);
+		assert_roundtrip_with_len(&owned);
+	}
+
+	// Invalid UTF-8 sequences (lone continuation, overlong, surrogate, truncated 2/3/4-byte)
+	// placed at every prefix length so the bad tail lands across 1..=16 and 17..=35.
+	let invalid_tails: &[&[u8]] = &[
+		&[0x80],                   // lone continuation
+		&[0xFF],                   // invalid byte
+		&[0xC0, 0x80],             // overlong NUL
+		&[0xED, 0xA0, 0x80],       // UTF-16 surrogate half
+		&[0xC3],                   // truncated 2-byte
+		&[0xE2, 0x82],             // truncated 3-byte
+		&[0xF0, 0x9F, 0x98],       // truncated 4-byte
+	];
+	for prefix_len in 0..=32usize {
+		for tail in invalid_tails {
+			let mut raw = Vec::with_capacity(1 + prefix_len + tail.len());
+			raw.push((prefix_len + tail.len()) as u8);
+			raw.resize(1 + prefix_len, b'x');
+			raw.extend_from_slice(tail);
+			assert_eq!(
+				from_bytes::<String>(&raw),
+				Err(BinError::InvalidUtf8),
+				"expected InvalidUtf8 for prefix_len={prefix_len}, tail={tail:02x?}",
+			);
+		}
+	}
+}

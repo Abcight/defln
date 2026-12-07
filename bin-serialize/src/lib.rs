@@ -197,6 +197,8 @@
 //! - `simd-utf8`: uses `simdutf8` for SIMD-accelerated UTF-8 validation during
 //!   string deserialization.
 
+#![forbid(unsafe_code)]
+
 mod algorithms;
 mod api;
 mod format;
