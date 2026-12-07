@@ -1,5 +1,13 @@
-use super::*;
-use syn::parse_quote;
+use quote::ToTokens;
+use syn::{DeriveInput, parse_quote};
+
+use crate::attrs::{reflect_type_options, serialize_type_options};
+use crate::bounds::{add_accessor_bounds, add_reflect_bounds, add_serialize_bounds};
+use crate::reflect::expand_bin_reflect;
+use crate::serialize::{
+	effective_accessor_vis, expand_bin_serialize, expand_field_accessors_impl,
+};
+use crate::versioned::expand_bin_versioned;
 
 fn assert_serialize_err(input: DeriveInput, expected: &str) {
 	let err = expand_bin_serialize(&input)
@@ -355,7 +363,7 @@ fn debug_print_emits_timing_code_for_reordered_structs() {
 }
 
 #[test]
-fn default_struct_has_no_send_bound_or_rayon_scope() {
+fn default_struct_has_no_send_bound_or_par_scope() {
 	let tokens = expand_bin_serialize(&parse_quote! {
 		pub struct Pair<A, B> {
 			pub a: A,
@@ -369,13 +377,13 @@ fn default_struct_has_no_send_bound_or_rayon_scope() {
 		"unexpected Send bound: {rendered}"
 	);
 	assert!(
-		!rendered.contains("rayon"),
-		"unexpected rayon::scope without #[bin_serialize(par)]: {rendered}"
+		!rendered.contains("par :: scope"),
+		"unexpected par::scope without #[bin_serialize(par)]: {rendered}"
 	);
 }
 
 #[test]
-fn par_attribute_adds_rayon_and_send_only_for_multiple_active_fields() {
+fn par_attribute_adds_par_scope_and_send_only_for_multiple_active_fields() {
 	let single_input: DeriveInput = parse_quote! {
 		#[bin_serialize(par)]
 		pub struct SingleActive<T, U> {
@@ -388,8 +396,8 @@ fn par_attribute_adds_rayon_and_send_only_for_multiple_active_fields() {
 		expand_bin_serialize(&single_input).expect("expand single-field par");
 	let single_str = single.to_string();
 	assert!(
-		!single_str.contains("rayon"),
-		"1 active field should not spawn rayon: {single_str}"
+		!single_str.contains("par :: scope"),
+		"1 active field should not spawn par::scope: {single_str}"
 	);
 	assert!(
 		!single_str.contains("Send"),
@@ -437,7 +445,7 @@ fn par_attribute_adds_rayon_and_send_only_for_multiple_active_fields() {
 
 	let expanded =
 		expand_bin_serialize(&multi_input).expect("expand multi-field par");
-	assert!(expanded.to_string().contains("rayon"));
+	assert!(expanded.to_string().contains("par :: scope"));
 }
 
 #[test]

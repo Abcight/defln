@@ -5,11 +5,12 @@ edition = "2024"
 
 [dependencies]
 bin-serialize-derive = { path = "../bin-serialize-derive" }
-rayon = "1.10"
+rayon = { version = "1.10", optional = true }
 simdutf8 = { version = "0.1.5", optional = true }
 
 [features]
-default = []
+default = ["parallel"]
+parallel = ["dep:rayon"]
 simd-utf8 = ["dep:simdutf8"]
 
 [dev-dependencies]

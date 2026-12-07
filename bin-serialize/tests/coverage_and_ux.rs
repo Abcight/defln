@@ -2,8 +2,7 @@ use bin_serialize::{
 	BinError, BinErrorReport, BinReader, BinReflect, BinReflectError, BinResult,
 	BinSerialize, BinarySequenceAlgorithm, ByteSequenceAlgorithm,
 	FixedSequenceAlgorithm, ScanningSequenceAlgorithm, StringCollectionAlgorithm,
-	deserialize_vec_element, from_bytes, from_bytes_par, from_bytes_prefix,
-	spawn_deserialize_range, to_bytes,
+	deserialize_vec_element, from_bytes, from_bytes_par, from_bytes_prefix, to_bytes,
 };
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, LinkedList, VecDeque};
@@ -978,8 +977,10 @@ fn zero_length_arrays_and_region_errors() {
 	);
 }
 
+#[cfg(feature = "parallel")]
 #[test]
 fn spawn_deserialize_range_happy_path_and_try_take() {
+	use bin_serialize::spawn_deserialize_range;
 	let payload = vec![
 		String::from("alpha"),
 		String::from("beta"),
@@ -1127,7 +1128,6 @@ fn par_nested_and_error_propagation() {
 	);
 }
 
-
 #[test]
 fn deserialize_par_propagates_through_all_std_containers() {
 	use std::ops::{Range, RangeFrom, RangeInclusive, RangeTo, RangeToInclusive};
@@ -1245,10 +1245,7 @@ fn deserialize_par_propagates_through_all_std_containers() {
 	});
 	check(2, &|| {
 		let v = vec![TrackedFixedPar(9), TrackedFixedPar(10)];
-		assert_eq!(
-			from_bytes_par::<Vec<TrackedFixedPar>>(&to_bytes(&v)),
-			Ok(v)
-		);
+		assert_eq!(from_bytes_par::<Vec<TrackedFixedPar>>(&to_bytes(&v)), Ok(v));
 	});
 	check(2, &|| {
 		let v = [TrackedPar(11), TrackedPar(12)];
@@ -1262,14 +1259,16 @@ fn deserialize_par_propagates_through_all_std_containers() {
 		);
 	});
 	check(2, &|| {
-		let v: Cow<'static, [TrackedPar]> = Cow::Owned(vec![TrackedPar(15), TrackedPar(16)]);
+		let v: Cow<'static, [TrackedPar]> =
+			Cow::Owned(vec![TrackedPar(15), TrackedPar(16)]);
 		assert_eq!(
 			from_bytes_par::<Cow<'static, [TrackedPar]>>(&to_bytes(&v)),
 			Ok(v)
 		);
 	});
 	check(2, &|| {
-		let v: Box<[TrackedPar]> = vec![TrackedPar(17), TrackedPar(18)].into_boxed_slice();
+		let v: Box<[TrackedPar]> =
+			vec![TrackedPar(17), TrackedPar(18)].into_boxed_slice();
 		assert_eq!(from_bytes_par::<Box<[TrackedPar]>>(&to_bytes(&v)), Ok(v));
 	});
 	check(2, &|| {
@@ -1365,11 +1364,15 @@ fn default_serialized_len_uses_fixed_width_fast_path() {
 		const FIXED_WIDTH: Option<usize> = Some(4);
 
 		fn serialize(&self, _buffer: &mut Vec<u8>) {
-			panic!("serialized_len should not call serialize when FIXED_WIDTH is Some");
+			panic!(
+				"serialized_len should not call serialize when FIXED_WIDTH is Some"
+			);
 		}
 
 		fn deserialize(_reader: &mut BinReader<'_>) -> BinResult<Self> {
-			panic!("serialized_len_at should not call deserialize when FIXED_WIDTH is Some");
+			panic!(
+				"serialized_len_at should not call deserialize when FIXED_WIDTH is Some"
+			);
 		}
 	}
 
@@ -1402,7 +1405,12 @@ fn primitive_sequence_and_adaptive_array_sequences_round_trip() {
 		vec![-2.5f64, 0.0, 99.125],
 	);
 	let bytes = assert_roundtrip_with_len(&payload);
-	fn assert_par_eq<T: BinSerialize<DeserTarget = T> + PartialEq + std::fmt::Debug>(bytes: &[u8], expected: T) {
+	fn assert_par_eq<
+		T: BinSerialize<DeserTarget = T> + PartialEq + std::fmt::Debug,
+	>(
+		bytes: &[u8],
+		expected: T,
+	) {
 		assert_eq!(from_bytes_par::<T>(bytes), Ok(expected));
 	}
 	assert_par_eq(&bytes, payload);
@@ -1426,7 +1434,10 @@ fn primitive_sequence_and_adaptive_array_sequences_round_trip() {
 	);
 
 	let bool_vecs: Vec<[bool; 16]> = vec![
-		[true, false, true, false, false, true, false, true, true, true, false, false, true, false, true, false],
+		[
+			true, false, true, false, false, true, false, true, true, true, false,
+			false, true, false, true, false,
+		],
 		[false; 16],
 	];
 	let bool_bytes = assert_roundtrip_with_len(&bool_vecs);
@@ -1592,10 +1603,14 @@ fn validated_fixed_sequence_modes_and_error_positions() {
 
 	// Corrupt NonZero, char, and Duration in remainder and group positions.
 	let mut bad_nz = encoded.clone();
-	bad_nz[1 + 5 * elem_width + 5..1 + 5 * elem_width + 9].copy_from_slice(&0u32.to_le_bytes());
+	bad_nz[1 + 5 * elem_width + 5..1 + 5 * elem_width + 9]
+		.copy_from_slice(&0u32.to_le_bytes());
 	assert!(matches!(
 		from_bytes::<Vec<FixedWithDropSkip>>(&bad_nz),
-		Err(BinError::InvalidValue { type_name: "NonZeroU32", .. })
+		Err(BinError::InvalidValue {
+			type_name: "NonZeroU32",
+			..
+		})
 	));
 
 	let mut bad_char = encoded.clone();
@@ -1611,7 +1626,10 @@ fn validated_fixed_sequence_modes_and_error_positions() {
 		.copy_from_slice(&1_000_000_000u32.to_le_bytes());
 	assert!(matches!(
 		from_bytes::<Vec<FixedWithDropSkip>>(&bad_dur),
-		Err(BinError::InvalidValue { type_name: "Duration", .. })
+		Err(BinError::InvalidValue {
+			type_name: "Duration",
+			..
+		})
 	));
 
 	// 2. width == 1 (Vec<bool>) happy path and first-invalid error reporting.
@@ -1633,19 +1651,31 @@ fn validated_fixed_sequence_modes_and_error_positions() {
 	bad_manual[5..9].copy_from_slice(&0u32.to_le_bytes());
 	assert!(matches!(
 		from_bytes::<Vec<ManualFixedNonZero>>(&bad_manual),
-		Err(BinError::InvalidValue { type_name: "ManualFixedNonZero", .. })
+		Err(BinError::InvalidValue {
+			type_name: "ManualFixedNonZero",
+			..
+		})
 	));
 
 	let wrapped = vec![
-		FixedWrappingManual { head: 1, manual: ManualFixedNonZero(10) },
-		FixedWrappingManual { head: 2, manual: ManualFixedNonZero(20) },
+		FixedWrappingManual {
+			head: 1,
+			manual: ManualFixedNonZero(10),
+		},
+		FixedWrappingManual {
+			head: 2,
+			manual: ManualFixedNonZero(20),
+		},
 	];
 	let wrapped_bytes = assert_roundtrip_with_len(&wrapped);
 	let mut bad_wrapped = wrapped_bytes.clone();
 	bad_wrapped[1 + 6 + 2..1 + 6 + 6].copy_from_slice(&0u32.to_le_bytes());
 	assert!(matches!(
 		from_bytes::<Vec<FixedWrappingManual>>(&bad_wrapped),
-		Err(BinError::InvalidValue { type_name: "ManualFixedNonZero", .. })
+		Err(BinError::InvalidValue {
+			type_name: "ManualFixedNonZero",
+			..
+		})
 	));
 }
 
@@ -1670,11 +1700,11 @@ fn short_string_utf8_boundaries_and_invalid_sequences() {
 		"€",
 		"🦀",
 		"a🦀b",
-		"éééééééé",       // 16 bytes (8 x 2-byte)
-		"🦀🦀🦀🦀",         // 16 bytes (4 x 4-byte)
-		"🦀🦀🦀🦀a",        // 17 bytes
-		"€€€€€a",         // 16 bytes (5 x 3-byte + 1)
-		"Zażółć gęślą",   // 16 bytes
+		"éééééééé",     // 16 bytes (8 x 2-byte)
+		"🦀🦀🦀🦀",     // 16 bytes (4 x 4-byte)
+		"🦀🦀🦀🦀a",    // 17 bytes
+		"€€€€€a",       // 16 bytes (5 x 3-byte + 1)
+		"Zażółć gęślą", // 16 bytes
 		"Zażółć gęślą jaźń",
 	];
 	for sample in valid_samples {
@@ -1685,13 +1715,13 @@ fn short_string_utf8_boundaries_and_invalid_sequences() {
 	// Invalid UTF-8 sequences (lone continuation, overlong, surrogate, truncated 2/3/4-byte)
 	// placed at every prefix length so the bad tail lands across 1..=16 and 17..=35.
 	let invalid_tails: &[&[u8]] = &[
-		&[0x80],                   // lone continuation
-		&[0xFF],                   // invalid byte
-		&[0xC0, 0x80],             // overlong NUL
-		&[0xED, 0xA0, 0x80],       // UTF-16 surrogate half
-		&[0xC3],                   // truncated 2-byte
-		&[0xE2, 0x82],             // truncated 3-byte
-		&[0xF0, 0x9F, 0x98],       // truncated 4-byte
+		&[0x80],             // lone continuation
+		&[0xFF],             // invalid byte
+		&[0xC0, 0x80],       // overlong NUL
+		&[0xED, 0xA0, 0x80], // UTF-16 surrogate half
+		&[0xC3],             // truncated 2-byte
+		&[0xE2, 0x82],       // truncated 3-byte
+		&[0xF0, 0x9F, 0x98], // truncated 4-byte
 	];
 	for prefix_len in 0..=32usize {
 		for tail in invalid_tails {

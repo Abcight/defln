@@ -2,13 +2,13 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, LinkedList, VecDeque};
 use std::marker::PhantomData;
+#[cfg(feature = "parallel")]
 use std::sync::Arc;
 
 use bin_serialize::{
 	BinError, BinFormat, BinReader, BinReflect, BinResult, BinSerialize,
 	BinVersioned, FixedSequenceAlgorithm, StandardArrayAlgorithm,
-	deserialize_vec_element, from_bytes, from_bytes_par, spawn_deserialize_range,
-	to_bytes,
+	deserialize_vec_element, from_bytes, from_bytes_par, to_bytes,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -569,8 +569,10 @@ fn serialized_len_at_rejects_out_of_bounds_offset_without_panicking() {
 	);
 }
 
+#[cfg(feature = "parallel")]
 #[test]
 fn spawn_deserialize_range_handles_invalid_ranges_and_repoll() {
+	use bin_serialize::spawn_deserialize_range;
 	let encoded: Arc<[u8]> = Arc::from(to_bytes(&0x1234_5678u32));
 
 	let mut ok_promise = spawn_deserialize_range::<u32>(Arc::clone(&encoded), 0..4);

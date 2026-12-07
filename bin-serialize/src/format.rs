@@ -1,5 +1,5 @@
-use crate::api::BinSerialize;
-use crate::{BinError, BinReader, BinResult};
+use crate::error::{BinError, BinResult};
+use crate::reader::BinReader;
 
 pub(crate) const MAX_QUIC_LEN: u64 = 0x3fff_ffff_ffff_ffff;
 const MAX_PREALLOC_BYTES: usize = 1024 * 1024;
@@ -33,7 +33,7 @@ fn non_canonical_length(value: u64) -> BinError {
 
 #[cold]
 #[inline(never)]
-fn length_overflow(value: u64) -> BinError {
+pub(crate) fn length_overflow(value: u64) -> BinError {
 	BinError::LengthOverflow(value)
 }
 
@@ -164,105 +164,10 @@ pub fn ensure_len_at(bytes: &[u8], offset: usize, len: usize) -> BinResult<()> {
 	Ok(())
 }
 
-#[inline]
-pub(crate) fn advance_by_value<T: BinSerialize + ?Sized>(
-	bytes: &[u8],
-	offset: usize,
-) -> BinResult<usize> {
-	let len = T::serialized_len_at(bytes, offset)?;
-	offset
-		.checked_add(len)
-		.ok_or(BinError::LengthOverflow(len as u64))
-}
-
-pub(crate) fn sequence_value_offset<T: BinSerialize>(
-	bytes: &[u8],
-	values_offset: usize,
-	index: usize,
-) -> BinResult<usize> {
-	if let Some(width) = T::FIXED_WIDTH {
-		let distance = index
-			.checked_mul(width)
-			.ok_or(BinError::LengthOverflow(index as u64))?;
-		let offset = values_offset
-			.checked_add(distance)
-			.ok_or(BinError::LengthOverflow(distance as u64))?;
-		ensure_len_at(bytes, offset, width)?;
-		Ok(offset)
-	} else {
-		let mut offset = values_offset;
-		for _ in 0..index {
-			offset = advance_by_value::<T>(bytes, offset)?;
-		}
-		Ok(offset)
-	}
-}
-
-pub(crate) fn serialized_len_of_sequence<T: BinSerialize>(
-	bytes: &[u8],
-	offset: usize,
-) -> BinResult<usize> {
-	let (len, prefix_len) = read_len_at_with_prefix_len(bytes, offset)?;
-	let values_offset = offset
-		.checked_add(prefix_len)
-		.ok_or(BinError::LengthOverflow(prefix_len as u64))?;
-	if len == 0 {
-		return Ok(prefix_len);
-	}
-	let last_offset = sequence_value_offset::<T>(bytes, values_offset, len - 1)?;
-	let end = advance_by_value::<T>(bytes, last_offset)?;
-	Ok(end - offset)
-}
-
-pub(crate) fn deserialize_sequence_element<T: BinSerialize>(
-	bytes: &[u8],
-	offset: usize,
-	index: usize,
-) -> BinResult<T::DeserTarget> {
-	let (len, prefix_len) = read_len_at_with_prefix_len(bytes, offset)?;
-	if index >= len {
-		return Err(BinError::IndexOutOfBounds { index, len });
-	}
-	let values_offset = offset
-		.checked_add(prefix_len)
-		.ok_or(BinError::LengthOverflow(prefix_len as u64))?;
-	let value_offset = sequence_value_offset::<T>(bytes, values_offset, index)?;
-	ensure_len_at(bytes, value_offset, 0)?;
-	let mut reader = BinReader::new(&bytes[value_offset..]);
-	T::deserialize(&mut reader)
-}
-
-pub(crate) fn serialized_len_of_pairs<K: BinSerialize, V: BinSerialize>(
-	bytes: &[u8],
-	offset: usize,
-) -> BinResult<usize> {
-	let (len, prefix_len) = read_len_at_with_prefix_len(bytes, offset)?;
-	let mut cursor = offset
-		.checked_add(prefix_len)
-		.ok_or_else(|| length_overflow(prefix_len as u64))?;
-	if let (Some(key_width), Some(val_width)) = (K::FIXED_WIDTH, V::FIXED_WIDTH) {
-		let entry_width = key_width
-			.checked_add(val_width)
-			.ok_or_else(|| length_overflow(val_width as u64))?;
-		let payload_len = len
-			.checked_mul(entry_width)
-			.ok_or_else(|| length_overflow(len as u64))?;
-		ensure_len_at(bytes, cursor, payload_len)?;
-		return prefix_len
-			.checked_add(payload_len)
-			.ok_or_else(|| length_overflow(payload_len as u64));
-	}
-	for _ in 0..len {
-		cursor = advance_by_value::<K>(bytes, cursor)?;
-		cursor = advance_by_value::<V>(bytes, cursor)?;
-	}
-	Ok(cursor - offset)
-}
-
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use crate::{from_bytes, to_bytes};
+	use crate::{BinSerialize, from_bytes, to_bytes};
 	use std::borrow::Cow;
 	use std::collections::BTreeMap;
 
@@ -344,11 +249,15 @@ mod tests {
 	#[test]
 	fn packed_bool_arrays_round_trip_all_byte_patterns_and_lengths() {
 		for byte in 0u8..=255 {
-			let expected: [bool; 8] = std::array::from_fn(|bit| (byte & (1 << bit)) != 0);
+			let expected: [bool; 8] =
+				std::array::from_fn(|bit| (byte & (1 << bit)) != 0);
 			let encoded = to_bytes(&expected);
 			assert_eq!(encoded, vec![byte]);
 			assert_eq!(from_bytes::<[bool; 8]>(&encoded), Ok(expected));
-			assert_eq!(<[bool; 8] as BinSerialize>::decode_region(&encoded), Ok(expected));
+			assert_eq!(
+				<[bool; 8] as BinSerialize>::decode_region(&encoded),
+				Ok(expected)
+			);
 		}
 
 		let arr17: [bool; 17] = std::array::from_fn(|i| (i * 5 + 1) % 3 == 0);

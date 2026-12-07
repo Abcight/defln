@@ -1,5 +1,22 @@
-use crate::format::*;
-use crate::*;
+use crate::algorithms::{
+	AdaptiveSequenceAlgorithm, ByteSequenceAlgorithm, FixedSequenceAlgorithm,
+	PackedBoolArrayAlgorithm, PrimitiveSequenceAlgorithm, ScanningSequenceAlgorithm,
+	StandardArrayAlgorithm, StringCollectionAlgorithm, decode_owned_utf8,
+	validate_utf8,
+};
+use crate::api::{
+	BinSerialize, BinaryArrayAlgorithm, BinarySequenceAlgorithm, F32_SIZE, F64_SIZE,
+	I8_SIZE, I16_SIZE, I32_SIZE, I64_SIZE, I128_SIZE, U8_SIZE, U16_SIZE, U32_SIZE,
+	U64_SIZE, U128_SIZE, ValidatedRegionMode, advance_by_value,
+	serialized_len_of_sequence,
+};
+use crate::error::{BinError, BinErrorReport, BinResult};
+use crate::format::{
+	bounded_capacity_for, ensure_len_at, length_overflow, read_len,
+	read_len_at_with_prefix_len, read_u8_at, serialized_len_of_bytes,
+	serialized_len_prefix, write_len,
+};
+use crate::reader::BinReader;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, LinkedList, VecDeque};
 use std::hash::{BuildHasher, Hash};
@@ -32,7 +49,8 @@ impl BinSerialize for () {
 	type ArrayAlgorithm<const N: usize> = StandardArrayAlgorithm;
 	type SequenceAlgorithm = FixedSequenceAlgorithm;
 	const FIXED_WIDTH: Option<usize> = Some(0);
-	const VALIDATED_REGION_MODE: ValidatedRegionMode = ValidatedRegionMode::Infallible;
+	const VALIDATED_REGION_MODE: ValidatedRegionMode =
+		ValidatedRegionMode::Infallible;
 
 	#[inline]
 	fn serialize(&self, _buffer: &mut Vec<u8>) {}
@@ -80,7 +98,8 @@ impl<T: ?Sized> BinSerialize for PhantomData<T> {
 	type ArrayAlgorithm<const N: usize> = StandardArrayAlgorithm;
 	type SequenceAlgorithm = FixedSequenceAlgorithm;
 	const FIXED_WIDTH: Option<usize> = Some(0);
-	const VALIDATED_REGION_MODE: ValidatedRegionMode = ValidatedRegionMode::Infallible;
+	const VALIDATED_REGION_MODE: ValidatedRegionMode =
+		ValidatedRegionMode::Infallible;
 
 	#[inline]
 	fn serialize(&self, _buffer: &mut Vec<u8>) {}
@@ -227,7 +246,8 @@ impl BinSerialize for u8 {
 	type ArrayAlgorithm<const N: usize> = StandardArrayAlgorithm;
 	type SequenceAlgorithm = ByteSequenceAlgorithm;
 	const FIXED_WIDTH: Option<usize> = Some(U8_SIZE);
-	const VALIDATED_REGION_MODE: ValidatedRegionMode = ValidatedRegionMode::Infallible;
+	const VALIDATED_REGION_MODE: ValidatedRegionMode =
+		ValidatedRegionMode::Infallible;
 
 	#[inline]
 	fn serialize(&self, buffer: &mut Vec<u8>) {
@@ -343,7 +363,8 @@ impl BinSerialize for usize {
 
 	#[inline]
 	fn is_valid_region(bytes: &[u8]) -> bool {
-		bytes.len() == U64_SIZE && usize::try_from(u64::decode_validated_region(bytes)).is_ok()
+		bytes.len() == U64_SIZE
+			&& usize::try_from(u64::decode_validated_region(bytes)).is_ok()
 	}
 
 	#[inline]
@@ -407,7 +428,8 @@ impl BinSerialize for isize {
 
 	#[inline]
 	fn is_valid_region(bytes: &[u8]) -> bool {
-		bytes.len() == I64_SIZE && isize::try_from(i64::decode_validated_region(bytes)).is_ok()
+		bytes.len() == I64_SIZE
+			&& isize::try_from(i64::decode_validated_region(bytes)).is_ok()
 	}
 
 	#[inline]
@@ -516,7 +538,8 @@ impl BinSerialize for bool {
 	type ArrayAlgorithm<const N: usize> = PackedBoolArrayAlgorithm;
 	type SequenceAlgorithm = FixedSequenceAlgorithm;
 	const FIXED_WIDTH: Option<usize> = Some(U8_SIZE);
-	const VALIDATED_REGION_MODE: ValidatedRegionMode = ValidatedRegionMode::ValidateFirst;
+	const VALIDATED_REGION_MODE: ValidatedRegionMode =
+		ValidatedRegionMode::ValidateFirst;
 
 	#[inline]
 	fn serialize(&self, buffer: &mut Vec<u8>) {
@@ -582,7 +605,8 @@ impl BinSerialize for char {
 	type ArrayAlgorithm<const N: usize> = StandardArrayAlgorithm;
 	type SequenceAlgorithm = FixedSequenceAlgorithm;
 	const FIXED_WIDTH: Option<usize> = Some(U32_SIZE);
-	const VALIDATED_REGION_MODE: ValidatedRegionMode = ValidatedRegionMode::ValidateFirst;
+	const VALIDATED_REGION_MODE: ValidatedRegionMode =
+		ValidatedRegionMode::ValidateFirst;
 
 	#[inline]
 	fn serialize(&self, buffer: &mut Vec<u8>) {
@@ -627,13 +651,15 @@ impl BinSerialize for char {
 
 	#[inline]
 	fn is_valid_region(bytes: &[u8]) -> bool {
-		bytes.len() == U32_SIZE && char::from_u32(u32::decode_validated_region(bytes)).is_some()
+		bytes.len() == U32_SIZE
+			&& char::from_u32(u32::decode_validated_region(bytes)).is_some()
 	}
 
 	#[inline]
 	fn decode_validated_region(bytes: &[u8]) -> char {
 		let value = u32::decode_validated_region(bytes);
-		char::from_u32(value).expect("validated char region must be valid Unicode scalar")
+		char::from_u32(value)
+			.expect("validated char region must be valid Unicode scalar")
 	}
 }
 
@@ -661,7 +687,7 @@ impl BinSerialize for str {
 	fn deserialize(reader: &mut BinReader<'_>) -> BinResult<Self::DeserTarget> {
 		let len = read_len(reader)?;
 		let bytes = reader.read_exact(len)?;
-		crate::algorithms::decode_owned_utf8(bytes)
+		decode_owned_utf8(bytes)
 	}
 }
 
@@ -854,7 +880,9 @@ where
 
 	#[inline]
 	fn decode_validated_region(bytes: &[u8]) -> Self::DeserTarget {
-		<T::ArrayAlgorithm<N> as BinaryArrayAlgorithm<T, N>>::decode_validated_region(bytes)
+		<T::ArrayAlgorithm<N> as BinaryArrayAlgorithm<T, N>>::decode_validated_region(
+			bytes,
+		)
 	}
 }
 
@@ -1261,7 +1289,7 @@ macro_rules! impl_smart_pointer {
 			) -> BinResult<Self::DeserTarget> {
 				let len = read_len(reader)?;
 				let bytes = reader.read_exact(len)?;
-				let text = crate::algorithms::validate_utf8(bytes)?;
+				let text = validate_utf8(bytes)?;
 				Ok($ptr::from(text))
 			}
 		}
@@ -1271,6 +1299,33 @@ macro_rules! impl_smart_pointer {
 impl_smart_pointer!(Box);
 impl_smart_pointer!(Arc);
 impl_smart_pointer!(Rc);
+
+fn serialized_len_of_pairs<K: BinSerialize, V: BinSerialize>(
+	bytes: &[u8],
+	offset: usize,
+) -> BinResult<usize> {
+	let (len, prefix_len) = read_len_at_with_prefix_len(bytes, offset)?;
+	let mut cursor = offset
+		.checked_add(prefix_len)
+		.ok_or_else(|| length_overflow(prefix_len as u64))?;
+	if let (Some(key_width), Some(val_width)) = (K::FIXED_WIDTH, V::FIXED_WIDTH) {
+		let entry_width = key_width
+			.checked_add(val_width)
+			.ok_or_else(|| length_overflow(val_width as u64))?;
+		let payload_len = len
+			.checked_mul(entry_width)
+			.ok_or_else(|| length_overflow(len as u64))?;
+		ensure_len_at(bytes, cursor, payload_len)?;
+		return prefix_len
+			.checked_add(payload_len)
+			.ok_or_else(|| length_overflow(payload_len as u64));
+	}
+	for _ in 0..len {
+		cursor = advance_by_value::<K>(bytes, cursor)?;
+		cursor = advance_by_value::<V>(bytes, cursor)?;
+	}
+	Ok(cursor - offset)
+}
 
 impl<K, V, S> BinSerialize for HashMap<K, V, S>
 where
@@ -1543,7 +1598,8 @@ impl BinSerialize for RangeFull {
 	type ArrayAlgorithm<const N: usize> = StandardArrayAlgorithm;
 	type SequenceAlgorithm = FixedSequenceAlgorithm;
 	const FIXED_WIDTH: Option<usize> = Some(0);
-	const VALIDATED_REGION_MODE: ValidatedRegionMode = ValidatedRegionMode::Infallible;
+	const VALIDATED_REGION_MODE: ValidatedRegionMode =
+		ValidatedRegionMode::Infallible;
 
 	#[inline]
 	fn serialize(&self, _buffer: &mut Vec<u8>) {}
@@ -1793,7 +1849,8 @@ impl BinSerialize for Duration {
 	type ArrayAlgorithm<const N: usize> = StandardArrayAlgorithm;
 	type SequenceAlgorithm = FixedSequenceAlgorithm;
 	const FIXED_WIDTH: Option<usize> = Some(DURATION_SIZE);
-	const VALIDATED_REGION_MODE: ValidatedRegionMode = ValidatedRegionMode::ValidateFirst;
+	const VALIDATED_REGION_MODE: ValidatedRegionMode =
+		ValidatedRegionMode::ValidateFirst;
 
 	#[inline]
 	fn serialize(&self, buffer: &mut Vec<u8>) {
@@ -1853,12 +1910,17 @@ impl BinSerialize for Duration {
 	#[inline]
 	fn is_valid_region(bytes: &[u8]) -> bool {
 		bytes.len() == DURATION_SIZE
-			&& u32::decode_validated_region(&bytes[U64_SIZE..DURATION_SIZE]) < 1_000_000_000
+			&& u32::decode_validated_region(&bytes[U64_SIZE..DURATION_SIZE])
+				< 1_000_000_000
 	}
 
 	#[inline]
 	fn decode_validated_region(bytes: &[u8]) -> Self::DeserTarget {
-		assert_eq!(bytes.len(), DURATION_SIZE, "validated Duration region length");
+		assert_eq!(
+			bytes.len(),
+			DURATION_SIZE,
+			"validated Duration region length"
+		);
 		let secs = u64::decode_validated_region(&bytes[..U64_SIZE]);
 		let nanos = u32::decode_validated_region(&bytes[U64_SIZE..DURATION_SIZE]);
 		Duration::new(secs, nanos)
@@ -1870,7 +1932,8 @@ impl BinSerialize for Ipv4Addr {
 	type ArrayAlgorithm<const N: usize> = StandardArrayAlgorithm;
 	type SequenceAlgorithm = FixedSequenceAlgorithm;
 	const FIXED_WIDTH: Option<usize> = Some(4);
-	const VALIDATED_REGION_MODE: ValidatedRegionMode = ValidatedRegionMode::Infallible;
+	const VALIDATED_REGION_MODE: ValidatedRegionMode =
+		ValidatedRegionMode::Infallible;
 
 	#[inline]
 	fn serialize(&self, buffer: &mut Vec<u8>) {
@@ -1915,9 +1978,8 @@ impl BinSerialize for Ipv4Addr {
 
 	#[inline]
 	fn decode_validated_region(bytes: &[u8]) -> Self::DeserTarget {
-		let octets: [u8; 4] = bytes
-			.try_into()
-			.expect("validated Ipv4Addr region length");
+		let octets: [u8; 4] =
+			bytes.try_into().expect("validated Ipv4Addr region length");
 		Ipv4Addr::from(octets)
 	}
 }
@@ -1927,7 +1989,8 @@ impl BinSerialize for Ipv6Addr {
 	type ArrayAlgorithm<const N: usize> = StandardArrayAlgorithm;
 	type SequenceAlgorithm = FixedSequenceAlgorithm;
 	const FIXED_WIDTH: Option<usize> = Some(16);
-	const VALIDATED_REGION_MODE: ValidatedRegionMode = ValidatedRegionMode::Infallible;
+	const VALIDATED_REGION_MODE: ValidatedRegionMode =
+		ValidatedRegionMode::Infallible;
 
 	#[inline]
 	fn serialize(&self, buffer: &mut Vec<u8>) {
@@ -1972,9 +2035,8 @@ impl BinSerialize for Ipv6Addr {
 
 	#[inline]
 	fn decode_validated_region(bytes: &[u8]) -> Self::DeserTarget {
-		let octets: [u8; 16] = bytes
-			.try_into()
-			.expect("validated Ipv6Addr region length");
+		let octets: [u8; 16] =
+			bytes.try_into().expect("validated Ipv6Addr region length");
 		Ipv6Addr::from(octets)
 	}
 }
@@ -2046,7 +2108,8 @@ impl BinSerialize for SocketAddrV4 {
 	type ArrayAlgorithm<const N: usize> = StandardArrayAlgorithm;
 	type SequenceAlgorithm = FixedSequenceAlgorithm;
 	const FIXED_WIDTH: Option<usize> = Some(SOCKET_V4_SIZE);
-	const VALIDATED_REGION_MODE: ValidatedRegionMode = ValidatedRegionMode::Infallible;
+	const VALIDATED_REGION_MODE: ValidatedRegionMode =
+		ValidatedRegionMode::Infallible;
 
 	#[inline]
 	fn serialize(&self, buffer: &mut Vec<u8>) {
@@ -2097,7 +2160,11 @@ impl BinSerialize for SocketAddrV4 {
 
 	#[inline]
 	fn decode_validated_region(bytes: &[u8]) -> Self::DeserTarget {
-		assert_eq!(bytes.len(), SOCKET_V4_SIZE, "validated SocketAddrV4 region length");
+		assert_eq!(
+			bytes.len(),
+			SOCKET_V4_SIZE,
+			"validated SocketAddrV4 region length"
+		);
 		let ip = Ipv4Addr::decode_validated_region(&bytes[..4]);
 		let port = u16::decode_validated_region(&bytes[4..SOCKET_V4_SIZE]);
 		SocketAddrV4::new(ip, port)
@@ -2109,7 +2176,8 @@ impl BinSerialize for SocketAddrV6 {
 	type ArrayAlgorithm<const N: usize> = StandardArrayAlgorithm;
 	type SequenceAlgorithm = FixedSequenceAlgorithm;
 	const FIXED_WIDTH: Option<usize> = Some(SOCKET_V6_SIZE);
-	const VALIDATED_REGION_MODE: ValidatedRegionMode = ValidatedRegionMode::Infallible;
+	const VALIDATED_REGION_MODE: ValidatedRegionMode =
+		ValidatedRegionMode::Infallible;
 
 	#[inline]
 	fn serialize(&self, buffer: &mut Vec<u8>) {
@@ -2167,7 +2235,11 @@ impl BinSerialize for SocketAddrV6 {
 
 	#[inline]
 	fn decode_validated_region(bytes: &[u8]) -> Self::DeserTarget {
-		assert_eq!(bytes.len(), SOCKET_V6_SIZE, "validated SocketAddrV6 region length");
+		assert_eq!(
+			bytes.len(),
+			SOCKET_V6_SIZE,
+			"validated SocketAddrV6 region length"
+		);
 		let ip = Ipv6Addr::decode_validated_region(&bytes[..16]);
 		let port = u16::decode_validated_region(&bytes[16..18]);
 		let flowinfo = u32::decode_validated_region(&bytes[18..22]);

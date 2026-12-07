@@ -175,10 +175,10 @@
 //!   declaration order.
 //! - `#[bin_serialize(par)]` (struct): opt-in parallel field decoding inside
 //!   [`from_bytes_par`] / [`BinSerialize::deserialize_par`] using `rayon::scope`
-//!   (requires `Send` on active generic field types when the struct has at
-//!   least two active fields). Structs without `par` and standard containers
-//!   impose no `Send` bounds and propagate `deserialize_par` sequentially into
-//!   nested values.
+//!   when the `parallel` feature is enabled (requires `Send` on active generic
+//!   field types when the struct has at least two active fields). Structs
+//!   without `par` and standard containers impose no `Send` bounds and
+//!   propagate `deserialize_par` sequentially into nested values.
 //! - `#[bin_serialize(skip)]` (struct field): omit from wire format and restore
 //!   via [`Default::default()`].
 //! - `#[bin_serialize(bound = "...")]`, `#[bin_reflect(bound = "...")]`,
@@ -194,6 +194,10 @@
 //!
 //! # Cargo Features
 //!
+//! - `parallel` *(enabled by default)*: enables Rayon-backed parallel struct
+//!   field decoding (`#[bin_serialize(par)]`) and background range
+//!   deserialization (`spawn_deserialize_range`). Disabling default features
+//!   removes the `rayon` dependency and runs `deserialize_par` sequentially.
 //! - `simd-utf8`: uses `simdutf8` for SIMD-accelerated UTF-8 validation during
 //!   string deserialization.
 
@@ -201,6 +205,7 @@
 
 mod algorithms;
 mod api;
+mod error;
 mod format;
 mod impls;
 mod reader;
@@ -210,16 +215,44 @@ pub use algorithms::{
 	PackedBoolArrayAlgorithm, PrimitiveSequenceAlgorithm, ScanningSequenceAlgorithm,
 	StandardArrayAlgorithm, StringCollectionAlgorithm,
 };
-pub use api::*;
+#[cfg(feature = "parallel")]
+pub use api::{BinDeserializePromise, spawn_deserialize_range};
+pub use api::{
+	BinFormat, BinReflect, BinSerialize, BinVersioned, BinaryArrayAlgorithm,
+	BinarySequenceAlgorithm, deserialize_vec_element, from_bytes, from_bytes_par,
+	from_bytes_prefix, to_bytes,
+};
 pub use bin_serialize_derive::{BinFormat, BinReflect, BinSerialize, BinVersioned};
+pub use error::{BinError, BinErrorReport, BinReflectError, BinResult};
 pub use reader::BinReader;
 
 #[doc(hidden)]
 pub mod __private {
-	pub use crate::algorithms::{
-		decode_region_via_deserialize, encode_region_via_serialize,
+	pub use crate::api::{
+		ValidatedRegionMode, decode_region_via_deserialize,
+		encode_region_via_serialize,
 	};
-	pub use crate::api::ValidatedRegionMode;
 	pub use crate::format::ensure_len_at;
-	pub use rayon;
+
+	pub mod par {
+		#[cfg(feature = "parallel")]
+		pub use rayon::scope;
+
+		#[cfg(not(feature = "parallel"))]
+		pub struct SequentialScope;
+
+		#[cfg(not(feature = "parallel"))]
+		impl SequentialScope {
+			#[inline]
+			pub fn spawn(&self, op: impl FnOnce(&Self)) {
+				op(self);
+			}
+		}
+
+		#[cfg(not(feature = "parallel"))]
+		#[inline]
+		pub fn scope<R>(op: impl FnOnce(&SequentialScope) -> R) -> R {
+			op(&SequentialScope)
+		}
+	}
 }

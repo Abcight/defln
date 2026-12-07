@@ -1,141 +1,23 @@
+use crate::error::{BinError, BinReflectError, BinResult};
+use crate::format::{ensure_len_at, read_len_at_with_prefix_len};
 use crate::reader::BinReader;
-use std::error::Error;
-use std::fmt;
+#[cfg(feature = "parallel")]
 use std::ops::Range;
+#[cfg(feature = "parallel")]
 use std::sync::{Arc, mpsc};
 
-/// Result alias returned by binary serialization and deserialization operations.
-pub type BinResult<T> = Result<T, BinError>;
-
-pub const U8_SIZE: usize = std::mem::size_of::<u8>();
-pub const U16_SIZE: usize = std::mem::size_of::<u16>();
-pub const U32_SIZE: usize = std::mem::size_of::<u32>();
-pub const U64_SIZE: usize = std::mem::size_of::<u64>();
-pub const U128_SIZE: usize = std::mem::size_of::<u128>();
-pub const I8_SIZE: usize = std::mem::size_of::<i8>();
-pub const I16_SIZE: usize = std::mem::size_of::<i16>();
-pub const I32_SIZE: usize = std::mem::size_of::<i32>();
-pub const I64_SIZE: usize = std::mem::size_of::<i64>();
-pub const I128_SIZE: usize = std::mem::size_of::<i128>();
-pub const F32_SIZE: usize = std::mem::size_of::<f32>();
-pub const F64_SIZE: usize = std::mem::size_of::<f64>();
-
-/// Error returned when decoding or validating serialized binary data fails.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum BinError {
-	/// Input ended before the required number of bytes could be read.
-	UnexpectedEof {
-		/// Number of bytes required.
-		needed: usize,
-		/// Number of bytes actually available.
-		remaining: usize,
-	},
-	/// Byte slice length was not a multiple of the expected element size.
-	InvalidByteLength {
-		/// Target type name.
-		type_name: &'static str,
-		/// Observed byte length.
-		len: usize,
-		/// Expected element size in bytes.
-		element_size: usize,
-	},
-	/// A fixed or exact region did not match its expected byte length.
-	InvalidRegionLength {
-		/// Expected region length in bytes.
-		expected: usize,
-		/// Actual region length in bytes.
-		actual: usize,
-	},
-	/// Encountered a `bool` byte other than `0` or `1`.
-	InvalidBool(u8),
-	/// Encountered a `u32` that is not a valid Unicode scalar value.
-	InvalidChar(u32),
-	/// Encountered an unknown `u32` enum discriminant tag.
-	InvalidEnumTag {
-		/// Target enum type name.
-		type_name: &'static str,
-		/// Unrecognized tag value.
-		tag: u32,
-	},
-	/// Encountered a value that violated type invariants (for example a `0` for
-	/// a `NonZero*` integer or `subsec_nanos >= 1_000_000_000` for `Duration`).
-	InvalidValue {
-		/// Target type name.
-		type_name: &'static str,
-		/// Static explanation of why the value is invalid.
-		detail: &'static str,
-	},
-	/// Encountered invalid UTF-8 bytes or a string length splitting a UTF-8 codepoint.
-	InvalidUtf8,
-	/// Encountered an overlong (non-canonical) QUIC varint length prefix.
-	NonCanonicalLength(u64),
-	/// A decoded length or offset arithmetic overflowed `usize`.
-	LengthOverflow(u64),
-	/// Extra unconsumed bytes remained after [`from_bytes`] or [`from_bytes_par`].
-	TrailingBytes(usize),
-	/// Requested element index or range start was out of bounds.
-	IndexOutOfBounds {
-		/// Requested index.
-		index: usize,
-		/// Available length.
-		len: usize,
-	},
-	/// A background [`BinDeserializePromise`] was canceled or already consumed.
-	PromiseCanceled,
-}
-
-impl fmt::Display for BinError {
-	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-		match self {
-			Self::UnexpectedEof { needed, remaining } => {
-				write!(
-					f,
-					"unexpected end of binary data: needed {needed} bytes, had {remaining}"
-				)
-			}
-			Self::InvalidByteLength {
-				type_name,
-				len,
-				element_size,
-			} => write!(
-				f,
-				"invalid byte length for {type_name}: {len} is not divisible by {element_size}"
-			),
-			Self::InvalidRegionLength { expected, actual } => write!(
-				f,
-				"invalid serialized region length: expected {expected} bytes, got {actual}"
-			),
-			Self::InvalidBool(value) => write!(f, "invalid bool byte {value}"),
-			Self::InvalidChar(value) => {
-				write!(f, "invalid char scalar value {value}")
-			}
-			Self::InvalidEnumTag { type_name, tag } => {
-				write!(f, "invalid enum tag {tag} for {type_name}")
-			}
-			Self::InvalidValue { type_name, detail } => {
-				write!(f, "invalid value for {type_name}: {detail}")
-			}
-			Self::InvalidUtf8 => write!(f, "invalid utf-8"),
-			Self::NonCanonicalLength(value) => {
-				write!(f, "non-canonical binary length {value}")
-			}
-			Self::LengthOverflow(len) => {
-				write!(f, "binary length {len} overflows usize")
-			}
-			Self::TrailingBytes(count) => {
-				write!(f, "{count} trailing bytes after deserialize")
-			}
-			Self::IndexOutOfBounds { index, len } => {
-				write!(f, "binary index {index} is out of bounds for length {len}")
-			}
-			Self::PromiseCanceled => {
-				write!(f, "deserialize promise was canceled")
-			}
-		}
-	}
-}
-
-impl Error for BinError {}
+pub(crate) const U8_SIZE: usize = std::mem::size_of::<u8>();
+pub(crate) const U16_SIZE: usize = std::mem::size_of::<u16>();
+pub(crate) const U32_SIZE: usize = std::mem::size_of::<u32>();
+pub(crate) const U64_SIZE: usize = std::mem::size_of::<u64>();
+pub(crate) const U128_SIZE: usize = std::mem::size_of::<u128>();
+pub(crate) const I8_SIZE: usize = std::mem::size_of::<i8>();
+pub(crate) const I16_SIZE: usize = std::mem::size_of::<i16>();
+pub(crate) const I32_SIZE: usize = std::mem::size_of::<i32>();
+pub(crate) const I64_SIZE: usize = std::mem::size_of::<i64>();
+pub(crate) const I128_SIZE: usize = std::mem::size_of::<i128>();
+pub(crate) const F32_SIZE: usize = std::mem::size_of::<f32>();
+pub(crate) const F64_SIZE: usize = std::mem::size_of::<f64>();
 
 #[doc(hidden)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -149,7 +31,9 @@ impl ValidatedRegionMode {
 	pub const fn combine(self, other: Self) -> Self {
 		match (self, other) {
 			(Self::Unsupported, _) | (_, Self::Unsupported) => Self::Unsupported,
-			(Self::ValidateFirst, _) | (_, Self::ValidateFirst) => Self::ValidateFirst,
+			(Self::ValidateFirst, _) | (_, Self::ValidateFirst) => {
+				Self::ValidateFirst
+			}
 			(Self::Infallible, Self::Infallible) => Self::Infallible,
 		}
 	}
@@ -177,7 +61,8 @@ pub trait BinSerialize {
 	const FIXED_WIDTH: Option<usize>;
 
 	#[doc(hidden)]
-	const VALIDATED_REGION_MODE: ValidatedRegionMode = ValidatedRegionMode::Unsupported;
+	const VALIDATED_REGION_MODE: ValidatedRegionMode =
+		ValidatedRegionMode::Unsupported;
 
 	/// Appends the serialized representation of `self` to `buffer`.
 	fn serialize(&self, buffer: &mut Vec<u8>);
@@ -190,10 +75,10 @@ pub trait BinSerialize {
 		self.serialize(buffer);
 	}
 
-	/// Convenience wrapper around [`crate::to_bytes`].
+	/// Convenience wrapper around [`to_bytes`].
 	#[inline]
 	fn to_bytes(&self) -> Vec<u8> {
-		crate::to_bytes(self)
+		to_bytes(self)
 	}
 
 	/// Returns the exact number of bytes [`Self::serialize`] will write.
@@ -210,10 +95,10 @@ pub trait BinSerialize {
 	/// `bytes` without fully materializing it where possible.
 	fn serialized_len_at(bytes: &[u8], offset: usize) -> BinResult<usize> {
 		if let Some(width) = Self::FIXED_WIDTH {
-			crate::format::ensure_len_at(bytes, offset, width)?;
+			ensure_len_at(bytes, offset, width)?;
 			return Ok(width);
 		}
-		crate::format::ensure_len_at(bytes, offset, 0)?;
+		ensure_len_at(bytes, offset, 0)?;
 		let mut reader = BinReader::new(&bytes[offset..]);
 		let _ = Self::deserialize(&mut reader)?;
 		Ok(reader.position())
@@ -224,12 +109,12 @@ pub trait BinSerialize {
 
 	/// Encodes `self` directly into an exact-sized `destination` slice.
 	fn encode_region(&self, destination: &mut [u8]) -> BinResult<()> {
-		crate::algorithms::encode_region_via_serialize(self, destination)
+		encode_region_via_serialize(self, destination)
 	}
 
 	/// Decodes one value from an exact-sized `bytes` slice.
 	fn decode_region(bytes: &[u8]) -> BinResult<Self::DeserTarget> {
-		crate::algorithms::decode_region_via_deserialize::<Self>(bytes)
+		decode_region_via_deserialize::<Self>(bytes)
 	}
 
 	#[doc(hidden)]
@@ -257,32 +142,149 @@ pub trait BinSerialize {
 		Self::deserialize(reader)
 	}
 
-	/// Convenience wrapper around [`crate::from_bytes`].
+	/// Convenience wrapper around [`from_bytes`].
 	#[inline]
 	fn from_bytes(bytes: &[u8]) -> BinResult<Self::DeserTarget>
 	where
 		Self: Sized,
 	{
-		crate::from_bytes::<Self>(bytes)
+		from_bytes::<Self>(bytes)
 	}
 
-	/// Convenience wrapper around [`crate::from_bytes_prefix`].
+	/// Convenience wrapper around [`from_bytes_prefix`].
 	#[inline]
 	fn from_bytes_prefix(bytes: &[u8]) -> BinResult<(Self::DeserTarget, usize)>
 	where
 		Self: Sized,
 	{
-		crate::from_bytes_prefix::<Self>(bytes)
+		from_bytes_prefix::<Self>(bytes)
 	}
 
-	/// Convenience wrapper around [`crate::from_bytes_par`].
+	/// Convenience wrapper around [`from_bytes_par`].
 	#[inline]
 	fn from_bytes_par(bytes: &[u8]) -> BinResult<Self::DeserTarget>
 	where
 		Self: Sized,
 	{
-		crate::from_bytes_par::<Self>(bytes)
+		from_bytes_par::<Self>(bytes)
 	}
+}
+
+impl<'a> BinReader<'a> {
+	/// Deserializes one `T` from the current cursor position with type
+	/// inference.
+	///
+	/// For types where `DeserTarget != Self`, call [`BinSerialize::deserialize`]
+	/// directly.
+	#[inline]
+	pub fn read<T: BinSerialize<DeserTarget = T>>(&mut self) -> BinResult<T> {
+		T::deserialize(self)
+	}
+
+	/// Deserializes one `T` from the current cursor position using
+	/// [`BinSerialize::deserialize_par`] with type inference.
+	#[inline]
+	pub fn read_par<T: BinSerialize<DeserTarget = T>>(&mut self) -> BinResult<T> {
+		T::deserialize_par(self)
+	}
+}
+
+pub fn encode_region_via_serialize<T: BinSerialize + ?Sized>(
+	value: &T,
+	destination: &mut [u8],
+) -> BinResult<()> {
+	let mut bytes = Vec::with_capacity(destination.len());
+	value.serialize(&mut bytes);
+	if bytes.len() != destination.len() {
+		return Err(BinError::InvalidRegionLength {
+			expected: bytes.len(),
+			actual: destination.len(),
+		});
+	}
+	destination.copy_from_slice(&bytes);
+	Ok(())
+}
+
+pub fn decode_region_via_deserialize<T: BinSerialize + ?Sized>(
+	bytes: &[u8],
+) -> BinResult<T::DeserTarget> {
+	let mut reader = BinReader::new(bytes);
+	let value = T::deserialize(&mut reader)?;
+	if !reader.is_empty() {
+		return Err(BinError::InvalidRegionLength {
+			expected: reader.position(),
+			actual: bytes.len(),
+		});
+	}
+	Ok(value)
+}
+
+#[inline]
+pub(crate) fn advance_by_value<T: BinSerialize + ?Sized>(
+	bytes: &[u8],
+	offset: usize,
+) -> BinResult<usize> {
+	let len = T::serialized_len_at(bytes, offset)?;
+	offset
+		.checked_add(len)
+		.ok_or(BinError::LengthOverflow(len as u64))
+}
+
+pub(crate) fn sequence_value_offset<T: BinSerialize>(
+	bytes: &[u8],
+	values_offset: usize,
+	index: usize,
+) -> BinResult<usize> {
+	if let Some(width) = T::FIXED_WIDTH {
+		let distance = index
+			.checked_mul(width)
+			.ok_or(BinError::LengthOverflow(index as u64))?;
+		let offset = values_offset
+			.checked_add(distance)
+			.ok_or(BinError::LengthOverflow(distance as u64))?;
+		ensure_len_at(bytes, offset, width)?;
+		Ok(offset)
+	} else {
+		let mut offset = values_offset;
+		for _ in 0..index {
+			offset = advance_by_value::<T>(bytes, offset)?;
+		}
+		Ok(offset)
+	}
+}
+
+pub(crate) fn serialized_len_of_sequence<T: BinSerialize>(
+	bytes: &[u8],
+	offset: usize,
+) -> BinResult<usize> {
+	let (len, prefix_len) = read_len_at_with_prefix_len(bytes, offset)?;
+	let values_offset = offset
+		.checked_add(prefix_len)
+		.ok_or(BinError::LengthOverflow(prefix_len as u64))?;
+	if len == 0 {
+		return Ok(prefix_len);
+	}
+	let last_offset = sequence_value_offset::<T>(bytes, values_offset, len - 1)?;
+	let end = advance_by_value::<T>(bytes, last_offset)?;
+	Ok(end - offset)
+}
+
+pub(crate) fn deserialize_sequence_element<T: BinSerialize>(
+	bytes: &[u8],
+	offset: usize,
+	index: usize,
+) -> BinResult<T::DeserTarget> {
+	let (len, prefix_len) = read_len_at_with_prefix_len(bytes, offset)?;
+	if index >= len {
+		return Err(BinError::IndexOutOfBounds { index, len });
+	}
+	let values_offset = offset
+		.checked_add(prefix_len)
+		.ok_or(BinError::LengthOverflow(prefix_len as u64))?;
+	let value_offset = sequence_value_offset::<T>(bytes, values_offset, index)?;
+	ensure_len_at(bytes, value_offset, 0)?;
+	let mut reader = BinReader::new(&bytes[value_offset..]);
+	T::deserialize(&mut reader)
 }
 
 /// Selects how a `Vec<T>` or `[T]` is encoded and decoded.
@@ -298,7 +300,7 @@ pub trait BinarySequenceAlgorithm<T: BinSerialize> {
 	fn serialized_len(values: &[T]) -> usize;
 
 	fn serialized_len_at(bytes: &[u8], offset: usize) -> BinResult<usize> {
-		crate::format::serialized_len_of_sequence::<T>(bytes, offset)
+		serialized_len_of_sequence::<T>(bytes, offset)
 	}
 
 	fn deserialize(reader: &mut BinReader<'_>) -> BinResult<Vec<T::DeserTarget>>;
@@ -312,7 +314,7 @@ pub trait BinarySequenceAlgorithm<T: BinSerialize> {
 		offset: usize,
 		index: usize,
 	) -> BinResult<T::DeserTarget> {
-		crate::format::deserialize_sequence_element::<T>(bytes, offset, index)
+		deserialize_sequence_element::<T>(bytes, offset, index)
 	}
 }
 
@@ -326,7 +328,8 @@ pub trait BinaryArrayAlgorithm<T: BinSerialize, const N: usize> {
 	const FIXED_WIDTH: Option<usize>;
 
 	#[doc(hidden)]
-	const VALIDATED_REGION_MODE: ValidatedRegionMode = ValidatedRegionMode::Unsupported;
+	const VALIDATED_REGION_MODE: ValidatedRegionMode =
+		ValidatedRegionMode::Unsupported;
 
 	fn serialize(values: &[T; N], buffer: &mut Vec<u8>);
 	fn serialized_len(values: &[T; N]) -> usize;
@@ -355,98 +358,6 @@ pub trait BinaryArrayAlgorithm<T: BinSerialize, const N: usize> {
 	fn decode_validated_region(bytes: &[u8]) -> [T::DeserTarget; N] {
 		Self::decode_region(bytes)
 			.expect("decode_validated_region called without prior validate_region")
-	}
-}
-
-/// Error returned by [`BinReflect::get_field`] and [`BinReflect::set_field`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum BinReflectError {
-	/// Requested field or variant index does not exist.
-	InvalidField { index: usize },
-	/// Attempted to access an enum variant index that is not currently active.
-	InactiveVariant { index: usize },
-	/// Deserializing replacement field bytes failed.
-	Deserialize(BinError),
-}
-
-impl From<BinError> for BinReflectError {
-	fn from(error: BinError) -> Self {
-		Self::Deserialize(error)
-	}
-}
-
-impl fmt::Display for BinReflectError {
-	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-		match self {
-			Self::InvalidField { index } => {
-				write!(f, "invalid reflected field index {index}")
-			}
-			Self::InactiveVariant { index } => {
-				write!(f, "reflected enum variant {index} is not active")
-			}
-			Self::Deserialize(_) => {
-				write!(f, "failed to deserialize reflected field")
-			}
-		}
-	}
-}
-
-impl Error for BinReflectError {
-	fn source(&self) -> Option<&(dyn Error + 'static)> {
-		match self {
-			Self::InvalidField { .. } | Self::InactiveVariant { .. } => None,
-			Self::Deserialize(error) => Some(error),
-		}
-	}
-}
-
-/// Serializable error message with an ordered list of context strings.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BinErrorReport {
-	pub message: String,
-	pub contexts: Vec<String>,
-}
-
-impl BinErrorReport {
-	pub fn new(message: impl Into<String>) -> Self {
-		Self {
-			message: message.into(),
-			contexts: Vec::new(),
-		}
-	}
-
-	pub fn from_error(error: &(impl Error + ?Sized)) -> Self {
-		let mut report = Self::new(error.to_string());
-		let mut source = error.source();
-		while let Some(error) = source {
-			report.contexts.push(error.to_string());
-			source = error.source();
-		}
-		report
-	}
-
-	pub fn context(mut self, context: impl Into<String>) -> Self {
-		self.contexts.push(context.into());
-		self
-	}
-}
-
-impl fmt::Display for BinErrorReport {
-	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-		write!(f, "{}", self.message)?;
-		for context in &self.contexts {
-			write!(f, ": {context}")?;
-		}
-		Ok(())
-	}
-}
-
-impl<E> From<E> for BinErrorReport
-where
-	E: Error,
-{
-	fn from(error: E) -> Self {
-		Self::from_error(&error)
 	}
 }
 
@@ -567,10 +478,12 @@ where
 
 /// Handle to a background deserialization task started by
 /// [`spawn_deserialize_range`].
+#[cfg(feature = "parallel")]
 pub struct BinDeserializePromise<T> {
 	receiver: Option<mpsc::Receiver<BinResult<T>>>,
 }
 
+#[cfg(feature = "parallel")]
 impl<T> std::fmt::Debug for BinDeserializePromise<T> {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
 		f.debug_struct("BinDeserializePromise")
@@ -578,6 +491,7 @@ impl<T> std::fmt::Debug for BinDeserializePromise<T> {
 	}
 }
 
+#[cfg(feature = "parallel")]
 impl<T> BinDeserializePromise<T> {
 	/// Non-blocking poll for the deserialized result.
 	///
@@ -615,6 +529,7 @@ impl<T> BinDeserializePromise<T> {
 /// Invalid ranges (`range.start > range.end` or `range.end > bytes.len()`) do
 /// not panic; instead, the returned [`BinDeserializePromise`] immediately
 /// resolves to [`BinError::IndexOutOfBounds`] or [`BinError::UnexpectedEof`].
+#[cfg(feature = "parallel")]
 pub fn spawn_deserialize_range<T>(
 	bytes: Arc<[u8]>,
 	range: Range<usize>,
