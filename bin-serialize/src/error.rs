@@ -14,15 +14,6 @@ pub enum BinError {
 		/// Number of bytes actually available.
 		remaining: usize,
 	},
-	/// Byte slice length was not a multiple of the expected element size.
-	InvalidByteLength {
-		/// Target type name.
-		type_name: &'static str,
-		/// Observed byte length.
-		len: usize,
-		/// Expected element size in bytes.
-		element_size: usize,
-	},
 	/// A fixed or exact region did not match its expected byte length.
 	InvalidRegionLength {
 		/// Expected region length in bytes.
@@ -78,14 +69,6 @@ impl fmt::Display for BinError {
 					"unexpected end of binary data: needed {needed} bytes, had {remaining}"
 				)
 			}
-			Self::InvalidByteLength {
-				type_name,
-				len,
-				element_size,
-			} => write!(
-				f,
-				"invalid byte length for {type_name}: {len} is not divisible by {element_size}"
-			),
 			Self::InvalidRegionLength { expected, actual } => write!(
 				f,
 				"invalid serialized region length: expected {expected} bytes, got {actual}"
@@ -162,55 +145,5 @@ impl Error for BinReflectError {
 			Self::InvalidField { .. } | Self::InactiveVariant { .. } => None,
 			Self::Deserialize(error) => Some(error),
 		}
-	}
-}
-
-/// Serializable error message with an ordered list of context strings.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BinErrorReport {
-	pub message: String,
-	pub contexts: Vec<String>,
-}
-
-impl BinErrorReport {
-	pub fn new(message: impl Into<String>) -> Self {
-		Self {
-			message: message.into(),
-			contexts: Vec::new(),
-		}
-	}
-
-	pub fn from_error(error: &(impl Error + ?Sized)) -> Self {
-		let mut report = Self::new(error.to_string());
-		let mut source = error.source();
-		while let Some(error) = source {
-			report.contexts.push(error.to_string());
-			source = error.source();
-		}
-		report
-	}
-
-	pub fn context(mut self, context: impl Into<String>) -> Self {
-		self.contexts.push(context.into());
-		self
-	}
-}
-
-impl fmt::Display for BinErrorReport {
-	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-		write!(f, "{}", self.message)?;
-		for context in &self.contexts {
-			write!(f, ": {context}")?;
-		}
-		Ok(())
-	}
-}
-
-impl<E> From<E> for BinErrorReport
-where
-	E: Error,
-{
-	fn from(error: E) -> Self {
-		Self::from_error(&error)
 	}
 }

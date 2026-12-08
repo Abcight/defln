@@ -3,6 +3,8 @@ use crate::reader::BinReader;
 
 pub(crate) const MAX_QUIC_LEN: u64 = 0x3fff_ffff_ffff_ffff;
 const MAX_PREALLOC_BYTES: usize = 1024 * 1024;
+const MAX_ZERO_WIDTH_ELEMENTS: usize = 1024 * 1024;
+const MAX_ZERO_WIDTH_BYTES: usize = 16 * 1024 * 1024;
 
 #[inline]
 pub(crate) fn bounded_capacity_for<T>(len: usize, remaining_bytes: usize) -> usize {
@@ -11,6 +13,65 @@ pub(crate) fn bounded_capacity_for<T>(len: usize, remaining_bytes: usize) -> usi
 		return 0;
 	}
 	len.min(remaining_bytes).min(MAX_PREALLOC_BYTES / elem_size)
+}
+
+#[inline]
+pub(crate) const fn max_zero_width_len<T>(extra_bytes_per_elem: usize) -> usize {
+	let elem_bytes = std::mem::size_of::<T>().saturating_add(extra_bytes_per_elem);
+	if elem_bytes == 0 {
+		MAX_ZERO_WIDTH_ELEMENTS
+	} else {
+		let by_mem = MAX_ZERO_WIDTH_BYTES / elem_bytes;
+		if by_mem == 0 {
+			1
+		} else if by_mem < MAX_ZERO_WIDTH_ELEMENTS {
+			by_mem
+		} else {
+			MAX_ZERO_WIDTH_ELEMENTS
+		}
+	}
+}
+
+#[cold]
+#[inline(never)]
+fn zero_width_len_exceeded() -> BinError {
+	BinError::InvalidValue {
+		type_name: "collection",
+		detail: "zero-width collection length exceeds limit",
+	}
+}
+
+/// Validates a collection element count against remaining input bytes and the
+/// zero-wire-width allocation/iteration cap without adding per-element work.
+#[inline]
+pub(crate) fn ensure_collection_len<T>(
+	len: usize,
+	remaining_bytes: usize,
+	fixed_width: Option<usize>,
+	extra_bytes_per_elem: usize,
+) -> BinResult<()> {
+	match fixed_width {
+		Some(0) => {
+			if len > max_zero_width_len::<T>(extra_bytes_per_elem) {
+				return Err(zero_width_len_exceeded());
+			}
+		}
+		Some(width) => {
+			let needed = len
+				.checked_mul(width)
+				.ok_or_else(|| length_overflow(len as u64))?;
+			if needed > remaining_bytes {
+				return Err(unexpected_eof_at(needed, remaining_bytes));
+			}
+		}
+		None => {
+			let max_zero = max_zero_width_len::<T>(extra_bytes_per_elem);
+			if len > remaining_bytes.saturating_add(max_zero) {
+				return Err(zero_width_len_exceeded());
+			}
+		}
+	}
+	Ok(())
 }
 
 #[cold]

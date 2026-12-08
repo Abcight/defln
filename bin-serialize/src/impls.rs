@@ -10,10 +10,10 @@ use crate::api::{
 	U64_SIZE, U128_SIZE, ValidatedRegionMode, advance_by_value,
 	serialized_len_of_sequence,
 };
-use crate::error::{BinError, BinErrorReport, BinResult};
+use crate::error::{BinError, BinResult};
 use crate::format::{
-	bounded_capacity_for, ensure_len_at, length_overflow, read_len,
-	read_len_at_with_prefix_len, read_u8_at, serialized_len_of_bytes,
+	bounded_capacity_for, ensure_collection_len, ensure_len_at, length_overflow,
+	read_len, read_len_at_with_prefix_len, read_u8_at, serialized_len_of_bytes,
 	serialized_len_prefix, write_len,
 };
 use crate::reader::BinReader;
@@ -140,40 +140,6 @@ impl<T: ?Sized> BinSerialize for PhantomData<T> {
 	fn decode_validated_region(bytes: &[u8]) -> Self::DeserTarget {
 		assert_eq!(bytes.len(), 0, "validated PhantomData region length");
 		PhantomData
-	}
-}
-
-impl BinSerialize for BinErrorReport {
-	type DeserTarget = Self;
-	type ArrayAlgorithm<const N: usize> = StandardArrayAlgorithm;
-	type SequenceAlgorithm = ScanningSequenceAlgorithm;
-	const FIXED_WIDTH: Option<usize> = None;
-
-	fn serialize(&self, buffer: &mut Vec<u8>) {
-		self.message.serialize(buffer);
-		self.contexts.serialize(buffer);
-	}
-
-	fn serialized_len(&self) -> usize {
-		self.message.serialized_len() + self.contexts.serialized_len()
-	}
-
-	fn serialized_len_at(bytes: &[u8], offset: usize) -> BinResult<usize> {
-		let message_len = String::serialized_len_at(bytes, offset)?;
-		let contexts_offset = offset
-			.checked_add(message_len)
-			.ok_or(BinError::LengthOverflow(message_len as u64))?;
-		let contexts_len = Vec::<String>::serialized_len_at(bytes, contexts_offset)?;
-		message_len
-			.checked_add(contexts_len)
-			.ok_or(BinError::LengthOverflow(contexts_len as u64))
-	}
-
-	fn deserialize(reader: &mut BinReader<'_>) -> BinResult<Self::DeserTarget> {
-		Ok(Self {
-			message: String::deserialize(reader)?,
-			contexts: Vec::<String>::deserialize(reader)?,
-		})
 	}
 }
 
@@ -404,7 +370,10 @@ impl BinSerialize for isize {
 	#[inline]
 	fn deserialize(reader: &mut BinReader<'_>) -> BinResult<Self::DeserTarget> {
 		let value = i64::deserialize(reader)?;
-		isize::try_from(value).map_err(|_| BinError::LengthOverflow(value as u64))
+		isize::try_from(value).map_err(|_| BinError::InvalidValue {
+			type_name: "isize",
+			detail: "value out of range for isize",
+		})
 	}
 
 	#[inline]
@@ -415,7 +384,10 @@ impl BinSerialize for isize {
 	#[inline]
 	fn decode_region(bytes: &[u8]) -> BinResult<isize> {
 		let value = i64::decode_region(bytes)?;
-		isize::try_from(value).map_err(|_| BinError::LengthOverflow(value as u64))
+		isize::try_from(value).map_err(|_| BinError::InvalidValue {
+			type_name: "isize",
+			detail: "value out of range for isize",
+		})
 	}
 
 	#[inline]
@@ -423,7 +395,10 @@ impl BinSerialize for isize {
 		let value = i64::decode_region(bytes)?;
 		isize::try_from(value)
 			.map(|_| ())
-			.map_err(|_| BinError::LengthOverflow(value as u64))
+			.map_err(|_| BinError::InvalidValue {
+				type_name: "isize",
+				detail: "value out of range for isize",
+			})
 	}
 
 	#[inline]
@@ -960,6 +935,12 @@ where
 
 	fn deserialize(reader: &mut BinReader<'_>) -> BinResult<Self::DeserTarget> {
 		let len = read_len(reader)?;
+		ensure_collection_len::<T::DeserTarget>(
+			len,
+			reader.remaining(),
+			T::FIXED_WIDTH,
+			0,
+		)?;
 		let mut items = VecDeque::with_capacity(
 			bounded_capacity_for::<T::DeserTarget>(len, reader.remaining()),
 		);
@@ -971,6 +952,12 @@ where
 
 	fn deserialize_par(reader: &mut BinReader<'_>) -> BinResult<Self::DeserTarget> {
 		let len = read_len(reader)?;
+		ensure_collection_len::<T::DeserTarget>(
+			len,
+			reader.remaining(),
+			T::FIXED_WIDTH,
+			0,
+		)?;
 		let mut items = VecDeque::with_capacity(
 			bounded_capacity_for::<T::DeserTarget>(len, reader.remaining()),
 		);
@@ -1020,6 +1007,12 @@ where
 
 	fn deserialize(reader: &mut BinReader<'_>) -> BinResult<Self::DeserTarget> {
 		let len = read_len(reader)?;
+		ensure_collection_len::<T::DeserTarget>(
+			len,
+			reader.remaining(),
+			T::FIXED_WIDTH,
+			2 * std::mem::size_of::<usize>(),
+		)?;
 		let mut items = LinkedList::new();
 		for _ in 0..len {
 			items.push_back(T::deserialize(reader)?);
@@ -1029,6 +1022,12 @@ where
 
 	fn deserialize_par(reader: &mut BinReader<'_>) -> BinResult<Self::DeserTarget> {
 		let len = read_len(reader)?;
+		ensure_collection_len::<T::DeserTarget>(
+			len,
+			reader.remaining(),
+			T::FIXED_WIDTH,
+			2 * std::mem::size_of::<usize>(),
+		)?;
 		let mut items = LinkedList::new();
 		for _ in 0..len {
 			items.push_back(T::deserialize_par(reader)?);
@@ -1300,6 +1299,14 @@ impl_smart_pointer!(Box);
 impl_smart_pointer!(Arc);
 impl_smart_pointer!(Rc);
 
+#[inline]
+const fn pair_fixed_width<K: BinSerialize, V: BinSerialize>() -> Option<usize> {
+	match (K::FIXED_WIDTH, V::FIXED_WIDTH) {
+		(Some(key_width), Some(val_width)) => key_width.checked_add(val_width),
+		_ => None,
+	}
+}
+
 fn serialized_len_of_pairs<K: BinSerialize, V: BinSerialize>(
 	bytes: &[u8],
 	offset: usize,
@@ -1308,6 +1315,13 @@ fn serialized_len_of_pairs<K: BinSerialize, V: BinSerialize>(
 	let mut cursor = offset
 		.checked_add(prefix_len)
 		.ok_or_else(|| length_overflow(prefix_len as u64))?;
+	ensure_len_at(bytes, cursor, 0)?;
+	ensure_collection_len::<(K::DeserTarget, V::DeserTarget)>(
+		len,
+		bytes.len() - cursor,
+		pair_fixed_width::<K, V>(),
+		0,
+	)?;
 	if let (Some(key_width), Some(val_width)) = (K::FIXED_WIDTH, V::FIXED_WIDTH) {
 		let entry_width = key_width
 			.checked_add(val_width)
@@ -1321,8 +1335,12 @@ fn serialized_len_of_pairs<K: BinSerialize, V: BinSerialize>(
 			.ok_or_else(|| length_overflow(payload_len as u64));
 	}
 	for _ in 0..len {
+		let before = cursor;
 		cursor = advance_by_value::<K>(bytes, cursor)?;
 		cursor = advance_by_value::<V>(bytes, cursor)?;
+		if cursor == before {
+			break;
+		}
 	}
 	Ok(cursor - offset)
 }
@@ -1377,6 +1395,12 @@ where
 
 	fn deserialize(reader: &mut BinReader<'_>) -> BinResult<Self::DeserTarget> {
 		let len = read_len(reader)?;
+		ensure_collection_len::<(K::DeserTarget, V::DeserTarget)>(
+			len,
+			reader.remaining(),
+			pair_fixed_width::<K, V>(),
+			0,
+		)?;
 		let cap = bounded_capacity_for::<(K::DeserTarget, V::DeserTarget)>(
 			len,
 			reader.remaining(),
@@ -1392,6 +1416,12 @@ where
 
 	fn deserialize_par(reader: &mut BinReader<'_>) -> BinResult<Self::DeserTarget> {
 		let len = read_len(reader)?;
+		ensure_collection_len::<(K::DeserTarget, V::DeserTarget)>(
+			len,
+			reader.remaining(),
+			pair_fixed_width::<K, V>(),
+			0,
+		)?;
 		let cap = bounded_capacity_for::<(K::DeserTarget, V::DeserTarget)>(
 			len,
 			reader.remaining(),
@@ -1455,6 +1485,12 @@ where
 
 	fn deserialize(reader: &mut BinReader<'_>) -> BinResult<Self::DeserTarget> {
 		let len = read_len(reader)?;
+		ensure_collection_len::<(K::DeserTarget, V::DeserTarget)>(
+			len,
+			reader.remaining(),
+			pair_fixed_width::<K, V>(),
+			0,
+		)?;
 		let mut items = BTreeMap::new();
 		for _ in 0..len {
 			let key = K::deserialize(reader)?;
@@ -1466,6 +1502,12 @@ where
 
 	fn deserialize_par(reader: &mut BinReader<'_>) -> BinResult<Self::DeserTarget> {
 		let len = read_len(reader)?;
+		ensure_collection_len::<(K::DeserTarget, V::DeserTarget)>(
+			len,
+			reader.remaining(),
+			pair_fixed_width::<K, V>(),
+			0,
+		)?;
 		let mut items = BTreeMap::new();
 		for _ in 0..len {
 			let key = K::deserialize_par(reader)?;
@@ -1517,6 +1559,12 @@ where
 
 	fn deserialize(reader: &mut BinReader<'_>) -> BinResult<Self::DeserTarget> {
 		let len = read_len(reader)?;
+		ensure_collection_len::<T::DeserTarget>(
+			len,
+			reader.remaining(),
+			T::FIXED_WIDTH,
+			0,
+		)?;
 		let cap = bounded_capacity_for::<T::DeserTarget>(len, reader.remaining());
 		let mut items = HashSet::with_capacity_and_hasher(cap, S::default());
 		for _ in 0..len {
@@ -1527,6 +1575,12 @@ where
 
 	fn deserialize_par(reader: &mut BinReader<'_>) -> BinResult<Self::DeserTarget> {
 		let len = read_len(reader)?;
+		ensure_collection_len::<T::DeserTarget>(
+			len,
+			reader.remaining(),
+			T::FIXED_WIDTH,
+			0,
+		)?;
 		let cap = bounded_capacity_for::<T::DeserTarget>(len, reader.remaining());
 		let mut items = HashSet::with_capacity_and_hasher(cap, S::default());
 		for _ in 0..len {
@@ -1576,6 +1630,12 @@ where
 
 	fn deserialize(reader: &mut BinReader<'_>) -> BinResult<Self::DeserTarget> {
 		let len = read_len(reader)?;
+		ensure_collection_len::<T::DeserTarget>(
+			len,
+			reader.remaining(),
+			T::FIXED_WIDTH,
+			0,
+		)?;
 		let mut items = BTreeSet::new();
 		for _ in 0..len {
 			items.insert(T::deserialize(reader)?);
@@ -1585,6 +1645,12 @@ where
 
 	fn deserialize_par(reader: &mut BinReader<'_>) -> BinResult<Self::DeserTarget> {
 		let len = read_len(reader)?;
+		ensure_collection_len::<T::DeserTarget>(
+			len,
+			reader.remaining(),
+			T::FIXED_WIDTH,
+			0,
+		)?;
 		let mut items = BTreeSet::new();
 		for _ in 0..len {
 			items.insert(T::deserialize_par(reader)?);

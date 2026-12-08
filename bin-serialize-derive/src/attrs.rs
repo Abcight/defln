@@ -1,19 +1,35 @@
-use syn::{DeriveInput, Fields, Meta, Type};
+use syn::{DeriveInput, Fields, Meta, Type, parse_quote};
 
 pub(crate) struct SerializeTypeOptions {
 	pub(crate) debug_print: bool,
 	pub(crate) fixed: bool,
 	pub(crate) par: bool,
 	pub(crate) custom_bounds: Option<Vec<syn::WherePredicate>>,
+	pub(crate) crate_path: syn::Path,
 }
 
 pub(crate) struct ReflectTypeOptions {
 	pub(crate) custom_bounds: Option<Vec<syn::WherePredicate>>,
+	pub(crate) crate_path: syn::Path,
 }
 
 pub(crate) struct VersionedTypeOptions {
 	pub(crate) latest: Type,
 	pub(crate) custom_bounds: Option<Vec<syn::WherePredicate>>,
+	pub(crate) crate_path: syn::Path,
+}
+
+fn default_crate_path() -> syn::Path {
+	parse_quote!(::bin_serialize)
+}
+
+fn parse_crate_path(input: syn::parse::ParseStream<'_>) -> syn::Result<syn::Path> {
+	if input.peek(syn::LitStr) {
+		let lit: syn::LitStr = input.parse()?;
+		lit.parse::<syn::Path>()
+	} else {
+		input.parse::<syn::Path>()
+	}
 }
 
 pub(crate) fn reject_enum_field_attrs(
@@ -109,22 +125,17 @@ pub(crate) fn serialize_type_options(
 		fixed: false,
 		par: false,
 		custom_bounds: None,
+		crate_path: default_crate_path(),
 	};
+	let mut saw_crate = false;
 	for attr in &input.attrs {
-		if attr.path().is_ident("debug_print") {
-			if !matches!(attr.meta, Meta::Path(_)) {
-				return Err(syn::Error::new_spanned(attr, "expected #[debug_print]"));
-			}
-			options.debug_print = true;
-			continue;
-		}
 		if !attr.path().is_ident("bin_serialize") {
 			continue;
 		}
 		let Meta::List(list) = &attr.meta else {
 			return Err(syn::Error::new_spanned(
 				attr,
-				r#"expected #[bin_serialize(debug_print | fixed | par | bound = "...")]"#,
+				r#"expected #[bin_serialize(debug_print | fixed | par | bound = "..." | crate = path)]"#,
 			));
 		};
 		let mut found_in_attr = false;
@@ -166,6 +177,15 @@ pub(crate) fn serialize_type_options(
 					.extend(preds);
 				found_in_attr = true;
 				Ok(())
+			} else if meta.path.is_ident("crate") {
+				if saw_crate {
+					return Err(meta.error("duplicate bin_serialize(crate = ...)"));
+				}
+				let value = meta.value()?;
+				options.crate_path = parse_crate_path(value)?;
+				saw_crate = true;
+				found_in_attr = true;
+				Ok(())
 			} else {
 				Err(meta.error("unsupported bin_serialize attribute"))
 			}
@@ -173,7 +193,7 @@ pub(crate) fn serialize_type_options(
 		if !found_in_attr {
 			return Err(syn::Error::new_spanned(
 				attr,
-				r#"expected #[bin_serialize(debug_print | fixed | par | bound = "...")]"#,
+				r#"expected #[bin_serialize(debug_print | fixed | par | bound = "..." | crate = path)]"#,
 			));
 		}
 	}
@@ -185,7 +205,9 @@ pub(crate) fn reflect_type_options(
 ) -> syn::Result<ReflectTypeOptions> {
 	let mut options = ReflectTypeOptions {
 		custom_bounds: None,
+		crate_path: default_crate_path(),
 	};
+	let mut saw_crate = false;
 	for attr in &input.attrs {
 		if !attr.path().is_ident("bin_reflect") {
 			continue;
@@ -193,7 +215,7 @@ pub(crate) fn reflect_type_options(
 		let Meta::List(list) = &attr.meta else {
 			return Err(syn::Error::new_spanned(
 				attr,
-				r#"expected #[bin_reflect(bound = "...")]"#,
+				r#"expected #[bin_reflect(bound = "..." | crate = path)]"#,
 			));
 		};
 		let mut found_in_attr = false;
@@ -208,6 +230,15 @@ pub(crate) fn reflect_type_options(
 					.extend(preds);
 				found_in_attr = true;
 				Ok(())
+			} else if meta.path.is_ident("crate") {
+				if saw_crate {
+					return Err(meta.error("duplicate bin_reflect(crate = ...)"));
+				}
+				let value = meta.value()?;
+				options.crate_path = parse_crate_path(value)?;
+				saw_crate = true;
+				found_in_attr = true;
+				Ok(())
 			} else {
 				Err(meta.error("unsupported bin_reflect attribute"))
 			}
@@ -215,7 +246,7 @@ pub(crate) fn reflect_type_options(
 		if !found_in_attr {
 			return Err(syn::Error::new_spanned(
 				attr,
-				r#"expected #[bin_reflect(bound = "...")]"#,
+				r#"expected #[bin_reflect(bound = "..." | crate = path)]"#,
 			));
 		}
 	}
@@ -227,6 +258,8 @@ pub(crate) fn parse_versioned_options(
 ) -> syn::Result<VersionedTypeOptions> {
 	let mut latest: Option<Type> = None;
 	let mut custom_bounds: Option<Vec<syn::WherePredicate>> = None;
+	let mut crate_path = default_crate_path();
+	let mut saw_crate = false;
 	for attr in &input.attrs {
 		if !attr.path().is_ident("bin_versioned") {
 			continue;
@@ -254,6 +287,15 @@ pub(crate) fn parse_versioned_options(
 				custom_bounds.get_or_insert_with(Vec::new).extend(preds);
 				found_in_attr = true;
 				Ok(())
+			} else if meta.path.is_ident("crate") {
+				if saw_crate {
+					return Err(meta.error("duplicate bin_versioned(crate = ...)"));
+				}
+				let value = meta.value()?;
+				crate_path = parse_crate_path(value)?;
+				saw_crate = true;
+				found_in_attr = true;
+				Ok(())
 			} else {
 				Err(meta.error("unsupported bin_versioned attribute"))
 			}
@@ -271,6 +313,7 @@ pub(crate) fn parse_versioned_options(
 	Ok(VersionedTypeOptions {
 		latest,
 		custom_bounds,
+		crate_path,
 	})
 }
 

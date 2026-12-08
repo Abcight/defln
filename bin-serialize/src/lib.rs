@@ -51,7 +51,8 @@
 //!   `f32`, `f64`: little-endian fixed width (`FIXED_WIDTH = Some(size_of::<T>())`).
 //! - `usize`, `isize`: fixed 8-byte little-endian `u64` / `i64`. Values that do
 //!   not fit in the target platform's pointer width return
-//!   [`BinError::LengthOverflow`].
+//!   [`BinError::LengthOverflow`] for `usize` and [`BinError::InvalidValue`] for
+//!   `isize`.
 //! - `NonZeroU8`..`NonZeroU128`, `NonZeroUsize`, `NonZeroI8`..`NonZeroI128`,
 //!   `NonZeroIsize`: identical fixed-width layout to the underlying integer; a
 //!   decoded `0` returns [`BinError::InvalidValue`].
@@ -184,13 +185,26 @@
 //! - `#[bin_serialize(bound = "...")]`, `#[bin_reflect(bound = "...")]`,
 //!   `#[bin_versioned(bound = "...")]`: replace automatically inferred `where`
 //!   bounds (pass `bound = ""` to suppress automatic bounds entirely).
-//! - `#[bin_serialize(debug_print)]` or `#[debug_print]`: print per-field
-//!   timing diagnostics during deserialization.
+//! - `#[bin_serialize(crate = path)]`, `#[bin_reflect(crate = path)]`,
+//!   `#[bin_versioned(crate = path)]`: override the path to the `bin_serialize`
+//!   crate when renamed or re-exported (defaults to `::bin_serialize`).
+//! - `#[bin_serialize(debug_print)]`: print per-field timing diagnostics during
+//!   deserialization.
 //! - `#[bin_reflect(skip)]` (struct field): omit from [`BinReflect`] metadata
 //!   and field access.
 //! - `#[bin_versioned(latest = TargetType)]` (enum): derive [`BinVersioned`]
 //!   upgrading each variant through sequential `From` conversions into
 //!   `TargetType`.
+//!
+//! # Untrusted Input
+//!
+//! Deserialization validates canonical QUIC varint lengths, bounds pre-allocation
+//! capacity to available bytes, and caps zero-wire-width collection element
+//! counts to prevent OOM and infinite loops from malformed length prefixes.
+//! Recursive data types (such as self-referential `Box<Node>` or `Vec<Tree>`)
+//! are **not** recursion-depth-limited, so callers decoding deeply nested
+//! untrusted payloads into recursive schemas should bound input size or depth
+//! externally.
 //!
 //! # Cargo Features
 //!
@@ -223,7 +237,7 @@ pub use api::{
 	from_bytes_prefix, to_bytes,
 };
 pub use bin_serialize_derive::{BinFormat, BinReflect, BinSerialize, BinVersioned};
-pub use error::{BinError, BinErrorReport, BinReflectError, BinResult};
+pub use error::{BinError, BinReflectError, BinResult};
 pub use reader::BinReader;
 
 #[doc(hidden)]

@@ -4,8 +4,8 @@ use crate::api::{
 };
 use crate::error::{BinError, BinResult};
 use crate::format::{
-	MAX_QUIC_LEN, bounded_capacity_for, ensure_len_at, read_len,
-	read_len_at_with_prefix_len, serialized_len_prefix, write_len,
+	MAX_QUIC_LEN, bounded_capacity_for, ensure_collection_len, ensure_len_at,
+	read_len, read_len_at_with_prefix_len, serialized_len_prefix, write_len,
 };
 use crate::reader::BinReader;
 
@@ -97,6 +97,12 @@ where
 
 	fn deserialize(reader: &mut BinReader<'_>) -> BinResult<Vec<T::DeserTarget>> {
 		let len = read_len(reader)?;
+		ensure_collection_len::<T::DeserTarget>(
+			len,
+			reader.remaining(),
+			T::FIXED_WIDTH,
+			0,
+		)?;
 		let mut items = Vec::with_capacity(bounded_capacity_for::<T::DeserTarget>(
 			len,
 			reader.remaining(),
@@ -109,6 +115,12 @@ where
 
 	fn deserialize_par(reader: &mut BinReader<'_>) -> BinResult<Vec<T::DeserTarget>> {
 		let len = read_len(reader)?;
+		ensure_collection_len::<T::DeserTarget>(
+			len,
+			reader.remaining(),
+			T::FIXED_WIDTH,
+			0,
+		)?;
 		let mut items = Vec::with_capacity(bounded_capacity_for::<T::DeserTarget>(
 			len,
 			reader.remaining(),
@@ -211,6 +223,7 @@ fn deserialize_fixed_sequence<T: BinSerialize>(
 		.ok_or(BinError::LengthOverflow(len as u64))?;
 	let bytes = reader.read_exact(payload_len)?;
 	if width == 0 {
+		ensure_collection_len::<T::DeserTarget>(len, 0, Some(0), 0)?;
 		let cap = bounded_capacity_for::<T::DeserTarget>(len, bytes.len());
 		let mut items = Vec::with_capacity(cap);
 		for _ in 0..len {
@@ -300,6 +313,7 @@ where
 		.ok_or(BinError::LengthOverflow(len as u64))?;
 	let bytes = reader.read_exact(payload_len)?;
 	if width == 0 {
+		ensure_collection_len::<T::DeserTarget>(len, 0, Some(0), 0)?;
 		let cap = bounded_capacity_for::<T::DeserTarget>(len, bytes.len());
 		let mut items = Vec::with_capacity(cap);
 		for _ in 0..len {

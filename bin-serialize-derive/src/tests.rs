@@ -148,12 +148,12 @@ fn rejects_field_attributes_on_enum_variants() {
 fn rejects_invalid_type_level_attributes() {
 	assert_serialize_err(
 		parse_quote! {
-			#[debug_print(foo)]
+			#[bin_serialize(debug_print = true)]
 			struct BadDebugPrint {
 				x: u32,
 			}
 		},
-		"expected #[debug_print]",
+		"expected #[bin_serialize(debug_print)]",
 	);
 	assert_serialize_err(
 		parse_quote! {
@@ -162,7 +162,7 @@ fn rejects_invalid_type_level_attributes() {
 				x: u32,
 			}
 		},
-		"expected #[bin_serialize(debug_print | fixed | par | bound = \"...\")]",
+		"expected #[bin_serialize(debug_print | fixed | par | bound = \"...\" | crate = path)]",
 	);
 	assert_serialize_err(
 		parse_quote! {
@@ -199,6 +199,15 @@ fn rejects_invalid_type_level_attributes() {
 			}
 		},
 		"invalid bound predicate",
+	);
+	assert_serialize_err(
+		parse_quote! {
+			#[bin_serialize(crate = my_a, crate = my_b)]
+			struct DuplicateCrate {
+				x: u32,
+			}
+		},
+		"duplicate bin_serialize(crate = ...)",
 	);
 	assert_serialize_err(
 		parse_quote! {
@@ -243,7 +252,7 @@ fn rejects_invalid_type_level_attributes() {
 				x: u32,
 			}
 		},
-		"expected #[bin_reflect(bound = \"...\")]",
+		"expected #[bin_reflect(bound = \"...\" | crate = path)]",
 	);
 	assert_reflect_err(
 		parse_quote! {
@@ -512,14 +521,81 @@ fn bounds_do_not_leak_private_wrapper_types_and_cap_accessor_visibility() {
 		"expected private accessor for private field: {accessors}"
 	);
 
-	let priv_struct_vis: syn::Visibility = syn::Visibility::Inherited;
-	let pub_field_vis: syn::Visibility = parse_quote! { pub };
-	assert_eq!(
-		effective_accessor_vis(&priv_struct_vis, &pub_field_vis)
-			.to_token_stream()
-			.to_string(),
-		""
-	);
+	let priv_vis: syn::Visibility = syn::Visibility::Inherited;
+	let pub_vis: syn::Visibility = parse_quote! { pub };
+	let crate_vis: syn::Visibility = parse_quote! { pub(crate) };
+	let super_vis: syn::Visibility = parse_quote! { pub(super) };
+	let super2_vis: syn::Visibility = parse_quote! { pub(in super::super) };
+	let self_vis: syn::Visibility = parse_quote! { pub(self) };
+	let sub_a_vis: syn::Visibility = parse_quote! { pub(in crate::a) };
+	let sub_ab_vis: syn::Visibility = parse_quote! { pub(in crate::a::b) };
+
+	let render = |s: &syn::Visibility, f: &syn::Visibility| {
+		effective_accessor_vis(s, f).to_token_stream().to_string()
+	};
+	assert_eq!(render(&priv_vis, &pub_vis), "");
+	assert_eq!(render(&super_vis, &crate_vis), "pub (super)");
+	assert_eq!(render(&crate_vis, &super_vis), "pub (super)");
+	assert_eq!(render(&super_vis, &super2_vis), "pub (super)");
+	assert_eq!(render(&super2_vis, &super_vis), "pub (super)");
+	assert_eq!(render(&sub_a_vis, &sub_ab_vis), "pub (in crate :: a :: b)");
+	assert_eq!(render(&sub_ab_vis, &sub_a_vis), "pub (in crate :: a :: b)");
+	assert_eq!(render(&sub_a_vis, &self_vis), "");
+	assert_eq!(render(&super_vis, &sub_a_vis), "");
+}
+
+#[test]
+fn custom_crate_path_and_raw_identifiers_expand_cleanly() {
+	let ser_tokens = expand_bin_serialize(&parse_quote! {
+		#[bin_serialize(crate = my_ser)]
+		struct CustomPath<T> {
+			r#type: T,
+		}
+	})
+	.expect("expand custom crate path serialize")
+	.to_string();
+	assert!(ser_tokens.contains("my_ser :: BinSerialize"));
+	assert!(!ser_tokens.contains(":: bin_serialize"));
+	assert!(ser_tokens.contains("fn deserialize_type"));
+
+	let reflect_tokens = expand_bin_reflect(&parse_quote! {
+		#[bin_reflect(crate = "my_ser")]
+		struct RawReflect {
+			r#type: u32,
+		}
+	})
+	.expect("expand raw ident reflect")
+	.to_string();
+	assert!(reflect_tokens.contains("my_ser :: BinReflect"));
+	assert!(!reflect_tokens.contains(":: bin_serialize"));
+	assert!(reflect_tokens.contains("\"type\""));
+	assert!(!reflect_tokens.contains("\"r#type\""));
+
+	let versioned_tokens = expand_bin_versioned(&parse_quote! {
+		#[bin_versioned(latest = V1, crate = my_ser)]
+		enum CustomVersioned {
+			V1(V1),
+		}
+	})
+	.expect("expand custom crate path versioned")
+	.to_string();
+	assert!(versioned_tokens.contains("my_ser :: BinVersioned"));
+	assert!(!versioned_tokens.contains(":: bin_serialize"));
+}
+
+#[test]
+fn fixed_par_structs_emit_compile_time_fixed_checks() {
+	let tokens = expand_bin_serialize(&parse_quote! {
+		#[bin_serialize(fixed, par)]
+		struct GenericFixedPar<T> {
+			a: u32,
+			b: T,
+		}
+	})
+	.expect("expand fixed par struct")
+	.to_string();
+	assert!(tokens.contains("const {"));
+	assert!(tokens.contains("par :: scope"));
 }
 
 #[test]

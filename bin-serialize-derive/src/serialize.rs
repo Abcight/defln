@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 
 use quote::{format_ident, quote};
-use syn::{Data, DeriveInput, Fields, Type, spanned::Spanned};
+use syn::{Data, DeriveInput, Fields, Path, Type, spanned::Spanned};
 
 use crate::attrs::{
 	SerializeTypeOptions, active_serialize_field_count, field_skip_serialize,
@@ -93,11 +93,21 @@ fn construct_self(
 	}
 }
 
+fn checked_advance_cursor(crate_path: &Path, ty: &Type) -> proc_macro2::TokenStream {
+	quote! {
+		let __bin_len = <#ty as #crate_path::BinSerialize>::serialized_len_at(bytes, cursor)?;
+		cursor = cursor
+			.checked_add(__bin_len)
+			.ok_or(#crate_path::BinError::LengthOverflow(__bin_len as u64))?;
+	}
+}
+
 pub(crate) fn expand_bin_serialize(
 	input: &DeriveInput,
 ) -> syn::Result<proc_macro2::TokenStream> {
 	let ident = &input.ident;
 	let options = serialize_type_options(input)?;
+	let crate_path = &options.crate_path;
 	if options.fixed && !matches!(input.data, Data::Struct(_)) {
 		return Err(syn::Error::new_spanned(
 			input,
@@ -120,18 +130,22 @@ pub(crate) fn expand_bin_serialize(
 
 	let methods = match &input.data {
 		Data::Struct(data) if options.fixed => expand_fixed_struct(
+			crate_path,
 			ident,
 			&data.fields,
 			options.debug_print,
 			parallel_struct_enabled,
 		)?,
 		Data::Struct(data) => expand_reordered_struct(
+			crate_path,
 			ident,
 			&data.fields,
 			options.debug_print,
 			parallel_struct_enabled,
 		)?,
-		Data::Enum(data) => expand_enum_serialize(ident, data, options.debug_print)?,
+		Data::Enum(data) => {
+			expand_enum_serialize(crate_path, ident, data, options.debug_print)?
+		}
 		Data::Union(_) => {
 			return Err(syn::Error::new_spanned(
 				input,
@@ -154,12 +168,12 @@ pub(crate) fn expand_bin_serialize(
 
 	Ok(quote! {
 		#[allow(unused_variables, unused_mut)]
-		impl #impl_generics ::bin_serialize::BinSerialize for #ident #ty_generics #where_clause {
+		impl #impl_generics #crate_path::BinSerialize for #ident #ty_generics #where_clause {
 			type DeserTarget = Self;
-			type ArrayAlgorithm<const __BIN_ARRAY_LEN: usize> = ::bin_serialize::StandardArrayAlgorithm;
+			type ArrayAlgorithm<const __BIN_ARRAY_LEN: usize> = #crate_path::StandardArrayAlgorithm;
 			type SequenceAlgorithm = #sequence_algorithm;
 			const FIXED_WIDTH: ::std::option::Option<usize> = #fixed_width;
-			const VALIDATED_REGION_MODE: ::bin_serialize::__private::ValidatedRegionMode = #validated_region_mode;
+			const VALIDATED_REGION_MODE: #crate_path::__private::ValidatedRegionMode = #validated_region_mode;
 
 			fn serialize(&self, buffer: &mut ::std::vec::Vec<u8>) {
 				#serialize_body
@@ -174,19 +188,19 @@ pub(crate) fn expand_bin_serialize(
 			fn serialized_len_at(
 				bytes: &[u8],
 				offset: usize,
-			) -> ::bin_serialize::BinResult<usize> {
+			) -> #crate_path::BinResult<usize> {
 				#serialized_len_at_body
 			}
 
 			fn deserialize(
-				reader: &mut ::bin_serialize::BinReader<'_>
-			) -> ::bin_serialize::BinResult<Self> {
+				reader: &mut #crate_path::BinReader<'_>
+			) -> #crate_path::BinResult<Self> {
 				#deserialize_body
 			}
 
 			fn deserialize_par(
-				reader: &mut ::bin_serialize::BinReader<'_>
-			) -> ::bin_serialize::BinResult<Self> {
+				reader: &mut #crate_path::BinReader<'_>
+			) -> #crate_path::BinResult<Self> {
 				#deserialize_par_body
 			}
 
@@ -198,6 +212,7 @@ pub(crate) fn expand_bin_serialize(
 }
 
 fn expand_fixed_struct(
+	crate_path: &Path,
 	type_ident: &syn::Ident,
 	fields: &Fields,
 	debug_print: bool,
@@ -207,57 +222,85 @@ fn expand_fixed_struct(
 	let active: Vec<&StructField<'_>> =
 		parsed.iter().filter(|f| !f.skipped).collect();
 	let active_types: Vec<&Type> = active.iter().map(|f| f.ty).collect();
-	let fixed_sizes: Vec<proc_macro2::TokenStream> =
-		active_types.iter().map(|ty| fixed_size_of(ty)).collect();
+	let fixed_sizes: Vec<proc_macro2::TokenStream> = active_types
+		.iter()
+		.map(|ty| fixed_size_of(crate_path, ty))
+		.collect();
 	let fixed_total = quote! {
 		0usize #(.checked_add(#fixed_sizes).expect("fixed binary size overflows usize"))*
 	};
+	// Force compile-time (post-monomorphization) validation of FIXED_WIDTH even for
+	// generic `#[bin_serialize(fixed)]` structs instantiated with variable-width types.
+	let fixed_total_const = quote! { const { #fixed_total } };
 
 	let serialize_fields = active.iter().map(|field| {
 		let access = field.access(quote! { self });
-		quote! { ::bin_serialize::BinSerialize::serialize(&#access, buffer); }
+		quote! { #crate_path::BinSerialize::serialize(&#access, buffer); }
 	});
 	let serialize = quote! {
-		buffer.reserve(#fixed_total);
+		buffer.reserve(#fixed_total_const);
 		#(#serialize_fields)*
 	};
 
-	let serialized_len = quote! { #fixed_total };
+	let serialized_len = quote! { #fixed_total_const };
 	let serialized_len_at = quote! {
-		let size = #fixed_total;
-		::bin_serialize::__private::ensure_len_at(bytes, offset, size)?;
+		let size = #fixed_total_const;
+		#crate_path::__private::ensure_len_at(bytes, offset, size)?;
 		::std::result::Result::Ok(size)
 	};
 
 	let deserialize = if debug_print {
-		expand_declaration_order_deserialize(type_ident, &kind, &parsed, false, true)
+		let body = expand_declaration_order_deserialize(
+			crate_path, type_ident, &kind, &parsed, false, true,
+		);
+		quote! {
+			let _ = #fixed_total_const;
+			#body
+		}
 	} else {
 		quote! {
-			let bytes = reader.read_exact(#fixed_total)?;
-			<Self as ::bin_serialize::BinSerialize>::decode_region(bytes)
+			let bytes = reader.read_exact(#fixed_total_const)?;
+			<Self as #crate_path::BinSerialize>::decode_region(bytes)
 		}
 	};
 
 	let deserialize_par = if parallel_struct_enabled {
-		expand_parallel_struct_deserialize(type_ident, &kind, &parsed, debug_print)
+		let body = expand_parallel_struct_deserialize(
+			crate_path,
+			type_ident,
+			&kind,
+			&parsed,
+			debug_print,
+			true,
+		);
+		quote! {
+			let _ = #fixed_total_const;
+			#body
+		}
 	} else {
-		expand_declaration_order_deserialize(
+		let body = expand_declaration_order_deserialize(
+			crate_path,
 			type_ident,
 			&kind,
 			&parsed,
 			true,
 			debug_print,
-		)
+		);
+		quote! {
+			let _ = #fixed_total_const;
+			#body
+		}
 	};
 
-	let region_methods = expand_fixed_region_methods(&kind, &parsed, &fixed_total);
+	let region_methods =
+		expand_fixed_region_methods(crate_path, &kind, &parsed, &fixed_total_const);
 
 	Ok(SerializeMethods {
-		sequence_algorithm: quote! { ::bin_serialize::FixedSequenceAlgorithm },
+		sequence_algorithm: quote! { #crate_path::FixedSequenceAlgorithm },
 		fixed_width: quote! { ::std::option::Option::Some(#fixed_total) },
 		validated_region_mode: quote! {
-			::bin_serialize::__private::ValidatedRegionMode::Infallible
-				#(.combine(<#active_types as ::bin_serialize::BinSerialize>::VALIDATED_REGION_MODE))*
+			#crate_path::__private::ValidatedRegionMode::Infallible
+				#(.combine(<#active_types as #crate_path::BinSerialize>::VALIDATED_REGION_MODE))*
 		},
 		serialize,
 		serialized_len,
@@ -269,6 +312,7 @@ fn expand_fixed_struct(
 }
 
 fn expand_fixed_region_methods(
+	crate_path: &Path,
 	kind: &StructKind,
 	fields: &[StructField<'_>],
 	fixed_total: &proc_macro2::TokenStream,
@@ -276,7 +320,7 @@ fn expand_fixed_region_methods(
 	let check_len_result = quote! {
 		let __bin_expected = #fixed_total;
 		if bytes.len() != __bin_expected {
-			return ::std::result::Result::Err(::bin_serialize::BinError::InvalidRegionLength {
+			return ::std::result::Result::Err(#crate_path::BinError::InvalidRegionLength {
 				expected: __bin_expected,
 				actual: bytes.len(),
 			});
@@ -299,7 +343,7 @@ fn expand_fixed_region_methods(
 			continue;
 		}
 		let ty = field.ty;
-		let size = fixed_size_of(ty);
+		let size = fixed_size_of(crate_path, ty);
 		let access = field.access(quote! { value });
 		let slot = format_ident!("__bin_field_{}", field.index);
 
@@ -312,36 +356,36 @@ fn expand_fixed_region_methods(
 
 		encode_steps.push(quote! {
 			#advance
-			<#ty as ::bin_serialize::BinSerialize>::encode_region(&#access, &mut bytes[__bin_start..__bin_offset])?;
+			<#ty as #crate_path::BinSerialize>::encode_region(&#access, &mut bytes[__bin_start..__bin_offset])?;
 		});
 
 		decode_steps.push(quote! {
 			#advance
-			let #slot = <#ty as ::bin_serialize::BinSerialize>::decode_region(&bytes[__bin_start..__bin_offset])?;
+			let #slot = <#ty as #crate_path::BinSerialize>::decode_region(&bytes[__bin_start..__bin_offset])?;
 		});
 		decode_inits.push(field.init(quote! { #slot }));
 
 		validate_steps.push(quote! {
 			#advance
 			if !matches!(
-				<#ty as ::bin_serialize::BinSerialize>::VALIDATED_REGION_MODE,
-				::bin_serialize::__private::ValidatedRegionMode::Infallible
+				<#ty as #crate_path::BinSerialize>::VALIDATED_REGION_MODE,
+				#crate_path::__private::ValidatedRegionMode::Infallible
 			) {
-				<#ty as ::bin_serialize::BinSerialize>::validate_region(&bytes[__bin_start..__bin_offset])?;
+				<#ty as #crate_path::BinSerialize>::validate_region(&bytes[__bin_start..__bin_offset])?;
 			}
 		});
 
 		is_valid_steps.push(quote! {
 			#advance
 			ok &= matches!(
-				<#ty as ::bin_serialize::BinSerialize>::VALIDATED_REGION_MODE,
-				::bin_serialize::__private::ValidatedRegionMode::Infallible
-			) || <#ty as ::bin_serialize::BinSerialize>::is_valid_region(&bytes[__bin_start..__bin_offset]);
+				<#ty as #crate_path::BinSerialize>::VALIDATED_REGION_MODE,
+				#crate_path::__private::ValidatedRegionMode::Infallible
+			) || <#ty as #crate_path::BinSerialize>::is_valid_region(&bytes[__bin_start..__bin_offset]);
 		});
 
 		decode_validated_steps.push(quote! {
 			#advance
-			let #slot = <#ty as ::bin_serialize::BinSerialize>::decode_validated_region(&bytes[__bin_start..__bin_offset]);
+			let #slot = <#ty as #crate_path::BinSerialize>::decode_validated_region(&bytes[__bin_start..__bin_offset]);
 		});
 		decode_validated_inits.push(field.init(quote! { #slot }));
 	}
@@ -351,7 +395,7 @@ fn expand_fixed_region_methods(
 
 	quote! {
 		#[inline]
-		fn encode_region(&self, bytes: &mut [u8]) -> ::bin_serialize::BinResult<()> {
+		fn encode_region(&self, bytes: &mut [u8]) -> #crate_path::BinResult<()> {
 			let value = self;
 			#check_len_result
 			let mut __bin_offset = 0usize;
@@ -360,7 +404,7 @@ fn expand_fixed_region_methods(
 		}
 
 		#[inline]
-		fn decode_region(bytes: &[u8]) -> ::bin_serialize::BinResult<Self> {
+		fn decode_region(bytes: &[u8]) -> #crate_path::BinResult<Self> {
 			#check_len_result
 			let mut __bin_offset = 0usize;
 			#(#decode_steps)*
@@ -368,7 +412,7 @@ fn expand_fixed_region_methods(
 		}
 
 		#[inline]
-		fn validate_region(bytes: &[u8]) -> ::bin_serialize::BinResult<()> {
+		fn validate_region(bytes: &[u8]) -> #crate_path::BinResult<()> {
 			#check_len_result
 			let mut __bin_offset = 0usize;
 			#(#validate_steps)*
@@ -397,6 +441,7 @@ fn expand_fixed_region_methods(
 }
 
 fn expand_reordered_struct(
+	crate_path: &Path,
 	type_ident: &syn::Ident,
 	fields: &Fields,
 	debug_print: bool,
@@ -415,28 +460,29 @@ fn expand_reordered_struct(
 	for field in &active {
 		let access = field.access(quote! { self });
 		let ty = field.ty;
-		let fixed = field_is_fixed(ty);
+		let fixed = field_is_fixed(crate_path, ty);
+		let advance = checked_advance_cursor(crate_path, ty);
 		fixed_ser.push(quote! {
 			if #fixed {
-				::bin_serialize::BinSerialize::serialize(&#access, buffer);
+				#crate_path::BinSerialize::serialize(&#access, buffer);
 			}
 		});
 		var_ser.push(quote! {
 			if !#fixed {
-				::bin_serialize::BinSerialize::serialize(&#access, buffer);
+				#crate_path::BinSerialize::serialize(&#access, buffer);
 			}
 		});
 		len_terms.push(quote! {
-			+ ::bin_serialize::BinSerialize::serialized_len(&#access)
+			+ #crate_path::BinSerialize::serialized_len(&#access)
 		});
 		fixed_len_at.push(quote! {
 			if #fixed {
-				cursor += <#ty as ::bin_serialize::BinSerialize>::serialized_len_at(bytes, cursor)?;
+				#advance
 			}
 		});
 		var_len_at.push(quote! {
 			if !#fixed {
-				cursor += <#ty as ::bin_serialize::BinSerialize>::serialized_len_at(bytes, cursor)?;
+				#advance
 			}
 		});
 	}
@@ -445,7 +491,7 @@ fn expand_reordered_struct(
 	let serialized_len = quote! { 0usize #(#len_terms)* };
 	let serialized_len_at = quote! {
 		if offset > bytes.len() {
-			return ::std::result::Result::Err(::bin_serialize::BinError::UnexpectedEof {
+			return ::std::result::Result::Err(#crate_path::BinError::UnexpectedEof {
 				needed: 0,
 				remaining: 0,
 			});
@@ -456,6 +502,7 @@ fn expand_reordered_struct(
 		::std::result::Result::Ok(cursor - offset)
 	};
 	let deserialize = expand_reordered_struct_deserialize(
+		crate_path,
 		type_ident,
 		&kind,
 		&parsed,
@@ -463,9 +510,17 @@ fn expand_reordered_struct(
 		false,
 	);
 	let deserialize_par = if parallel_struct_enabled {
-		expand_parallel_struct_deserialize(type_ident, &kind, &parsed, debug_print)
+		expand_parallel_struct_deserialize(
+			crate_path,
+			type_ident,
+			&kind,
+			&parsed,
+			debug_print,
+			false,
+		)
 	} else {
 		expand_reordered_struct_deserialize(
+			crate_path,
 			type_ident,
 			&kind,
 			&parsed,
@@ -475,19 +530,20 @@ fn expand_reordered_struct(
 	};
 
 	Ok(SerializeMethods {
-		sequence_algorithm: quote! { ::bin_serialize::ScanningSequenceAlgorithm },
+		sequence_algorithm: quote! { #crate_path::ScanningSequenceAlgorithm },
 		fixed_width: quote! { ::std::option::Option::None },
-		validated_region_mode: quote! { ::bin_serialize::__private::ValidatedRegionMode::Unsupported },
+		validated_region_mode: quote! { #crate_path::__private::ValidatedRegionMode::Unsupported },
 		serialize,
 		serialized_len,
 		serialized_len_at,
 		deserialize,
 		deserialize_par,
-		region_methods: default_region_methods(),
+		region_methods: default_region_methods(crate_path),
 	})
 }
 
 fn expand_declaration_order_deserialize(
+	crate_path: &Path,
 	type_ident: &syn::Ident,
 	kind: &StructKind,
 	fields: &[StructField<'_>],
@@ -502,6 +558,7 @@ fn expand_declaration_order_deserialize(
 			} else {
 				let label = field.label();
 				let value = deserialize_field_expr(
+					crate_path,
 					type_ident,
 					quote! { #label },
 					field.ty,
@@ -518,6 +575,7 @@ fn expand_declaration_order_deserialize(
 }
 
 fn expand_reordered_struct_deserialize(
+	crate_path: &Path,
 	type_ident: &syn::Ident,
 	kind: &StructKind,
 	fields: &[StructField<'_>],
@@ -539,9 +597,10 @@ fn expand_reordered_struct_deserialize(
 		}
 		let slot = format_ident!("__bin_field_{}", field.index);
 		let ty = field.ty;
-		let fixed = field_is_fixed(ty);
+		let fixed = field_is_fixed(crate_path, ty);
 		let label = field.label();
 		let decode = deserialize_field_expr(
+			crate_path,
 			type_ident,
 			quote! { #label },
 			ty,
@@ -577,10 +636,12 @@ fn expand_reordered_struct_deserialize(
 }
 
 fn expand_parallel_struct_deserialize(
+	crate_path: &Path,
 	type_ident: &syn::Ident,
 	kind: &StructKind,
 	fields: &[StructField<'_>],
 	debug_print: bool,
+	fixed_layout: bool,
 ) -> proc_macro2::TokenStream {
 	let active: Vec<&StructField<'_>> =
 		fields.iter().filter(|f| !f.skipped).collect();
@@ -613,6 +674,7 @@ fn expand_parallel_struct_deserialize(
 		let field_name_lit = field.label();
 		let ty = field.ty;
 		let deserialize = deserialize_field_expr(
+			crate_path,
 			type_ident,
 			quote! { #field_name_lit },
 			ty,
@@ -620,35 +682,48 @@ fn expand_parallel_struct_deserialize(
 			true,
 			debug_print,
 		);
-		let fixed = field_is_fixed(ty);
 
 		scan_decls.push(quote! {
 			let mut #start = 0usize;
 			let mut #end = 0usize;
 		});
-		let scan_step = quote! {
-			#start = __bin_cursor;
-			let __bin_len = <#ty as ::bin_serialize::BinSerialize>::serialized_len_at(__bin_bytes, __bin_cursor)?;
-			__bin_cursor = __bin_cursor
-				.checked_add(__bin_len)
-				.ok_or(::bin_serialize::BinError::LengthOverflow(__bin_len as u64))?;
-			::bin_serialize::__private::ensure_len_at(__bin_bytes, __bin_cursor, 0)?;
-			#end = __bin_cursor;
-		};
-		scan_fixed_fields.push(quote! { if #fixed { #scan_step } });
-		scan_variable_fields.push(quote! { if !#fixed { #scan_step } });
+		if fixed_layout {
+			let size = fixed_size_of(crate_path, ty);
+			scan_fixed_fields.push(quote! {
+				#start = __bin_cursor;
+				let __bin_len = #size;
+				__bin_cursor = __bin_cursor
+					.checked_add(__bin_len)
+					.ok_or(#crate_path::BinError::LengthOverflow(__bin_len as u64))?;
+				#crate_path::__private::ensure_len_at(__bin_bytes, __bin_cursor, 0)?;
+				#end = __bin_cursor;
+			});
+		} else {
+			let fixed = field_is_fixed(crate_path, ty);
+			let scan_step = quote! {
+				#start = __bin_cursor;
+				let __bin_len = <#ty as #crate_path::BinSerialize>::serialized_len_at(__bin_bytes, __bin_cursor)?;
+				__bin_cursor = __bin_cursor
+					.checked_add(__bin_len)
+					.ok_or(#crate_path::BinError::LengthOverflow(__bin_len as u64))?;
+				#crate_path::__private::ensure_len_at(__bin_bytes, __bin_cursor, 0)?;
+				#end = __bin_cursor;
+			};
+			scan_fixed_fields.push(quote! { if #fixed { #scan_step } });
+			scan_variable_fields.push(quote! { if !#fixed { #scan_step } });
+		}
 
 		slot_decls.push(quote! {
-			let mut #result: ::std::option::Option<::bin_serialize::BinResult<#ty>> =
+			let mut #result: ::std::option::Option<#crate_path::BinResult<#ty>> =
 				::std::option::Option::None;
 		});
 		let decode_field = quote! {
-			(|| -> ::bin_serialize::BinResult<#ty> {
+			(|| -> #crate_path::BinResult<#ty> {
 				let mut __bin_field_reader =
-					::bin_serialize::BinReader::new(&__bin_bytes[#start..#end]);
+					#crate_path::BinReader::new(&__bin_bytes[#start..#end]);
 				let value = #deserialize;
 				if !__bin_field_reader.is_empty() {
-					return ::std::result::Result::Err(::bin_serialize::BinError::TrailingBytes(
+					return ::std::result::Result::Err(#crate_path::BinError::TrailingBytes(
 						__bin_field_reader.remaining(),
 					));
 				}
@@ -663,7 +738,7 @@ fn expand_parallel_struct_deserialize(
 			// the thread pool costs more than decoding them inline.
 			let is_tiny_fixed = quote! {
 				::std::matches!(
-					<#ty as ::bin_serialize::BinSerialize>::FIXED_WIDTH,
+					<#ty as #crate_path::BinSerialize>::FIXED_WIDTH,
 					::std::option::Option::Some(width) if width <= 64
 				)
 			};
@@ -714,7 +789,7 @@ fn expand_parallel_struct_deserialize(
 		#(#slot_decls)*
 		let __bin_needs_scope = false #(#needs_scope_checks)*;
 		if __bin_needs_scope {
-			::bin_serialize::__private::par::scope(|scope| {
+			#crate_path::__private::par::scope(|scope| {
 				#(#scoped_earlier)*
 				#scoped_last
 			});
@@ -728,6 +803,7 @@ fn expand_parallel_struct_deserialize(
 }
 
 fn expand_enum_serialize(
+	crate_path: &Path,
 	type_ident: &syn::Ident,
 	data: &syn::DataEnum,
 	debug_print: bool,
@@ -756,21 +832,20 @@ fn expand_enum_serialize(
 					.map(|field_index| format_ident!("__bin_field_{field_index}"))
 					.collect::<Vec<_>>();
 				let serialize_fields = bindings.iter().map(|binding| {
-					quote! { ::bin_serialize::BinSerialize::serialize(#binding, buffer); }
+					quote! { #crate_path::BinSerialize::serialize(#binding, buffer); }
 				});
 				let len_fields = bindings.iter().map(|binding| {
-					quote! { + ::bin_serialize::BinSerialize::serialized_len(#binding) }
+					quote! { + #crate_path::BinSerialize::serialized_len(#binding) }
 				});
-				let len_at_fields = fields.named.iter().map(|field| {
-					let ty = &field.ty;
-					quote! {
-						cursor += <#ty as ::bin_serialize::BinSerialize>::serialized_len_at(bytes, cursor)?;
-					}
-				});
+				let len_at_fields = fields
+					.named
+					.iter()
+					.map(|field| checked_advance_cursor(crate_path, &field.ty));
 				let deserialize_fields = fields.named.iter().map(|field| {
 					let name = field.ident.as_ref().expect("named field");
 					let field_name = format!("{variant_ident}::{name}");
 					let value = deserialize_field_expr(
+						crate_path,
 						type_ident,
 						quote! { #field_name },
 						&field.ty,
@@ -784,6 +859,7 @@ fn expand_enum_serialize(
 					let name = field.ident.as_ref().expect("named field");
 					let field_name = format!("{variant_ident}::{name}");
 					let value = deserialize_field_expr(
+						crate_path,
 						type_ident,
 						quote! { #field_name },
 						&field.ty,
@@ -796,19 +872,21 @@ fn expand_enum_serialize(
 
 				serialize_arms.push(quote! {
 					#type_ident::#variant_ident { #(#names: #bindings,)* } => {
-						::bin_serialize::BinSerialize::serialize(&#tag, buffer);
+						#crate_path::BinSerialize::serialize(&#tag, buffer);
 						#(#serialize_fields)*
 					}
 				});
 				len_arms.push(quote! {
 					#type_ident::#variant_ident { #(#names: #bindings,)* } => {
-						::bin_serialize::BinSerialize::serialized_len(&#tag) #(#len_fields)*
+						#crate_path::BinSerialize::serialized_len(&#tag) #(#len_fields)*
 					}
 				});
 				len_at_arms.push(quote! {
 					#tag => {
+						let __bin_tag_len = <u32 as #crate_path::BinSerialize>::serialized_len_at(bytes, offset)?;
 						let mut cursor = offset
-							+ <u32 as ::bin_serialize::BinSerialize>::serialized_len_at(bytes, offset)?;
+							.checked_add(__bin_tag_len)
+							.ok_or(#crate_path::BinError::LengthOverflow(__bin_tag_len as u64))?;
 						#(#len_at_fields)*
 						::std::result::Result::Ok(cursor - offset)
 					}
@@ -830,21 +908,20 @@ fn expand_enum_serialize(
 					})
 					.collect::<Vec<_>>();
 				let serialize_fields = bindings.iter().map(|binding| {
-					quote! { ::bin_serialize::BinSerialize::serialize(#binding, buffer); }
+					quote! { #crate_path::BinSerialize::serialize(#binding, buffer); }
 				});
 				let len_fields = bindings.iter().map(|binding| {
-					quote! { + ::bin_serialize::BinSerialize::serialized_len(#binding) }
+					quote! { + #crate_path::BinSerialize::serialized_len(#binding) }
 				});
-				let len_at_fields = fields.unnamed.iter().map(|field| {
-					let ty = &field.ty;
-					quote! {
-						cursor += <#ty as ::bin_serialize::BinSerialize>::serialized_len_at(bytes, cursor)?;
-					}
-				});
+				let len_at_fields = fields
+					.unnamed
+					.iter()
+					.map(|field| checked_advance_cursor(crate_path, &field.ty));
 				let deserialize_fields =
 					fields.unnamed.iter().enumerate().map(|(index, field)| {
 						let field_name = format!("{variant_ident}::{index}");
 						deserialize_field_expr(
+							crate_path,
 							type_ident,
 							quote! { #field_name },
 							&field.ty,
@@ -857,6 +934,7 @@ fn expand_enum_serialize(
 					fields.unnamed.iter().enumerate().map(|(index, field)| {
 						let field_name = format!("{variant_ident}::{index}");
 						deserialize_field_expr(
+							crate_path,
 							type_ident,
 							quote! { #field_name },
 							&field.ty,
@@ -868,19 +946,21 @@ fn expand_enum_serialize(
 
 				serialize_arms.push(quote! {
 					#type_ident::#variant_ident(#(#bindings,)*) => {
-						::bin_serialize::BinSerialize::serialize(&#tag, buffer);
+						#crate_path::BinSerialize::serialize(&#tag, buffer);
 						#(#serialize_fields)*
 					}
 				});
 				len_arms.push(quote! {
 					#type_ident::#variant_ident(#(#bindings,)*) => {
-						::bin_serialize::BinSerialize::serialized_len(&#tag) #(#len_fields)*
+						#crate_path::BinSerialize::serialized_len(&#tag) #(#len_fields)*
 					}
 				});
 				len_at_arms.push(quote! {
 					#tag => {
+						let __bin_tag_len = <u32 as #crate_path::BinSerialize>::serialized_len_at(bytes, offset)?;
 						let mut cursor = offset
-							+ <u32 as ::bin_serialize::BinSerialize>::serialized_len_at(bytes, offset)?;
+							.checked_add(__bin_tag_len)
+							.ok_or(#crate_path::BinError::LengthOverflow(__bin_tag_len as u64))?;
 						#(#len_at_fields)*
 						::std::result::Result::Ok(cursor - offset)
 					}
@@ -895,14 +975,14 @@ fn expand_enum_serialize(
 			Fields::Unit => {
 				serialize_arms.push(quote! {
 					#type_ident::#variant_ident => {
-						::bin_serialize::BinSerialize::serialize(&#tag, buffer);
+						#crate_path::BinSerialize::serialize(&#tag, buffer);
 					}
 				});
 				len_arms.push(quote! {
-					#type_ident::#variant_ident => ::bin_serialize::BinSerialize::serialized_len(&#tag)
+					#type_ident::#variant_ident => #crate_path::BinSerialize::serialized_len(&#tag)
 				});
 				len_at_arms.push(quote! {
-					#tag => <u32 as ::bin_serialize::BinSerialize>::serialized_len_at(bytes, offset)
+					#tag => <u32 as #crate_path::BinSerialize>::serialized_len_at(bytes, offset)
 				});
 				deserialize_arms.push(quote! {
 					#tag => ::std::result::Result::Ok(#type_ident::#variant_ident)
@@ -915,9 +995,9 @@ fn expand_enum_serialize(
 	}
 
 	Ok(SerializeMethods {
-		sequence_algorithm: quote! { ::bin_serialize::ScanningSequenceAlgorithm },
+		sequence_algorithm: quote! { #crate_path::ScanningSequenceAlgorithm },
 		fixed_width: quote! { ::std::option::Option::None },
-		validated_region_mode: quote! { ::bin_serialize::__private::ValidatedRegionMode::Unsupported },
+		validated_region_mode: quote! { #crate_path::__private::ValidatedRegionMode::Unsupported },
 		serialize: quote! {
 			match self {
 				#(#serialize_arms,)*
@@ -930,73 +1010,74 @@ fn expand_enum_serialize(
 		},
 		serialized_len_at: quote! {
 			if offset > bytes.len() {
-				return ::std::result::Result::Err(::bin_serialize::BinError::UnexpectedEof {
+				return ::std::result::Result::Err(#crate_path::BinError::UnexpectedEof {
 					needed: ::std::mem::size_of::<u32>(),
 					remaining: 0,
 				});
 			}
-			let mut tag_reader = ::bin_serialize::BinReader::new(&bytes[offset..]);
-			let tag = <u32 as ::bin_serialize::BinSerialize>::deserialize(&mut tag_reader)?;
+			let mut tag_reader = #crate_path::BinReader::new(&bytes[offset..]);
+			let tag = <u32 as #crate_path::BinSerialize>::deserialize(&mut tag_reader)?;
 			match tag {
 				#(#len_at_arms,)*
-				other => ::std::result::Result::Err(::bin_serialize::BinError::InvalidEnumTag {
+				other => ::std::result::Result::Err(#crate_path::BinError::InvalidEnumTag {
 					type_name: ::std::any::type_name::<Self>(),
 					tag: other,
 				}),
 			}
 		},
 		deserialize: quote! {
-			let tag = <u32 as ::bin_serialize::BinSerialize>::deserialize(reader)?;
+			let tag = <u32 as #crate_path::BinSerialize>::deserialize(reader)?;
 			match tag {
 				#(#deserialize_arms,)*
-				other => ::std::result::Result::Err(::bin_serialize::BinError::InvalidEnumTag {
+				other => ::std::result::Result::Err(#crate_path::BinError::InvalidEnumTag {
 					type_name: ::std::any::type_name::<Self>(),
 					tag: other,
 				}),
 			}
 		},
 		deserialize_par: quote! {
-			let tag = <u32 as ::bin_serialize::BinSerialize>::deserialize(reader)?;
+			let tag = <u32 as #crate_path::BinSerialize>::deserialize(reader)?;
 			match tag {
 				#(#deserialize_par_arms,)*
-				other => ::std::result::Result::Err(::bin_serialize::BinError::InvalidEnumTag {
+				other => ::std::result::Result::Err(#crate_path::BinError::InvalidEnumTag {
 					type_name: ::std::any::type_name::<Self>(),
 					tag: other,
 				}),
 			}
 		},
-		region_methods: default_region_methods(),
+		region_methods: default_region_methods(crate_path),
 	})
 }
 
-fn default_region_methods() -> proc_macro2::TokenStream {
+fn default_region_methods(crate_path: &Path) -> proc_macro2::TokenStream {
 	quote! {
-		fn encode_region(&self, bytes: &mut [u8]) -> ::bin_serialize::BinResult<()> {
-			::bin_serialize::__private::encode_region_via_serialize(self, bytes)
+		fn encode_region(&self, bytes: &mut [u8]) -> #crate_path::BinResult<()> {
+			#crate_path::__private::encode_region_via_serialize(self, bytes)
 		}
 
-		fn decode_region(bytes: &[u8]) -> ::bin_serialize::BinResult<Self> {
-			::bin_serialize::__private::decode_region_via_deserialize::<Self>(bytes)
+		fn decode_region(bytes: &[u8]) -> #crate_path::BinResult<Self> {
+			#crate_path::__private::decode_region_via_deserialize::<Self>(bytes)
 		}
 	}
 }
 
-fn fixed_size_of(ty: &Type) -> proc_macro2::TokenStream {
+fn fixed_size_of(crate_path: &Path, ty: &Type) -> proc_macro2::TokenStream {
 	quote! {
-		match <#ty as ::bin_serialize::BinSerialize>::FIXED_WIDTH {
+		match <#ty as #crate_path::BinSerialize>::FIXED_WIDTH {
 			::std::option::Option::Some(width) => width,
 			::std::option::Option::None => panic!("fixed structure contains a variable-width field"),
 		}
 	}
 }
 
-fn field_is_fixed(ty: &Type) -> proc_macro2::TokenStream {
+fn field_is_fixed(crate_path: &Path, ty: &Type) -> proc_macro2::TokenStream {
 	quote! {
-		<#ty as ::bin_serialize::BinSerialize>::FIXED_WIDTH.is_some()
+		<#ty as #crate_path::BinSerialize>::FIXED_WIDTH.is_some()
 	}
 }
 
 fn deserialize_field_expr(
+	crate_path: &Path,
 	type_ident: &syn::Ident,
 	field_name: proc_macro2::TokenStream,
 	ty: &Type,
@@ -1005,9 +1086,9 @@ fn deserialize_field_expr(
 	debug_print: bool,
 ) -> proc_macro2::TokenStream {
 	let call = if use_par {
-		quote! { <#ty as ::bin_serialize::BinSerialize>::deserialize_par(#reader_expr)? }
+		quote! { <#ty as #crate_path::BinSerialize>::deserialize_par(#reader_expr)? }
 	} else {
-		quote! { <#ty as ::bin_serialize::BinSerialize>::deserialize(#reader_expr)? }
+		quote! { <#ty as #crate_path::BinSerialize>::deserialize(#reader_expr)? }
 	};
 	if !debug_print {
 		return call;
@@ -1056,6 +1137,13 @@ fn next_variant_tag(
 	Ok(tag)
 }
 
+fn vis_path_segments(path: &syn::Path) -> Vec<String> {
+	path.segments
+		.iter()
+		.map(|seg| seg.ident.to_string())
+		.collect()
+}
+
 pub(crate) fn effective_accessor_vis(
 	struct_vis: &syn::Visibility,
 	field_vis: &syn::Visibility,
@@ -1066,7 +1154,50 @@ pub(crate) fn effective_accessor_vis(
 		}
 		(_, syn::Visibility::Public(_)) => struct_vis.clone(),
 		(syn::Visibility::Public(_), _) => field_vis.clone(),
-		_ => field_vis.clone(),
+		(syn::Visibility::Restricted(s), syn::Visibility::Restricted(f)) => {
+			let s_segs = vis_path_segments(&s.path);
+			let f_segs = vis_path_segments(&f.path);
+			let is_self = |segs: &[String]| segs.len() == 1 && segs[0] == "self";
+			let is_crate = |segs: &[String]| segs.len() == 1 && segs[0] == "crate";
+
+			if is_self(&s_segs) || is_self(&f_segs) {
+				return syn::Visibility::Inherited;
+			}
+			if s_segs == f_segs {
+				return struct_vis.clone();
+			}
+			if is_crate(&f_segs) {
+				return struct_vis.clone();
+			}
+			if is_crate(&s_segs) {
+				return field_vis.clone();
+			}
+			// Two pure `super::...` chains: fewer `super` segments is narrower.
+			if s_segs.iter().all(|seg| seg == "super")
+				&& f_segs.iter().all(|seg| seg == "super")
+			{
+				return if s_segs.len() <= f_segs.len() {
+					struct_vis.clone()
+				} else {
+					field_vis.clone()
+				};
+			}
+			// Two `crate::...` paths where one is a prefix of the other:
+			// the deeper (longer) path is narrower.
+			if s_segs.first().map(String::as_str) == Some("crate")
+				&& f_segs.first().map(String::as_str) == Some("crate")
+			{
+				if s_segs.starts_with(&f_segs) {
+					return struct_vis.clone();
+				}
+				if f_segs.starts_with(&s_segs) {
+					return field_vis.clone();
+				}
+			}
+			// Incomparable restricted paths cannot be ordered syntactically;
+			// fall back to private visibility so we never widen access.
+			syn::Visibility::Inherited
+		}
 	}
 }
 
@@ -1090,6 +1221,7 @@ pub(crate) fn expand_field_accessors_impl(
 		return Ok(quote! {});
 	}
 
+	let crate_path = &options.crate_path;
 	let ident = &input.ident;
 	let mut accessors = Vec::new();
 	for (index, field) in fields.named.iter().enumerate() {
@@ -1112,8 +1244,9 @@ pub(crate) fn expand_field_accessors_impl(
 				.filter(|(i, _)| active_flags[*i])
 				.map(|(_, f)| &f.ty)
 				.collect();
-			let preceding_sizes = preceding_types.iter().map(|t| fixed_size_of(t));
-			let target_size = fixed_size_of(ty);
+			let preceding_sizes =
+				preceding_types.iter().map(|t| fixed_size_of(crate_path, t));
+			let target_size = fixed_size_of(crate_path, ty);
 			let mut bound_types = preceding_types.clone();
 			bound_types.push(ty);
 			let method_where =
@@ -1121,17 +1254,19 @@ pub(crate) fn expand_field_accessors_impl(
 			accessors.push(quote! {
 				#[inline]
 				#[allow(dead_code, unused_mut, non_snake_case)]
-				#vis fn #method(bytes: &[u8]) -> ::bin_serialize::BinResult<#ty>
+				#vis fn #method(bytes: &[u8]) -> #crate_path::BinResult<#ty>
 				#method_where
 				{
-					let offset = 0usize #(.checked_add(#preceding_sizes).expect("fixed binary offset overflows usize"))*;
-					let size = #target_size;
-					::bin_serialize::__private::ensure_len_at(bytes, offset, size)?;
-					<#ty as ::bin_serialize::BinSerialize>::decode_region(&bytes[offset..offset + size])
+					let offset = const {
+						0usize #(.checked_add(#preceding_sizes).expect("fixed binary offset overflows usize"))*
+					};
+					let size = const { #target_size };
+					#crate_path::__private::ensure_len_at(bytes, offset, size)?;
+					<#ty as #crate_path::BinSerialize>::decode_region(&bytes[offset..offset + size])
 				}
 			});
 		} else {
-			let target_fixed = field_is_fixed(ty);
+			let target_fixed = field_is_fixed(crate_path, ty);
 			let fixed_preceding = fields
 				.named
 				.iter()
@@ -1140,10 +1275,11 @@ pub(crate) fn expand_field_accessors_impl(
 				.filter(|(i, _)| active_flags[*i])
 				.map(|(_, field)| {
 					let preceding_ty = &field.ty;
-					let preceding_fixed = field_is_fixed(preceding_ty);
+					let preceding_fixed = field_is_fixed(crate_path, preceding_ty);
+					let advance = checked_advance_cursor(crate_path, preceding_ty);
 					quote! {
 						if #preceding_fixed {
-							cursor += <#preceding_ty as ::bin_serialize::BinSerialize>::serialized_len_at(bytes, cursor)?;
+							#advance
 						}
 					}
 				});
@@ -1154,10 +1290,11 @@ pub(crate) fn expand_field_accessors_impl(
 				.filter(|(i, _)| active_flags[*i])
 				.map(|(_, field)| {
 					let preceding_ty = &field.ty;
-					let preceding_fixed = field_is_fixed(preceding_ty);
+					let preceding_fixed = field_is_fixed(crate_path, preceding_ty);
+					let advance = checked_advance_cursor(crate_path, preceding_ty);
 					quote! {
 						if #preceding_fixed {
-							cursor += <#preceding_ty as ::bin_serialize::BinSerialize>::serialized_len_at(bytes, cursor)?;
+							#advance
 						}
 					}
 				});
@@ -1169,16 +1306,17 @@ pub(crate) fn expand_field_accessors_impl(
 				.filter(|(i, _)| active_flags[*i])
 				.map(|(_, field)| {
 					let preceding_ty = &field.ty;
-					let preceding_fixed = field_is_fixed(preceding_ty);
+					let preceding_fixed = field_is_fixed(crate_path, preceding_ty);
+					let advance = checked_advance_cursor(crate_path, preceding_ty);
 					quote! {
 						if !#preceding_fixed {
-							cursor += <#preceding_ty as ::bin_serialize::BinSerialize>::serialized_len_at(bytes, cursor)?;
+							#advance
 						}
 					}
 				});
 			accessors.push(quote! {
 				#[allow(dead_code, unused_mut, non_snake_case)]
-				#vis fn #method(bytes: &[u8]) -> ::bin_serialize::BinResult<#ty> {
+				#vis fn #method(bytes: &[u8]) -> #crate_path::BinResult<#ty> {
 					let mut cursor = 0usize;
 					if #target_fixed {
 						#(#fixed_preceding)*
@@ -1186,9 +1324,9 @@ pub(crate) fn expand_field_accessors_impl(
 						#(#all_fixed)*
 						#(#variable_preceding)*
 					}
-					let mut reader = ::bin_serialize::BinReader::new(bytes);
+					let mut reader = #crate_path::BinReader::new(bytes);
 					reader.skip(cursor)?;
-					<#ty as ::bin_serialize::BinSerialize>::deserialize(&mut reader)
+					<#ty as #crate_path::BinSerialize>::deserialize(&mut reader)
 				}
 			});
 		}

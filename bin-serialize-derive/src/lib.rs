@@ -37,9 +37,11 @@ use syn::{DeriveInput, parse_macro_input};
 ///   populate it with `Default::default()` on deserialization.
 /// - `#[bin_serialize(bound = "...")]` — override automatically inferred `where`
 ///   bounds (`bound = ""` suppresses automatic bounds).
-/// - `#[bin_serialize(debug_print)]` / `#[debug_print]` — print per-field timing
-///   diagnostics during deserialization.
-#[proc_macro_derive(BinSerialize, attributes(bin_serialize, debug_print))]
+/// - `#[bin_serialize(crate = path)]` — override the path to the `bin_serialize`
+///   crate (defaults to `::bin_serialize`).
+/// - `#[bin_serialize(debug_print)]` — print per-field timing diagnostics during
+///   deserialization.
+#[proc_macro_derive(BinSerialize, attributes(bin_serialize))]
 pub fn derive_bin_serialize(input: TokenStream) -> TokenStream {
 	let input = parse_macro_input!(input as DeriveInput);
 	match serialize::expand_bin_serialize(&input) {
@@ -56,6 +58,8 @@ pub fn derive_bin_serialize(input: TokenStream) -> TokenStream {
 ///   field access.
 /// - `#[bin_reflect(bound = "...")]` — override automatically inferred `where`
 ///   bounds (`bound = ""` suppresses automatic bounds).
+/// - `#[bin_reflect(crate = path)]` — override the path to the `bin_serialize`
+///   crate (defaults to `::bin_serialize`).
 #[proc_macro_derive(BinReflect, attributes(bin_reflect))]
 pub fn derive_bin_reflect(input: TokenStream) -> TokenStream {
 	let input = parse_macro_input!(input as DeriveInput);
@@ -67,7 +71,7 @@ pub fn derive_bin_reflect(input: TokenStream) -> TokenStream {
 
 /// Convenience derive that expands both `#[derive(BinSerialize)]` and
 /// `#[derive(BinReflect)]`, satisfying the `BinFormat` blanket trait.
-#[proc_macro_derive(BinFormat, attributes(bin_reflect, bin_serialize, debug_print))]
+#[proc_macro_derive(BinFormat, attributes(bin_reflect, bin_serialize))]
 pub fn derive_bin_format(input: TokenStream) -> TokenStream {
 	let input = parse_macro_input!(input as DeriveInput);
 	match (
@@ -91,7 +95,8 @@ pub fn derive_bin_format(input: TokenStream) -> TokenStream {
 ///
 /// Requires `#[bin_versioned(latest = TargetType)]` and chains `From`
 /// conversions sequentially from each earlier variant through later variants
-/// into `TargetType`. Supports `#[bin_versioned(bound = "...")]`.
+/// into `TargetType`. Supports `#[bin_versioned(bound = "...")]` and
+/// `#[bin_versioned(crate = path)]`.
 #[proc_macro_derive(BinVersioned, attributes(bin_versioned))]
 pub fn derive_bin_versioned(input: TokenStream) -> TokenStream {
 	let input = parse_macro_input!(input as DeriveInput);

@@ -532,9 +532,57 @@ fn huge_varint_lengths_do_not_oom_or_hang() {
 	padded.extend_from_slice(&[0u8; 64]);
 	assert!(from_bytes::<Vec<BigInMemory>>(&padded).is_err());
 
-	// Large zero-width collections round-trip without artificial element caps.
+	// Zero-wire-width collections (both ZST and non-ZST all-skipped types) also
+	// reject huge malicious counts without OOMing or hanging.
+	for malicious in [max_quic_len, four_gib_len] {
+		assert!(from_bytes::<Vec<()>>(&malicious).is_err());
+		assert!(from_bytes::<Vec<Tag>>(&malicious).is_err());
+		assert!(from_bytes::<Vec<UnitFixed>>(&malicious).is_err());
+		assert!(from_bytes_par::<Vec<UnitFixed>>(&malicious).is_err());
+		assert!(from_bytes::<Vec<UnitVar>>(&malicious).is_err());
+		assert!(from_bytes_par::<Vec<UnitVar>>(&malicious).is_err());
+		assert!(from_bytes::<Vec<AllSkippedFixed>>(&malicious).is_err());
+		assert!(from_bytes::<Vec<AllSkippedVar>>(&malicious).is_err());
+		assert!(from_bytes::<VecDeque<Tag>>(&malicious).is_err());
+		assert!(from_bytes::<VecDeque<AllSkippedFixed>>(&malicious).is_err());
+		assert!(from_bytes::<LinkedList<()>>(&malicious).is_err());
+		assert!(from_bytes::<LinkedList<Tag>>(&malicious).is_err());
+		assert!(from_bytes::<HashSet<()>>(&malicious).is_err());
+		assert!(from_bytes::<HashSet<Tag>>(&malicious).is_err());
+		assert!(from_bytes::<BTreeSet<()>>(&malicious).is_err());
+		assert!(from_bytes::<BTreeSet<Tag>>(&malicious).is_err());
+		assert!(from_bytes::<HashMap<(), ()>>(&malicious).is_err());
+		assert!(from_bytes::<HashMap<Tag, Tag>>(&malicious).is_err());
+		assert!(from_bytes::<BTreeMap<(), ()>>(&malicious).is_err());
+		assert!(from_bytes::<BTreeMap<Tag, Tag>>(&malicious).is_err());
+		assert!(Vec::<UnitFixed>::serialized_len_at(&malicious, 0).is_err());
+		assert!(Vec::<UnitVar>::serialized_len_at(&malicious, 0).is_err());
+		assert!(HashMap::<Tag, Tag>::serialized_len_at(&malicious, 0).is_err());
+		assert!(deserialize_vec_element::<UnitVar>(&malicious, 0).is_err());
+		assert!(from_bytes::<Vec<IntermediateZeroWidth<u64>>>(&malicious).is_err());
+	}
+
+	// Trailing padding bytes cannot bypass fixed zero-width caps either.
+	let mut padded_zero = four_gib_len.to_vec();
+	padded_zero.extend_from_slice(&[0u8; 64]);
+	assert!(from_bytes::<Vec<AllSkippedFixed>>(&padded_zero).is_err());
+	assert!(from_bytes::<Vec<UnitVar>>(&padded_zero).is_err());
+
+	// Legitimate zero-width collections and structs containing zero-width fields round-trip cleanly.
 	let units = vec![UnitFixed; 70_000];
 	assert_eq!(from_bytes::<Vec<UnitFixed>>(&to_bytes(&units)), Ok(units));
+	let tags = vec![Tag; 70_000];
+	assert_eq!(from_bytes::<Vec<Tag>>(&to_bytes(&tags)), Ok(tags));
+	let skipped_items = vec![
+		AllSkippedFixed {
+			data: BigSkipped::default()
+		};
+		1_024
+	];
+	assert_eq!(
+		from_bytes::<Vec<AllSkippedFixed>>(&to_bytes(&skipped_items)),
+		Ok(skipped_items)
+	);
 }
 
 #[test]
@@ -637,4 +685,160 @@ fn debug_print_on_reordered_struct_round_trips() {
 	};
 	let bytes = to_bytes(&value);
 	assert_eq!(from_bytes::<DebugPrintedReordered>(&bytes), Ok(value));
+}
+
+#[derive(
+	Debug, Clone, PartialEq, Eq, Default, Hash, PartialOrd, Ord, BinSerialize,
+)]
+pub struct Tag;
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, BinSerialize)]
+struct AllSkippedVar {
+	#[bin_serialize(skip)]
+	payload: BigSkipped,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, BinSerialize)]
+struct IntermediateZeroWidth<T> {
+	pub version: u32,
+	pub tag: Tag,
+	pub marker: PhantomData<T>,
+}
+
+#[test]
+fn intermediate_zero_width_struct_round_trips_and_supports_accessors() {
+	let item = IntermediateZeroWidth::<String> {
+		version: 7,
+		tag: Tag,
+		marker: PhantomData,
+	};
+	let bytes = to_bytes(&item);
+	assert_eq!(bytes.len(), 4);
+	assert_eq!(
+		from_bytes::<IntermediateZeroWidth<String>>(&bytes),
+		Ok(item.clone())
+	);
+	assert_eq!(
+		IntermediateZeroWidth::<String>::deserialize_version(&bytes),
+		Ok(7)
+	);
+	assert_eq!(
+		IntermediateZeroWidth::<String>::deserialize_tag(&bytes),
+		Ok(Tag)
+	);
+
+	let items = vec![item; 128];
+	let vec_bytes = to_bytes(&items);
+	assert_eq!(vec_bytes.len(), 2 + 128 * 4);
+	assert_eq!(
+		from_bytes::<Vec<IntermediateZeroWidth<String>>>(&vec_bytes),
+		Ok(items)
+	);
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, BinSerialize)]
+#[bin_serialize(fixed, par)]
+struct GenericFixedPar<T> {
+	id: u32,
+	value: T,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, BinSerialize)]
+#[bin_serialize(fixed)]
+struct BorrowedFixed<'a> {
+	marker: PhantomData<&'a u8>,
+	id: u32,
+}
+
+#[test]
+fn generic_fixed_par_and_borrowed_fixed_work() {
+	let value = GenericFixedPar {
+		id: 12,
+		value: 34u64,
+	};
+	let bytes = to_bytes(&value);
+	assert_eq!(bytes.len(), 12);
+	assert_eq!(
+		from_bytes::<GenericFixedPar<u64>>(&bytes),
+		Ok(value.clone())
+	);
+	assert_eq!(from_bytes_par::<GenericFixedPar<u64>>(&bytes), Ok(value));
+	assert_eq!(GenericFixedPar::<u64>::deserialize_value(&bytes), Ok(34));
+
+	let borrowed = BorrowedFixed {
+		marker: PhantomData,
+		id: 99,
+	};
+	let bbytes = to_bytes(&borrowed);
+	assert_eq!(bbytes.len(), 4);
+	assert_eq!(from_bytes::<BorrowedFixed<'_>>(&bbytes), Ok(borrowed));
+}
+
+mod custom_crate_and_raw_idents {
+	use bin_serialize as custom_bin;
+	use custom_bin::{BinReflect, BinSerialize, BinVersioned};
+
+	#[derive(Debug, Clone, PartialEq, Eq, BinSerialize, BinReflect)]
+	#[bin_serialize(crate = custom_bin)]
+	#[bin_reflect(crate = "custom_bin")]
+	pub struct RawIdentRecord {
+		pub r#type: u32,
+		pub r#match: String,
+	}
+
+	#[derive(Debug, Clone, PartialEq, Eq, BinSerialize, BinVersioned)]
+	#[bin_serialize(crate = custom_bin)]
+	#[bin_versioned(latest = RawIdentRecord, crate = custom_bin)]
+	pub enum RawVersioned {
+		V1(RawIdentRecord),
+	}
+
+	#[test]
+	fn renamed_crate_path_and_raw_identifiers_work() {
+		let mut rec = RawIdentRecord {
+			r#type: 42,
+			r#match: String::from("ok"),
+		};
+		let bytes = custom_bin::to_bytes(&rec);
+		assert_eq!(
+			custom_bin::from_bytes::<RawIdentRecord>(&bytes),
+			Ok(rec.clone())
+		);
+		assert_eq!(RawIdentRecord::deserialize_type(&bytes), Ok(42));
+		assert_eq!(
+			RawIdentRecord::deserialize_match(&bytes),
+			Ok(String::from("ok"))
+		);
+		assert_eq!(RawIdentRecord::field_name(0), Some("type"));
+		assert_eq!(RawIdentRecord::field_name(1), Some("match"));
+
+		rec.set_field(0, &custom_bin::to_bytes(&77u32))
+			.expect("set r#type");
+		assert_eq!(rec.r#type, 77);
+		assert_eq!(RawVersioned::V1(rec.clone()).latest(), rec);
+	}
+}
+
+mod restricted_visibility_check {
+	#![deny(unreachable_pub)]
+
+	mod inner {
+		use bin_serialize::BinSerialize;
+
+		#[derive(Debug, PartialEq, Eq, BinSerialize)]
+		pub(super) struct SuperStruct {
+			pub(crate) crate_field: u32,
+			pub(super) super_field: u16,
+		}
+	}
+
+	#[test]
+	fn super_struct_with_crate_field_caps_accessor_without_unreachable_pub() {
+		let bytes = bin_serialize::to_bytes(&inner::SuperStruct {
+			crate_field: 11,
+			super_field: 22,
+		});
+		assert_eq!(inner::SuperStruct::deserialize_crate_field(&bytes), Ok(11));
+		assert_eq!(inner::SuperStruct::deserialize_super_field(&bytes), Ok(22));
+	}
 }

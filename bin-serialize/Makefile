@@ -1,4 +1,4 @@
-.PHONY: perf perf-cache bench perf-setup release
+.PHONY: bench release perf perf-cache
 
 bench:
 	cargo bench
@@ -6,10 +6,7 @@ bench:
 release:
 	cargo build --release
 
-perf-setup:
-	sudo sysctl -w kernel.perf_event_paranoid=-1
-	sudo sysctl -w kernel.kptr_restrict=0
-
+# Local Linux profiling helpers (require `perf` and `hotspot`).
 perf:
 	RUSTFLAGS='-C force-frame-pointers=y' cargo build --example profile --release
 	perf record --call-graph dwarf -g target/release/examples/profile
@@ -19,4 +16,3 @@ perf-cache:
 	RUSTFLAGS='-C force-frame-pointers=y' cargo build --example profile --release
 	perf record --call-graph dwarf -e cycles,instructions,cache-misses,cache-references target/release/examples/profile
 	hotspot perf.data
-

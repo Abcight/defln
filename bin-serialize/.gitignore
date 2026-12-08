@@ -12,9 +12,3 @@ Cargo.lock
 
 # MSVC Windows builds of rustc generate these, which store debugging information
 *.pdb
-save_data.json
-
-
-# Added by cargo
-
-/target

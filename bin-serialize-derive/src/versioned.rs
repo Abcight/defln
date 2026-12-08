@@ -9,6 +9,7 @@ pub(crate) fn expand_bin_versioned(
 ) -> syn::Result<proc_macro2::TokenStream> {
 	let ident = &input.ident;
 	let options = parse_versioned_options(input)?;
+	let crate_path = &options.crate_path;
 	let latest_ty = &options.latest;
 	let data = match &input.data {
 		Data::Enum(data) => data,
@@ -55,10 +56,10 @@ pub(crate) fn expand_bin_versioned(
 	}
 
 	Ok(quote! {
-		impl #impl_generics ::bin_serialize::BinVersioned for #ident #ty_generics #where_clause {
+		impl #impl_generics #crate_path::BinVersioned for #ident #ty_generics #where_clause {
 			type Latest = #latest_ty;
 
-			fn latest(self) -> <Self as ::bin_serialize::BinVersioned>::Latest {
+			fn latest(self) -> <Self as #crate_path::BinVersioned>::Latest {
 				match self {
 					#(#arms,)*
 				}

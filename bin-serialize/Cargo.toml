@@ -21,6 +21,7 @@ serde = { version = "=1.0.229", features = ["derive"] }
 [[bench]]
 name = "serialization"
 harness = false
+test = false
 
 [profile.release]
 panic = "abort"

@@ -161,7 +161,12 @@ fn long_utf8_strings() -> Vec<String> {
 		.collect()
 }
 
+fn is_bench_mode() -> bool {
+	std::env::args().any(|arg| arg == "--bench")
+}
+
 fn measure<T>(name: &str, iterations: usize, mut operation: impl FnMut() -> T) {
+	let iterations = if is_bench_mode() { iterations } else { 1 };
 	let started = Instant::now();
 	for _ in 0..iterations {
 		black_box(operation());

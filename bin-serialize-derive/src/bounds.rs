@@ -347,11 +347,12 @@ pub(crate) fn add_serialize_bounds(
 	if serialized_targets.is_empty() && skipped_targets.is_empty() {
 		return Ok(generics);
 	}
+	let crate_path = &options.crate_path;
 	let mut seen = existing_where_keys(&generics);
 	let predicates = &mut generics.make_where_clause().predicates;
 	for target in &serialized_targets {
 		let predicate: syn::WherePredicate = syn::parse_quote! {
-			#target: ::bin_serialize::BinSerialize<DeserTarget = #target>
+			#target: #crate_path::BinSerialize<DeserTarget = #target>
 		};
 		push_unique_predicate(predicates, &mut seen, predicate);
 		if parallel_struct_enabled {
@@ -399,11 +400,12 @@ pub(crate) fn add_accessor_bounds(
 	if targets.is_empty() {
 		return Ok(generics);
 	}
+	let crate_path = &options.crate_path;
 	let mut seen = existing_where_keys(&generics);
 	let predicates = &mut generics.make_where_clause().predicates;
 	for target in &targets {
 		let predicate: syn::WherePredicate = syn::parse_quote! {
-			#target: ::bin_serialize::BinSerialize<DeserTarget = #target>
+			#target: #crate_path::BinSerialize<DeserTarget = #target>
 		};
 		push_unique_predicate(predicates, &mut seen, predicate);
 	}
@@ -428,12 +430,13 @@ pub(crate) fn fixed_accessor_method_where(
 	for ty in field_types {
 		collect_bound_targets(ty, &type_params, &mut targets);
 	}
+	let crate_path = &options.crate_path;
 	let mut seen = existing_where_keys(generics);
 	let mut predicates =
 		syn::punctuated::Punctuated::<syn::WherePredicate, syn::Token![,]>::new();
 	for target in targets {
 		let predicate: syn::WherePredicate = syn::parse_quote! {
-			#target: ::bin_serialize::BinSerialize<DeserTarget = #target>
+			#target: #crate_path::BinSerialize<DeserTarget = #target>
 		};
 		push_unique_predicate(&mut predicates, &mut seen, predicate);
 	}
@@ -463,11 +466,12 @@ pub(crate) fn add_reflect_bounds(
 	if targets.is_empty() {
 		return Ok(generics);
 	}
+	let crate_path = &options.crate_path;
 	let mut seen = existing_where_keys(&generics);
 	let predicates = &mut generics.make_where_clause().predicates;
 	for target in &targets {
 		let predicate: syn::WherePredicate = syn::parse_quote! {
-			#target: ::bin_serialize::BinSerialize<DeserTarget = #target>
+			#target: #crate_path::BinSerialize<DeserTarget = #target>
 		};
 		push_unique_predicate(predicates, &mut seen, predicate);
 	}

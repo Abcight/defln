@@ -1,10 +1,15 @@
 use quote::{format_ident, quote};
-use syn::{Data, DeriveInput, Fields, Type};
+use syn::{Data, DeriveInput, Fields, Path, Type};
 
 use crate::attrs::{
 	field_skip_reflect, reflect_type_options, reject_enum_field_attrs,
 };
 use crate::bounds::add_reflect_bounds;
+
+fn strip_raw_ident(ident: &syn::Ident) -> String {
+	let raw = ident.to_string();
+	raw.strip_prefix("r#").unwrap_or(&raw).to_owned()
+}
 
 struct ReflectArms {
 	field_name: Vec<proc_macro2::TokenStream>,
@@ -25,6 +30,7 @@ impl ReflectArms {
 
 	fn push_struct_field(
 		&mut self,
+		crate_path: &Path,
 		field_index: usize,
 		field_name: proc_macro2::TokenStream,
 		field_type_name: proc_macro2::TokenStream,
@@ -39,13 +45,13 @@ impl ReflectArms {
 		});
 		self.get.push(quote! {
 			#field_index => {
-				::bin_serialize::BinSerialize::serialize(&#access, buffer);
+				#crate_path::BinSerialize::serialize(&#access, buffer);
 				::std::result::Result::Ok(())
 			}
 		});
 		self.set.push(quote! {
 			#field_index => {
-				#access = ::bin_serialize::from_bytes::<#ty>(data)?;
+				#access = #crate_path::from_bytes::<#ty>(data)?;
 				::std::result::Result::Ok(())
 			}
 		});
@@ -57,16 +63,17 @@ pub(crate) fn expand_bin_reflect(
 ) -> syn::Result<proc_macro2::TokenStream> {
 	let ident = &input.ident;
 	let options = reflect_type_options(input)?;
+	let crate_path = &options.crate_path;
 	let generics = add_reflect_bounds(input, &options)?;
 	let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
 
 	let (field_count, arms, active_variant) = match &input.data {
 		Data::Struct(data) => {
-			let arms = expand_struct_reflect(&data.fields)?;
+			let arms = expand_struct_reflect(&data.fields, crate_path)?;
 			let count = arms.field_name.len();
 			(count, arms, quote! { ::std::option::Option::None })
 		}
-		Data::Enum(data) => expand_enum_reflect(ident, data)?,
+		Data::Enum(data) => expand_enum_reflect(ident, data, crate_path)?,
 		Data::Union(_) => {
 			return Err(syn::Error::new_spanned(
 				input,
@@ -82,7 +89,7 @@ pub(crate) fn expand_bin_reflect(
 
 	Ok(quote! {
 		#[allow(unused_variables, unused_mut)]
-		impl #impl_generics ::bin_serialize::BinReflect for #ident #ty_generics #where_clause {
+		impl #impl_generics #crate_path::BinReflect for #ident #ty_generics #where_clause {
 			fn field_count() -> usize
 			where
 				Self: Sized,
@@ -118,12 +125,10 @@ pub(crate) fn expand_bin_reflect(
 				&self,
 				index: usize,
 				buffer: &mut ::std::vec::Vec<u8>,
-			) -> ::std::result::Result<(), ::bin_serialize::BinReflectError> {
+			) -> ::std::result::Result<(), #crate_path::BinReflectError> {
 				match index {
 					#(#get_arms,)*
-					_ => ::std::result::Result::Err(
-						::bin_serialize::BinReflectError::InvalidField { index },
-					),
+					_ => ::std::result::Result::Err(#crate_path::BinReflectError::InvalidField { index }),
 				}
 			}
 
@@ -131,19 +136,20 @@ pub(crate) fn expand_bin_reflect(
 				&mut self,
 				index: usize,
 				data: &[u8],
-			) -> ::std::result::Result<(), ::bin_serialize::BinReflectError> {
+			) -> ::std::result::Result<(), #crate_path::BinReflectError> {
 				match index {
 					#(#set_arms,)*
-					_ => ::std::result::Result::Err(
-						::bin_serialize::BinReflectError::InvalidField { index },
-					),
+					_ => ::std::result::Result::Err(#crate_path::BinReflectError::InvalidField { index }),
 				}
 			}
 		}
 	})
 }
 
-fn expand_struct_reflect(fields: &Fields) -> syn::Result<ReflectArms> {
+fn expand_struct_reflect(
+	fields: &Fields,
+	crate_path: &Path,
+) -> syn::Result<ReflectArms> {
 	let mut arms = ReflectArms::new();
 	match fields {
 		Fields::Named(fields) => {
@@ -153,9 +159,10 @@ fn expand_struct_reflect(fields: &Fields) -> syn::Result<ReflectArms> {
 				}
 				let field_index = arms.field_name.len();
 				let name = field.ident.as_ref().expect("named field");
-				let name_text = name.to_string();
+				let name_text = strip_raw_ident(name);
 				let ty = &field.ty;
 				arms.push_struct_field(
+					crate_path,
 					field_index,
 					quote! { #name_text },
 					quote! { ::std::stringify!(#ty) },
@@ -174,6 +181,7 @@ fn expand_struct_reflect(fields: &Fields) -> syn::Result<ReflectArms> {
 				let name_text = tuple_field_index.to_string();
 				let ty = &field.ty;
 				arms.push_struct_field(
+					crate_path,
 					field_index,
 					quote! { #name_text },
 					quote! { ::std::stringify!(#ty) },
@@ -190,14 +198,16 @@ fn expand_struct_reflect(fields: &Fields) -> syn::Result<ReflectArms> {
 fn expand_enum_reflect(
 	ident: &syn::Ident,
 	data: &syn::DataEnum,
+	crate_path: &Path,
 ) -> syn::Result<(usize, ReflectArms, proc_macro2::TokenStream)> {
 	let mut arms = ReflectArms::new();
 	let mut active_variant_arms = Vec::new();
+	let clean_enum_name = strip_raw_ident(ident);
 
 	for (index, variant) in data.variants.iter().enumerate() {
 		reject_enum_field_attrs(variant, "bin_reflect")?;
 		let variant_ident = &variant.ident;
-		let variant_name = variant_ident.to_string();
+		let variant_name = strip_raw_ident(variant_ident);
 
 		arms.field_name.push(quote! {
 			#index => ::std::option::Option::Some(#variant_name)
@@ -206,9 +216,9 @@ fn expand_enum_reflect(
 			#index => ::std::option::Option::Some(::std::concat!(
 				::std::module_path!(),
 				"::",
-				::std::stringify!(#ident),
+				#clean_enum_name,
 				"::",
-				::std::stringify!(#variant_ident),
+				#variant_name,
 			))
 		});
 
@@ -234,24 +244,24 @@ fn expand_enum_reflect(
 				arms.get.push(quote! {
 					#index => match self {
 						#ident::#variant_ident { #(#field_idents: #bindings),* } => {
-							#(::bin_serialize::BinSerialize::serialize(#bindings, buffer);)*
+							#(#crate_path::BinSerialize::serialize(#bindings, buffer);)*
 							::std::result::Result::Ok(())
 						}
 						_ => ::std::result::Result::Err(
-							::bin_serialize::BinReflectError::InactiveVariant { index: #index },
+							#crate_path::BinReflectError::InactiveVariant { index: #index },
 						),
 					}
 				});
 				arms.set.push(quote! {
 					#index => {
-						let mut __bin_reader = ::bin_serialize::BinReader::new(data);
+						let mut __bin_reader = #crate_path::BinReader::new(data);
 						#(
-							let #bindings = <#field_types as ::bin_serialize::BinSerialize>::deserialize(&mut __bin_reader)?;
+							let #bindings = <#field_types as #crate_path::BinSerialize>::deserialize(&mut __bin_reader)?;
 						)*
 						if !__bin_reader.is_empty() {
 							return ::std::result::Result::Err(
-								::bin_serialize::BinReflectError::Deserialize(
-									::bin_serialize::BinError::TrailingBytes(__bin_reader.remaining()),
+								#crate_path::BinReflectError::Deserialize(
+									#crate_path::BinError::TrailingBytes(__bin_reader.remaining()),
 								),
 							);
 						}
@@ -276,24 +286,24 @@ fn expand_enum_reflect(
 				arms.get.push(quote! {
 					#index => match self {
 						#ident::#variant_ident(#(#bindings),*) => {
-							#(::bin_serialize::BinSerialize::serialize(#bindings, buffer);)*
+							#(#crate_path::BinSerialize::serialize(#bindings, buffer);)*
 							::std::result::Result::Ok(())
 						}
 						_ => ::std::result::Result::Err(
-							::bin_serialize::BinReflectError::InactiveVariant { index: #index },
+							#crate_path::BinReflectError::InactiveVariant { index: #index },
 						),
 					}
 				});
 				arms.set.push(quote! {
 					#index => {
-						let mut __bin_reader = ::bin_serialize::BinReader::new(data);
+						let mut __bin_reader = #crate_path::BinReader::new(data);
 						#(
-							let #bindings = <#field_types as ::bin_serialize::BinSerialize>::deserialize(&mut __bin_reader)?;
+							let #bindings = <#field_types as #crate_path::BinSerialize>::deserialize(&mut __bin_reader)?;
 						)*
 						if !__bin_reader.is_empty() {
 							return ::std::result::Result::Err(
-								::bin_serialize::BinReflectError::Deserialize(
-									::bin_serialize::BinError::TrailingBytes(__bin_reader.remaining()),
+								#crate_path::BinReflectError::Deserialize(
+									#crate_path::BinError::TrailingBytes(__bin_reader.remaining()),
 								),
 							);
 						}
@@ -310,7 +320,7 @@ fn expand_enum_reflect(
 					#index => match self {
 						#ident::#variant_ident => ::std::result::Result::Ok(()),
 						_ => ::std::result::Result::Err(
-							::bin_serialize::BinReflectError::InactiveVariant { index: #index },
+							#crate_path::BinReflectError::InactiveVariant { index: #index },
 						),
 					}
 				});
@@ -321,8 +331,8 @@ fn expand_enum_reflect(
 							::std::result::Result::Ok(())
 						} else {
 							::std::result::Result::Err(
-								::bin_serialize::BinReflectError::Deserialize(
-									::bin_serialize::BinError::TrailingBytes(data.len()),
+								#crate_path::BinReflectError::Deserialize(
+									#crate_path::BinError::TrailingBytes(data.len()),
 								),
 							)
 						}

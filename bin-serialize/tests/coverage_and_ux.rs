@@ -1,8 +1,8 @@
 use bin_serialize::{
-	BinError, BinErrorReport, BinReader, BinReflect, BinReflectError, BinResult,
-	BinSerialize, BinarySequenceAlgorithm, ByteSequenceAlgorithm,
-	FixedSequenceAlgorithm, ScanningSequenceAlgorithm, StringCollectionAlgorithm,
-	deserialize_vec_element, from_bytes, from_bytes_par, from_bytes_prefix, to_bytes,
+	BinError, BinReader, BinReflect, BinReflectError, BinResult, BinSerialize,
+	BinarySequenceAlgorithm, ByteSequenceAlgorithm, FixedSequenceAlgorithm,
+	ScanningSequenceAlgorithm, StringCollectionAlgorithm, deserialize_vec_element,
+	from_bytes, from_bytes_par, from_bytes_prefix, to_bytes,
 };
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, LinkedList, VecDeque};
@@ -658,7 +658,7 @@ fn ux_helpers_to_bytes_prefix_and_reader_read() {
 }
 
 #[test]
-fn error_display_reflect_error_source_and_error_report() {
+fn error_display_and_reflect_error_source() {
 	let errors = [
 		(
 			BinError::UnexpectedEof {
@@ -666,14 +666,6 @@ fn error_display_reflect_error_source_and_error_report() {
 				remaining: 3,
 			},
 			"needed 8 bytes, had 3",
-		),
-		(
-			BinError::InvalidByteLength {
-				type_name: "u32",
-				len: 5,
-				element_size: 4,
-			},
-			"5 is not divisible by 4",
 		),
 		(
 			BinError::InvalidRegionLength {
@@ -730,27 +722,6 @@ fn error_display_reflect_error_source_and_error_report() {
 	let wrapped = BinReflectError::from(BinError::InvalidUtf8);
 	assert!(wrapped.source().is_some());
 	assert_eq!(wrapped.to_string(), "failed to deserialize reflected field");
-
-	let report = BinErrorReport::from_error(&wrapped).context("loading config");
-	assert_eq!(report.message, "failed to deserialize reflected field");
-	assert_eq!(
-		report.contexts,
-		vec![
-			String::from("invalid utf-8"),
-			String::from("loading config")
-		]
-	);
-	assert_eq!(
-		report.to_string(),
-		"failed to deserialize reflected field: invalid utf-8: loading config"
-	);
-	assert_roundtrip_with_len(&report);
-
-	let from_err: BinErrorReport = BinError::PromiseCanceled.into();
-	assert_eq!(
-		from_err,
-		BinErrorReport::new("deserialize promise was canceled")
-	);
 }
 
 #[test]

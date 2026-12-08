@@ -1,5 +1,7 @@
 use crate::error::{BinError, BinReflectError, BinResult};
-use crate::format::{ensure_len_at, read_len_at_with_prefix_len};
+use crate::format::{
+	ensure_collection_len, ensure_len_at, read_len_at_with_prefix_len,
+};
 use crate::reader::BinReader;
 #[cfg(feature = "parallel")]
 use std::ops::Range;
@@ -247,7 +249,11 @@ pub(crate) fn sequence_value_offset<T: BinSerialize>(
 	} else {
 		let mut offset = values_offset;
 		for _ in 0..index {
-			offset = advance_by_value::<T>(bytes, offset)?;
+			let next = advance_by_value::<T>(bytes, offset)?;
+			if next == offset {
+				break;
+			}
+			offset = next;
 		}
 		Ok(offset)
 	}
@@ -261,6 +267,13 @@ pub(crate) fn serialized_len_of_sequence<T: BinSerialize>(
 	let values_offset = offset
 		.checked_add(prefix_len)
 		.ok_or(BinError::LengthOverflow(prefix_len as u64))?;
+	ensure_len_at(bytes, values_offset, 0)?;
+	ensure_collection_len::<T::DeserTarget>(
+		len,
+		bytes.len() - values_offset,
+		T::FIXED_WIDTH,
+		0,
+	)?;
 	if len == 0 {
 		return Ok(prefix_len);
 	}
@@ -281,6 +294,13 @@ pub(crate) fn deserialize_sequence_element<T: BinSerialize>(
 	let values_offset = offset
 		.checked_add(prefix_len)
 		.ok_or(BinError::LengthOverflow(prefix_len as u64))?;
+	ensure_len_at(bytes, values_offset, 0)?;
+	ensure_collection_len::<T::DeserTarget>(
+		len,
+		bytes.len() - values_offset,
+		T::FIXED_WIDTH,
+		0,
+	)?;
 	let value_offset = sequence_value_offset::<T>(bytes, values_offset, index)?;
 	ensure_len_at(bytes, value_offset, 0)?;
 	let mut reader = BinReader::new(&bytes[value_offset..]);
