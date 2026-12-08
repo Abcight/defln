@@ -2,6 +2,11 @@
 name = "bin-serialize"
 version = "0.1.0"
 edition = "2024"
+description = "Compact, deterministic binary serialization with direct field accessors and parallel deserialization"
+license = "AGPL-3.0-only"
+repository = "https://maws.gay/abcight/defln"
+readme = "README.md"
+publish = false
 
 [dependencies]
 bin-serialize-derive = { path = "../bin-serialize-derive" }

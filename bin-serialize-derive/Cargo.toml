@@ -2,6 +2,11 @@
 name = "bin-serialize-derive"
 version = "0.1.0"
 edition = "2024"
+description = "Procedural derive macros for bin-serialize"
+license = "AGPL-3.0-only"
+repository = "https://maws.gay/abcight/defln"
+readme = "README.md"
+publish = false
 
 [lib]
 proc-macro = true
