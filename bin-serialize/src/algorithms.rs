@@ -23,6 +23,19 @@ const fn require_fixed_width<T: BinSerialize>() -> usize {
 	}
 }
 
+#[inline(always)]
+const fn adaptive_direct_width<T: BinSerialize>() -> BinResult<usize> {
+	const {
+		match T::FIXED_WIDTH {
+			Some(width) => Ok(width),
+			None => Err(BinError::InvalidValue {
+				type_name: "AdaptiveSequenceAlgorithm",
+				detail: "direct encode is not supported for variable-width type",
+			}),
+		}
+	}
+}
+
 struct ArrayInitGuard<T, const N: usize> {
 	data: [MaybeUninit<T>; N],
 	initialized: usize,
@@ -146,6 +159,24 @@ where
 /// regions, and validates the complete payload length before decoding any
 /// element.
 pub struct FixedSequenceAlgorithm;
+
+#[inline]
+fn fixed_direct_write_one<T: BinSerialize>(
+	writer: &mut DirectColumnWriter<'_>,
+	value: &T,
+	width: usize,
+) -> BinResult<()> {
+	if width == 0 {
+		value.encode_region(&mut [])
+	} else if width <= 128 {
+		let mut tmp = [0u8; 128];
+		value.encode_region(&mut tmp[..width])?;
+		writer.w0.write_bytes(&tmp[..width])
+	} else {
+		let dst = writer.w0.reserve_zeroed(width)?;
+		value.encode_region(dst)
+	}
+}
 
 #[inline]
 fn fixed_direct_write_tile<'a, T, I>(
@@ -447,6 +478,14 @@ where
 		I: Iterator<Item = &'a T> + Clone,
 	{
 		fixed_direct_write_tile(writer, values, require_fixed_width::<T>())
+	}
+
+	#[inline]
+	fn direct_write_one(
+		writer: &mut DirectColumnWriter<'_>,
+		value: &T,
+	) -> BinResult<()> {
+		fixed_direct_write_one(writer, value, require_fixed_width::<T>())
 	}
 
 	#[inline]
@@ -823,12 +862,7 @@ where
 		count: usize,
 		_measure: &DirectColumnMeasure,
 	) -> BinResult<usize> {
-		let Some(width) = T::FIXED_WIDTH else {
-			return Err(BinError::InvalidValue {
-				type_name: std::any::type_name::<T>(),
-				detail: "direct encode is not supported for variable-width type",
-			});
-		};
+		let width = adaptive_direct_width::<T>()?;
 		count
 			.checked_mul(width)
 			.ok_or(BinError::LengthOverflow(count as u64))
@@ -853,13 +887,15 @@ where
 		T: 'a,
 		I: Iterator<Item = &'a T> + Clone,
 	{
-		let Some(width) = T::FIXED_WIDTH else {
-			return Err(BinError::InvalidValue {
-				type_name: std::any::type_name::<T>(),
-				detail: "direct encode is not supported for variable-width type",
-			});
-		};
-		fixed_direct_write_tile(writer, values, width)
+		fixed_direct_write_tile(writer, values, adaptive_direct_width::<T>()?)
+	}
+
+	#[inline]
+	fn direct_write_one(
+		writer: &mut DirectColumnWriter<'_>,
+		value: &T,
+	) -> BinResult<()> {
+		fixed_direct_write_one(writer, value, adaptive_direct_width::<T>()?)
 	}
 
 	#[inline]
@@ -867,13 +903,7 @@ where
 		writer: &mut UninitSliceWriter<'_>,
 		values: &[T],
 	) -> BinResult<()> {
-		let Some(width) = T::FIXED_WIDTH else {
-			return Err(BinError::InvalidValue {
-				type_name: std::any::type_name::<T>(),
-				detail: "direct encode is not supported for variable-width type",
-			});
-		};
-		fixed_direct_write_slice(writer, values, width)
+		fixed_direct_write_slice(writer, values, adaptive_direct_width::<T>()?)
 	}
 
 	#[inline]
@@ -1197,6 +1227,14 @@ macro_rules! impl_primitive_sequence {
 					Ok(())
 				}
 
+				#[inline(always)]
+				fn direct_write_one(
+					writer: &mut DirectColumnWriter<'_>,
+					value: &$ty,
+				) -> BinResult<()> {
+					writer.w0.write_fixed(value.to_le_bytes())
+				}
+
 				#[inline]
 				fn direct_write_slice(
 					writer: &mut UninitSliceWriter<'_>,
@@ -1286,11 +1324,44 @@ macro_rules! impl_primitive_sequence {
 					$ty: 'a,
 					I: Iterator<Item = &'a $ty> + Clone,
 				{
+					const WIDTH: usize = mem::size_of::<$ty>();
 					let byte_len = count
-						.checked_mul(mem::size_of::<$ty>())
+						.checked_mul(WIDTH)
 						.ok_or(BinError::LengthOverflow(count as u64))?;
 					buffer.reserve(byte_len);
-					buffer.extend(values.flat_map(|value| value.to_le_bytes()));
+					let start = buffer.len();
+					let spare = buffer.spare_capacity_mut();
+					let spare_len = spare.len();
+					let dst = spare.get_mut(..byte_len).ok_or(
+						BinError::InvalidRegionLength {
+							expected: byte_len,
+							actual: spare_len,
+						},
+					)?;
+					let mut written = 0usize;
+					for (slot, value) in dst.chunks_exact_mut(WIDTH).zip(values) {
+						let bytes = value.to_le_bytes();
+						// SAFETY: `slot.len() == WIDTH` and `MaybeUninit<u8>` has
+						// identical layout to `u8`.
+						unsafe {
+							std::ptr::copy_nonoverlapping(
+								bytes.as_ptr(),
+								slot.as_mut_ptr().cast::<u8>(),
+								WIDTH,
+							);
+						}
+						written += WIDTH;
+					}
+					if written != byte_len {
+						return Err(BinError::InvalidRegionLength {
+							expected: byte_len,
+							actual: written,
+						});
+					}
+					// SAFETY: All `byte_len` bytes in `start..start + byte_len` were initialized above.
+					unsafe {
+						buffer.set_len(start + byte_len);
+					}
 					Ok(())
 				}
 
@@ -1577,6 +1648,14 @@ impl BinarySequenceAlgorithm<u8> for ByteSequenceAlgorithm {
 			slot.write(byte);
 		}
 		Ok(())
+	}
+
+	#[inline(always)]
+	fn direct_write_one(
+		writer: &mut DirectColumnWriter<'_>,
+		value: &u8,
+	) -> BinResult<()> {
+		writer.w0.write_u8(*value)
 	}
 
 	#[inline]
@@ -1889,6 +1968,20 @@ impl BinarySequenceAlgorithm<String> for StringCollectionAlgorithm {
 			}
 		}
 		Ok(())
+	}
+
+	#[inline(always)]
+	fn direct_write_one(
+		writer: &mut DirectColumnWriter<'_>,
+		value: &String,
+	) -> BinResult<()> {
+		if writer.all_1byte {
+			writer.w0.write_u8(value.len() as u8)?;
+			writer.w1.write_short_bytes(value.as_bytes())
+		} else {
+			writer.w0.write_quic_len(value.len())?;
+			writer.w1.write_bytes(value.as_bytes())
+		}
 	}
 
 	fn serialize(values: &[String], buffer: &mut Vec<u8>) -> BinResult<()> {
@@ -4212,6 +4305,25 @@ where
 		Ok(())
 	}
 
+	#[inline(always)]
+	fn direct_write_one(
+		writer: &mut DirectColumnWriter<'_>,
+		value: &Vec<T>,
+	) -> BinResult<()> {
+		if writer.all_1byte {
+			writer.w0.write_u8(value.len() as u8)?;
+		} else {
+			writer.w0.write_quic_len(value.len())?;
+		}
+		if !value.is_empty() {
+			<T::SequenceAlgorithm as BinarySequenceAlgorithm<T>>::direct_write_slice(
+				&mut writer.w1,
+				value.as_slice(),
+			)?;
+		}
+		Ok(())
+	}
+
 	fn serialize(values: &[Vec<T>], buffer: &mut Vec<u8>) -> BinResult<()> {
 		let prefix = serialized_len_prefix(values.len())?;
 		let min_needed = prefix.saturating_add(values.len());
@@ -4840,6 +4952,33 @@ where
 			}
 		}
 		Ok(())
+	}
+
+	#[inline]
+	fn direct_write_one(
+		writer: &mut DirectColumnWriter<'_>,
+		value: &T,
+	) -> BinResult<()> {
+		const {
+			assert!(
+				T::VARIANT_COUNT >= 1,
+				"UnitEnumColumn requires at least one variant"
+			);
+		}
+		match T::VARIANT_COUNT {
+			0 | 1 => Ok(()),
+			2 => Err(BinError::InvalidValue {
+				type_name: std::any::type_name::<T>(),
+				detail: "2-variant unit enum is bit-packed, not byte-aligned",
+			}),
+			3..=256 => writer.w0.write_u8(value.to_dense_tag() as u8),
+			257..=65_536 => writer
+				.w0
+				.write_fixed((value.to_dense_tag() as u16).to_le_bytes()),
+			_ => writer
+				.w0
+				.write_fixed((value.to_dense_tag() as u32).to_le_bytes()),
+		}
 	}
 
 	#[inline]

@@ -626,6 +626,18 @@ pub trait BinarySequenceAlgorithm<T: BinSerialize> {
 
 	#[doc(hidden)]
 	#[inline]
+	fn direct_write_one(
+		_writer: &mut DirectColumnWriter<'_>,
+		_value: &T,
+	) -> BinResult<()> {
+		Err(BinError::InvalidValue {
+			type_name: std::any::type_name::<T>(),
+			detail: "direct_write_one called on non-byte-aligned algorithm",
+		})
+	}
+
+	#[doc(hidden)]
+	#[inline]
 	fn direct_write_slice(
 		_writer: &mut UninitSliceWriter<'_>,
 		_values: &[T],

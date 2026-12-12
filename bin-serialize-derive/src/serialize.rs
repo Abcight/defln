@@ -2533,11 +2533,43 @@ fn expand_enum_columnar(
 	let mut reconstruct_arms = Vec::new();
 	let mut elem_blocks = Vec::new();
 
+	// Zero-alloc direct-scatter pieces (used when every structural field is
+	// `SUPPORTS_DIRECT_ENCODE && DIRECT_BYTE_ALIGNED`).
+	let mut direct_field_checks = Vec::new();
+	let mut direct_needs_measure_checks = Vec::new();
+	let mut direct_measure_decls = Vec::new();
+	let mut direct_measure_ifs = Vec::new();
+	let mut direct_len_decls = Vec::new();
+	let mut direct_writer_inits = Vec::new();
+	let mut direct_scatter_arms_with_tag = Vec::new();
+	let mut direct_scatter_arms_no_tag = Vec::new();
+	let mut direct_writer_finishes = Vec::new();
+
 	for (v_idx, variant) in data.variants.iter().enumerate() {
 		let variant_ident = &variant.ident;
+		let direct_write_tag = if variant_count == 1 || variant_count == 2 {
+			quote! {}
+		} else if variant_count <= 256 {
+			let tag_u8 = v_idx as u8;
+			quote! { __bin_tag_writer.write_u8(#tag_u8)?; }
+		} else if variant_count <= 65_536 {
+			let tag_u16 = v_idx as u16;
+			quote! { __bin_tag_writer.write_fixed((#tag_u16).to_le_bytes())?; }
+		} else {
+			let tag_u32 = v_idx as u32;
+			quote! { __bin_tag_writer.write_fixed((#tag_u32).to_le_bytes())?; }
+		};
 		match &variant.fields {
 			Fields::Unit => {
 				variant_steps.push(quote! { 0usize });
+				direct_scatter_arms_with_tag.push(quote! {
+					#type_ident::#variant_ident => {
+						#direct_write_tag
+					}
+				});
+				direct_scatter_arms_no_tag.push(quote! {
+					#type_ident::#variant_ident => {}
+				});
 				reconstruct_arms.push(quote! {
 					#v_idx => #type_ident::#variant_ident
 				});
@@ -2559,6 +2591,10 @@ fn expand_enum_columnar(
 				let mut field_deser_par = Vec::new();
 				let mut field_reconstruct = Vec::new();
 				let mut field_elem_decode = Vec::new();
+				let mut direct_pat_fields = Vec::new();
+				let mut direct_variant_needs_measure = Vec::new();
+				let mut direct_measure_steps = Vec::new();
+				let mut direct_write_steps = Vec::new();
 
 				for (f_idx, field) in named.named.iter().enumerate() {
 					let f_ident = field.ident.as_ref().expect("named field");
@@ -2567,6 +2603,76 @@ fn expand_enum_columnar(
 					let pat = enum_variant_field_pattern(type_ident, variant, f_idx);
 					let col_iter = format_ident!("__bin_v{v_idx}_f{f_idx}");
 					let elem_var = format_ident!("__bin_elem_v{v_idx}_f{f_idx}");
+					let f_bind = format_ident!("__bin_f{f_idx}");
+					let m_ident = format_ident!("__bin_m_v{v_idx}_f{f_idx}");
+					let dlen_ident = format_ident!("__bin_dlen_v{v_idx}_f{f_idx}");
+					let w_ident = format_ident!("__bin_w_v{v_idx}_f{f_idx}");
+
+					direct_field_checks.push(quote! {
+						&& <#seq_alg as #crate_path::BinarySequenceAlgorithm<#ty>>::SUPPORTS_DIRECT_ENCODE
+						&& <#seq_alg as #crate_path::BinarySequenceAlgorithm<#ty>>::DIRECT_BYTE_ALIGNED
+					});
+					direct_needs_measure_checks.push(quote! {
+						|| <#seq_alg as #crate_path::BinarySequenceAlgorithm<#ty>>::DIRECT_NEEDS_MEASURE
+					});
+					direct_variant_needs_measure.push(quote! {
+						|| <#seq_alg as #crate_path::BinarySequenceAlgorithm<#ty>>::DIRECT_NEEDS_MEASURE
+					});
+					direct_measure_decls.push(quote! {
+						let mut #m_ident = #crate_path::__private::DirectColumnMeasure::default();
+					});
+					direct_pat_fields.push(quote! { #f_ident: #f_bind });
+					direct_measure_steps.push(quote! {
+						if <#seq_alg as #crate_path::BinarySequenceAlgorithm<#ty>>::DIRECT_NEEDS_MEASURE {
+							<#seq_alg as #crate_path::BinarySequenceAlgorithm<#ty>>::direct_measure_one(
+								#f_bind,
+								&mut #m_ident,
+							)?;
+						}
+					});
+					direct_len_decls.push(quote! {
+						let #dlen_ident = if __bin_counts[#v_idx] > 0 {
+							let __bin_l = <#seq_alg as #crate_path::BinarySequenceAlgorithm<#ty>>::direct_measured_len(
+								__bin_counts[#v_idx],
+								&#m_ident,
+							)?;
+							__bin_total = __bin_total
+								.checked_add(__bin_l)
+								.ok_or(#crate_path::BinError::LengthOverflow(__bin_l as u64))?;
+							__bin_l
+						} else {
+							0usize
+						};
+					});
+					direct_writer_inits.push(quote! {
+						let mut #w_ident = if __bin_counts[#v_idx] > 0 {
+							let __bin_rem = __bin_spare.len();
+							let (__bin_col_dst, __bin_rest) =
+								::std::mem::take(&mut __bin_spare)
+									.split_at_mut_checked(#dlen_ident)
+									.ok_or(#crate_path::BinError::InvalidRegionLength {
+										expected: #dlen_ident,
+										actual: __bin_rem,
+									})?;
+							__bin_spare = __bin_rest;
+							<#seq_alg as #crate_path::BinarySequenceAlgorithm<#ty>>::direct_init_writer(
+								__bin_col_dst,
+								__bin_counts[#v_idx],
+								&#m_ident,
+							)?
+						} else {
+							#crate_path::__private::DirectColumnWriter::single(&mut [])
+						};
+					});
+					direct_write_steps.push(quote! {
+						<#seq_alg as #crate_path::BinarySequenceAlgorithm<#ty>>::direct_write_one(
+							&mut #w_ident,
+							#f_bind,
+						)?;
+					});
+					direct_writer_finishes.push(quote! {
+						#w_ident.finish()?;
+					});
 
 					field_ser.push(quote! {
 						<#seq_alg as #crate_path::BinarySequenceAlgorithm<#ty>>::serialize_column(
@@ -2674,6 +2780,25 @@ fn expand_enum_columnar(
 					})
 					.collect();
 
+				direct_measure_ifs.push(quote! {
+					if false #(#direct_variant_needs_measure)* {
+						if let #type_ident::#variant_ident { #(#direct_pat_fields,)* } = __bin_item {
+							#(#direct_measure_steps)*
+						}
+					}
+				});
+				direct_scatter_arms_with_tag.push(quote! {
+					#type_ident::#variant_ident { #(#direct_pat_fields,)* } => {
+						#direct_write_tag
+						#(#direct_write_steps)*
+					}
+				});
+				direct_scatter_arms_no_tag.push(quote! {
+					#type_ident::#variant_ident { #(#direct_pat_fields,)* } => {
+						#(#direct_write_steps)*
+					}
+				});
+
 				variant_ser_blocks.push(quote! {
 					let __bin_vcount = __bin_counts[#v_idx];
 					if __bin_vcount > 0 {
@@ -2742,6 +2867,10 @@ fn expand_enum_columnar(
 				let mut field_reconstruct = Vec::new();
 				let mut field_elem_decode = Vec::new();
 				let mut elem_inits = Vec::new();
+				let mut direct_pat_fields = Vec::new();
+				let mut direct_variant_needs_measure = Vec::new();
+				let mut direct_measure_steps = Vec::new();
+				let mut direct_write_steps = Vec::new();
 
 				for (f_idx, field) in unnamed.unnamed.iter().enumerate() {
 					let ty = &field.ty;
@@ -2749,6 +2878,76 @@ fn expand_enum_columnar(
 					let pat = enum_variant_field_pattern(type_ident, variant, f_idx);
 					let col_iter = format_ident!("__bin_v{v_idx}_f{f_idx}");
 					let elem_var = format_ident!("__bin_elem_v{v_idx}_f{f_idx}");
+					let f_bind = format_ident!("__bin_f{f_idx}");
+					let m_ident = format_ident!("__bin_m_v{v_idx}_f{f_idx}");
+					let dlen_ident = format_ident!("__bin_dlen_v{v_idx}_f{f_idx}");
+					let w_ident = format_ident!("__bin_w_v{v_idx}_f{f_idx}");
+
+					direct_field_checks.push(quote! {
+						&& <#seq_alg as #crate_path::BinarySequenceAlgorithm<#ty>>::SUPPORTS_DIRECT_ENCODE
+						&& <#seq_alg as #crate_path::BinarySequenceAlgorithm<#ty>>::DIRECT_BYTE_ALIGNED
+					});
+					direct_needs_measure_checks.push(quote! {
+						|| <#seq_alg as #crate_path::BinarySequenceAlgorithm<#ty>>::DIRECT_NEEDS_MEASURE
+					});
+					direct_variant_needs_measure.push(quote! {
+						|| <#seq_alg as #crate_path::BinarySequenceAlgorithm<#ty>>::DIRECT_NEEDS_MEASURE
+					});
+					direct_measure_decls.push(quote! {
+						let mut #m_ident = #crate_path::__private::DirectColumnMeasure::default();
+					});
+					direct_pat_fields.push(quote! { #f_bind });
+					direct_measure_steps.push(quote! {
+						if <#seq_alg as #crate_path::BinarySequenceAlgorithm<#ty>>::DIRECT_NEEDS_MEASURE {
+							<#seq_alg as #crate_path::BinarySequenceAlgorithm<#ty>>::direct_measure_one(
+								#f_bind,
+								&mut #m_ident,
+							)?;
+						}
+					});
+					direct_len_decls.push(quote! {
+						let #dlen_ident = if __bin_counts[#v_idx] > 0 {
+							let __bin_l = <#seq_alg as #crate_path::BinarySequenceAlgorithm<#ty>>::direct_measured_len(
+								__bin_counts[#v_idx],
+								&#m_ident,
+							)?;
+							__bin_total = __bin_total
+								.checked_add(__bin_l)
+								.ok_or(#crate_path::BinError::LengthOverflow(__bin_l as u64))?;
+							__bin_l
+						} else {
+							0usize
+						};
+					});
+					direct_writer_inits.push(quote! {
+						let mut #w_ident = if __bin_counts[#v_idx] > 0 {
+							let __bin_rem = __bin_spare.len();
+							let (__bin_col_dst, __bin_rest) =
+								::std::mem::take(&mut __bin_spare)
+									.split_at_mut_checked(#dlen_ident)
+									.ok_or(#crate_path::BinError::InvalidRegionLength {
+										expected: #dlen_ident,
+										actual: __bin_rem,
+									})?;
+							__bin_spare = __bin_rest;
+							<#seq_alg as #crate_path::BinarySequenceAlgorithm<#ty>>::direct_init_writer(
+								__bin_col_dst,
+								__bin_counts[#v_idx],
+								&#m_ident,
+							)?
+						} else {
+							#crate_path::__private::DirectColumnWriter::single(&mut [])
+						};
+					});
+					direct_write_steps.push(quote! {
+						<#seq_alg as #crate_path::BinarySequenceAlgorithm<#ty>>::direct_write_one(
+							&mut #w_ident,
+							#f_bind,
+						)?;
+					});
+					direct_writer_finishes.push(quote! {
+						#w_ident.finish()?;
+					});
 
 					field_ser.push(quote! {
 						<#seq_alg as #crate_path::BinarySequenceAlgorithm<#ty>>::serialize_column(
@@ -2846,6 +3045,25 @@ fn expand_enum_columnar(
 					});
 					elem_inits.push(quote! { #elem_var });
 				}
+
+				direct_measure_ifs.push(quote! {
+					if false #(#direct_variant_needs_measure)* {
+						if let #type_ident::#variant_ident(#(#direct_pat_fields,)*) = __bin_item {
+							#(#direct_measure_steps)*
+						}
+					}
+				});
+				direct_scatter_arms_with_tag.push(quote! {
+					#type_ident::#variant_ident(#(#direct_pat_fields,)*) => {
+						#direct_write_tag
+						#(#direct_write_steps)*
+					}
+				});
+				direct_scatter_arms_no_tag.push(quote! {
+					#type_ident::#variant_ident(#(#direct_pat_fields,)*) => {
+						#(#direct_write_steps)*
+					}
+				});
 
 				variant_ser_blocks.push(quote! {
 					let __bin_vcount = __bin_counts[#v_idx];
@@ -3029,8 +3247,125 @@ fn expand_enum_columnar(
 		}
 	};
 
+	let direct_pass1 = if variant_count == 1 {
+		quote! {
+			__bin_counts[0] = __bin_count;
+			let __bin_needs_measure = false #(#direct_needs_measure_checks)*;
+			if __bin_needs_measure {
+				for __bin_item in __bin_iter.clone() {
+					#(#direct_measure_ifs)*
+				}
+			}
+		}
+	} else {
+		quote! {
+			for __bin_item in __bin_iter.clone() {
+				let __bin_idx = match __bin_item { #(#tag_index_arms,)* };
+				__bin_counts[__bin_idx] += 1;
+				#(#direct_measure_ifs)*
+			}
+		}
+	};
+
+	let make_direct_pass2 = |is_refs: bool| -> proc_macro2::TokenStream {
+		if variant_count == 2 {
+			let chunk_iter = if is_refs {
+				quote! { __bin_chunk.iter().copied() }
+			} else {
+				quote! { __bin_chunk.iter() }
+			};
+			quote! {
+				for __bin_chunk in values.chunks(64) {
+					__bin_tag_writer.write_bitmask_tile(
+						#chunk_iter.map(|__bin_item| {
+							let __bin_idx = match __bin_item { #(#tag_index_arms,)* };
+							__bin_idx == 1
+						}),
+						__bin_chunk.len(),
+					)?;
+					for __bin_item in #chunk_iter {
+						match __bin_item {
+							#(#direct_scatter_arms_no_tag,)*
+						}
+					}
+				}
+			}
+		} else {
+			quote! {
+				for __bin_item in __bin_iter {
+					match __bin_item {
+						#(#direct_scatter_arms_with_tag,)*
+					}
+				}
+			}
+		}
+	};
+
+	let make_direct_block =
+		|with_len_prefix: bool, is_refs: bool| -> proc_macro2::TokenStream {
+			let reserve_and_prefix = if with_len_prefix {
+				quote! {
+					let __bin_prefix = #crate_path::__private::serialized_len_prefix(__bin_count)?;
+					let __bin_reserve = __bin_prefix
+						.checked_add(__bin_total)
+						.ok_or(#crate_path::BinError::LengthOverflow(__bin_total as u64))?;
+					buffer.reserve(__bin_reserve);
+					#crate_path::__private::write_len(buffer, __bin_count)?;
+				}
+			} else {
+				quote! {
+					buffer.reserve(__bin_total);
+				}
+			};
+			let pass2 = make_direct_pass2(is_refs);
+			quote! {
+				let __bin_all_direct = true #(#direct_field_checks)*;
+				if __bin_all_direct {
+					let mut __bin_counts = [0usize; #variant_count];
+					#(#direct_measure_decls)*
+					#direct_pass1
+					let __bin_tag_len: usize = #tag_len_expr;
+					let mut __bin_total: usize = __bin_tag_len;
+					#(#direct_len_decls)*
+					#reserve_and_prefix
+					let __bin_start = buffer.len();
+					let __bin_spare_all = buffer.spare_capacity_mut();
+					let __bin_spare_len = __bin_spare_all.len();
+					let mut __bin_spare = __bin_spare_all.get_mut(..__bin_total).ok_or(
+						#crate_path::BinError::InvalidRegionLength {
+							expected: __bin_total,
+							actual: __bin_spare_len,
+						},
+					)?;
+					let __bin_rem = __bin_spare.len();
+					let (__bin_tag_dst, __bin_rest) = ::std::mem::take(&mut __bin_spare)
+						.split_at_mut_checked(__bin_tag_len)
+						.ok_or(#crate_path::BinError::InvalidRegionLength {
+							expected: __bin_tag_len,
+							actual: __bin_rem,
+						})?;
+					__bin_spare = __bin_rest;
+					let mut __bin_tag_writer =
+						#crate_path::__private::UninitSliceWriter::new(__bin_tag_dst);
+					#(#direct_writer_inits)*
+					let _ = __bin_spare;
+					#pass2
+					__bin_tag_writer.finish()?;
+					#(#direct_writer_finishes)*
+					unsafe {
+						buffer.set_len(__bin_start + __bin_total);
+					}
+					return ::std::result::Result::Ok(());
+				}
+			}
+		};
+
+	let direct_slice_with_len = make_direct_block(true, false);
+	let direct_slice_col = make_direct_block(false, false);
+	let direct_refs_col = make_direct_block(false, true);
+
 	quote! {
-		#[allow(unused_variables, unused_mut, unreachable_patterns, unreachable_code)]
+		#[allow(unused_variables, unused_mut, unreachable_patterns, unreachable_code, unsafe_code)]
 		impl #impl_generics #crate_path::__private::ColumnarSequence for #type_ident #ty_generics #where_clause {
 			const HAS_ZERO_WIRE_WIDTH: bool = #has_zero_wire_width;
 
@@ -3039,12 +3374,39 @@ fn expand_enum_columnar(
 				#enum_min_bytes_body
 			}
 
+			fn serialize_slice_with_len(
+				values: &[Self],
+				buffer: &mut ::std::vec::Vec<u8>,
+			) -> #crate_path::BinResult<()> {
+				let __bin_count = values.len();
+				if __bin_count == 0 {
+					return #crate_path::__private::write_len(buffer, 0);
+				}
+				let __bin_iter = values.iter();
+				#direct_slice_with_len
+				let __bin_prefix = #crate_path::__private::serialized_len_prefix(__bin_count)?;
+				let __bin_min_needed = __bin_prefix.saturating_add(
+					<Self as #crate_path::__private::ColumnarSequence>::min_column_bytes(__bin_count)
+						.unwrap_or(usize::MAX),
+				);
+				if buffer.capacity() - buffer.len() < __bin_min_needed {
+					buffer.reserve(
+						__bin_prefix.saturating_add(
+							<Self as #crate_path::__private::ColumnarSequence>::column_size_hint_slice(values),
+						),
+					);
+				}
+				#crate_path::__private::write_len(buffer, __bin_count)?;
+				<Self as #crate_path::__private::ColumnarSequence>::serialize_column_slice(values, buffer)
+			}
+
 			fn serialize_column_slice(
 				values: &[Self],
 				buffer: &mut ::std::vec::Vec<u8>,
 			) -> #crate_path::BinResult<()> {
 				let __bin_iter = values.iter();
 				let __bin_count = values.len();
+				#direct_slice_col
 				#enum_ser_body
 				::std::result::Result::Ok(())
 			}
@@ -3055,6 +3417,7 @@ fn expand_enum_columnar(
 			) -> #crate_path::BinResult<()> {
 				let __bin_iter = values.iter().copied();
 				let __bin_count = values.len();
+				#direct_refs_col
 				#enum_ser_body
 				::std::result::Result::Ok(())
 			}
