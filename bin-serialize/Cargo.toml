@@ -21,10 +21,34 @@ simd-utf8 = ["dep:simdutf8"]
 [dev-dependencies]
 bincode = { version = "=2.0.1", features = ["serde"] }
 bitcode = "=0.6.9"
+divan = "=0.1.21"
+postcard = { version = "=1.2.0", features = ["use-std"] }
+rkyv = "=0.8.18"
 serde = { version = "=1.0.229", features = ["derive"] }
+zerocopy = { version = "=0.8.66", features = ["derive", "std"] }
 
 [[bench]]
 name = "serialization"
+harness = false
+test = false
+
+[[bench]]
+name = "zero_copy"
+harness = false
+test = false
+
+[[bench]]
+name = "scaling"
+harness = false
+test = false
+
+[[bench]]
+name = "adversarial"
+harness = false
+test = false
+
+[[bench]]
+name = "parallel_and_macro"
 harness = false
 test = false
 
