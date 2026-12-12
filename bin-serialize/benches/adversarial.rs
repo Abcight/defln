@@ -8,8 +8,9 @@ use std::collections::HashMap;
 
 use bin_serialize::{BinSerialize, from_bytes, to_bytes};
 use common::*;
-use divan::counter::ItemsCount;
+use divan::counter::{BytesCount, ItemsCount};
 use divan::{Bencher, black_box};
+use zerocopy::{FromBytes, IntoBytes};
 
 #[global_allocator]
 static ALLOC: divan::AllocProfiler = divan::AllocProfiler::system();
@@ -194,6 +195,11 @@ fn main() {
 	let random_u64s = high_entropy_u64s(16_384);
 	let sparse_opts = sparse_option_u64s(16_384);
 	let smap = string_string_map(2_048);
+	let wide20 = wide_fixed_20(256);
+	let tiny_nested_1 = nested_tiny_vecs(4_096, 1);
+	let tiny_nested_2 = nested_tiny_vecs(4_096, 2);
+	let deep_str = deep_nested_strings(16, 8, 8);
+	let rand_events = random_event_stream(4_096);
 
 	verify_all_round_trip(&bools);
 	verify_all_round_trip(&enums);
@@ -202,6 +208,10 @@ fn main() {
 	verify_all_round_trip(&random_u64s);
 	verify_all_round_trip(&sparse_opts);
 	verify_all_round_trip(&smap);
+	verify_all_round_trip(&wide20);
+	verify_all_round_trip(&tiny_nested_2);
+	verify_all_round_trip(&deep_str);
+	verify_all_round_trip(&rand_events);
 
 	report_sizes(
 		"16,384 Vec<bool> (NOT bit-packed in bin-serialize!)",
@@ -219,6 +229,18 @@ fn main() {
 	);
 	report_sizes("16,384 Vec<Option<u64>> (95% None)", &sparse_opts);
 	report_sizes("2,048 HashMap<String, String>", &smap);
+	report_sizes(
+		"4,096 x 1 nested Vec<Vec<TinyRow>> (tiny-vec framing test)",
+		&tiny_nested_1,
+	);
+	report_sizes(
+		"16x8x8 deep Vec<Vec<Vec<String>>> (1,024 leaf strings)",
+		&deep_str,
+	);
+	report_sizes(
+		"4,096 randomized Vec<EventItem> (high-entropy enum stream)",
+		&rand_events,
+	);
 
 	divan::main();
 }
@@ -836,5 +858,439 @@ mod malformed_rejection {
 		bencher.bench_local(|| {
 			black_box(rkyv_try_access::<String>(black_box(&bytes)).is_err())
 		});
+	}
+}
+
+// ---------------------------------------------------------------------------
+// 6. Columnar `Vec<T>` stress tests (baseline for AoS <-> SoA trade-offs)
+// ---------------------------------------------------------------------------
+
+/// 20-field fixed POD struct (`WideFixed20`, 112 B/row) at 4, 256, and 32,768
+/// rows (~448 B, ~28 KB, ~3.5 MiB). Directly exposes AoS<->SoA transpose cost,
+/// multi-pass DRAM reads, and TLB/prefetcher pressure vs `zerocopy` & `bincode`.
+#[divan::bench_group(name = "columnar_wide_fixed_20_transpose")]
+mod columnar_wide_fixed_20 {
+	use super::*;
+
+	const SIZES: [usize; 3] = [4, 256, 32_768];
+
+	#[divan::bench(args = SIZES)]
+	fn encode_zerocopy_memcpy(bencher: Bencher, count: usize) {
+		let data = wide_fixed_20(count);
+		let raw = data.as_slice().as_bytes();
+		let mut buf = vec![0u8; raw.len()];
+		bencher.counter(BytesCount::of_slice(raw)).bench_local(|| {
+			buf.copy_from_slice(black_box(data.as_slice().as_bytes()));
+			black_box(buf.len())
+		});
+	}
+
+	#[divan::bench(args = SIZES)]
+	fn encode_bin_serialize_reused(bencher: Bencher, count: usize) {
+		let data = wide_fixed_20(count);
+		let logical = count * std::mem::size_of::<WideFixed20>();
+		let mut buf = Vec::with_capacity(to_bytes(&data).len());
+		bencher.counter(BytesCount::new(logical)).bench_local(|| {
+			data.serialize_into(&mut buf);
+			black_box(buf.len())
+		});
+	}
+
+	#[divan::bench(args = SIZES)]
+	fn encode_bincode_fixed_slice(bencher: Bencher, count: usize) {
+		let data = wide_fixed_20(count);
+		let logical = count * std::mem::size_of::<WideFixed20>();
+		let mut buf = vec![
+			0u8;
+			bincode::encode_to_vec(&data, BINCODE_FIXED)
+				.expect("encode")
+				.len()
+		];
+		bencher.counter(BytesCount::new(logical)).bench_local(|| {
+			black_box(
+				bincode::encode_into_slice(black_box(&data), &mut buf, BINCODE_FIXED)
+					.expect("encode"),
+			)
+		});
+	}
+
+	#[divan::bench(args = SIZES)]
+	fn encode_bitcode_buf(bencher: Bencher, count: usize) {
+		let data = wide_fixed_20(count);
+		let logical = count * std::mem::size_of::<WideFixed20>();
+		let mut buf = bitcode::Buffer::new();
+		let _ = buf.encode(&data);
+		bencher
+			.counter(BytesCount::new(logical))
+			.bench_local(|| black_box(buf.encode(black_box(&data)).len()));
+	}
+
+	#[divan::bench(args = SIZES)]
+	fn encode_rkyv_reused(bencher: Bencher, count: usize) {
+		let data = wide_fixed_20(count);
+		let logical = count * std::mem::size_of::<WideFixed20>();
+		let mut buf =
+			rkyv::util::AlignedVec::with_capacity(rkyv_to_bytes(&data).len());
+		let mut arena = rkyv::ser::allocator::Arena::new();
+		rkyv_to_bytes_in(&data, &mut buf, &mut arena);
+		bencher.counter(BytesCount::new(logical)).bench_local(|| {
+			rkyv_to_bytes_in(black_box(&data), &mut buf, &mut arena);
+			black_box(buf.len())
+		});
+	}
+
+	#[divan::bench(args = SIZES)]
+	fn decode_zerocopy_to_vec(bencher: Bencher, count: usize) {
+		let data = wide_fixed_20(count);
+		let bytes = data.as_slice().as_bytes().to_vec();
+		bencher
+			.counter(BytesCount::of_slice(&bytes))
+			.bench_local(|| {
+				<[WideFixed20]>::ref_from_bytes(black_box(&bytes))
+					.expect("pod")
+					.to_vec()
+			});
+	}
+
+	#[divan::bench(args = SIZES)]
+	fn decode_bin_serialize(bencher: Bencher, count: usize) {
+		let data = wide_fixed_20(count);
+		let logical = count * std::mem::size_of::<WideFixed20>();
+		let bytes = to_bytes(&data);
+		bencher.counter(BytesCount::new(logical)).bench_local(|| {
+			from_bytes::<Vec<WideFixed20>>(black_box(&bytes)).expect("decode")
+		});
+	}
+
+	#[divan::bench(args = SIZES)]
+	fn decode_bincode_fixed(bencher: Bencher, count: usize) {
+		let data = wide_fixed_20(count);
+		let logical = count * std::mem::size_of::<WideFixed20>();
+		let bytes = bincode::encode_to_vec(&data, BINCODE_FIXED).expect("encode");
+		bencher.counter(BytesCount::new(logical)).bench_local(|| {
+			bincode::decode_from_slice::<Vec<WideFixed20>, _>(
+				black_box(&bytes),
+				BINCODE_FIXED,
+			)
+			.expect("decode")
+			.0
+		});
+	}
+
+	#[divan::bench(args = SIZES)]
+	fn decode_bitcode_buf(bencher: Bencher, count: usize) {
+		let data = wide_fixed_20(count);
+		let logical = count * std::mem::size_of::<WideFixed20>();
+		let bytes = bitcode::encode(&data);
+		let mut buf = bitcode::Buffer::new();
+		let _ = buf.decode::<Vec<WideFixed20>>(&bytes).expect("decode");
+		bencher.counter(BytesCount::new(logical)).bench_local(|| {
+			buf.decode::<Vec<WideFixed20>>(black_box(&bytes))
+				.expect("decode")
+		});
+	}
+
+	#[divan::bench(args = SIZES)]
+	fn access_rkyv_validated(bencher: Bencher, count: usize) {
+		let data = wide_fixed_20(count);
+		let logical = count * std::mem::size_of::<WideFixed20>();
+		let bytes = rkyv_to_bytes(&data);
+		bencher.counter(BytesCount::new(logical)).bench_local(|| {
+			black_box(rkyv_access::<Vec<WideFixed20>>(black_box(&bytes)).len())
+		});
+	}
+}
+
+/// 4,096 outer Vecs with tiny inner lengths (0, 1, 2, 4). Exposes per-Vec
+/// columnar framing bloat and per-Vec setup/scratch-allocation overhead.
+#[divan::bench_group(name = "columnar_tiny_nested_vecs")]
+mod columnar_tiny_nested {
+	use super::*;
+
+	const INNER_LENS: [usize; 4] = [0, 1, 2, 4];
+
+	#[divan::bench(args = INNER_LENS)]
+	fn encode_bin_serialize_fresh(bencher: Bencher, inner: usize) {
+		let data = nested_tiny_vecs(4_096, inner);
+		bencher
+			.counter(ItemsCount::new(data.len()))
+			.bench_local(|| to_bytes(black_box(&data)));
+	}
+
+	#[divan::bench(args = INNER_LENS)]
+	fn encode_bin_serialize_reused(bencher: Bencher, inner: usize) {
+		let data = nested_tiny_vecs(4_096, inner);
+		let mut buf = Vec::with_capacity(to_bytes(&data).len());
+		bencher
+			.counter(ItemsCount::new(data.len()))
+			.bench_local(|| {
+				data.serialize_into(&mut buf);
+				black_box(buf.len())
+			});
+	}
+
+	#[divan::bench(args = INNER_LENS)]
+	fn encode_bitcode_buf(bencher: Bencher, inner: usize) {
+		let data = nested_tiny_vecs(4_096, inner);
+		let mut buf = bitcode::Buffer::new();
+		let _ = buf.encode(&data);
+		bencher
+			.counter(ItemsCount::new(data.len()))
+			.bench_local(|| black_box(buf.encode(black_box(&data)).len()));
+	}
+
+	#[divan::bench(args = INNER_LENS)]
+	fn encode_bincode_fixed(bencher: Bencher, inner: usize) {
+		let data = nested_tiny_vecs(4_096, inner);
+		let mut buf = vec![
+			0u8;
+			bincode::encode_to_vec(&data, BINCODE_FIXED)
+				.expect("encode")
+				.len()
+		];
+		bencher
+			.counter(ItemsCount::new(data.len()))
+			.bench_local(|| {
+				black_box(
+					bincode::encode_into_slice(
+						black_box(&data),
+						&mut buf,
+						BINCODE_FIXED,
+					)
+					.expect("encode"),
+				)
+			});
+	}
+
+	#[divan::bench(args = INNER_LENS)]
+	fn decode_bin_serialize(bencher: Bencher, inner: usize) {
+		let bytes = to_bytes(&nested_tiny_vecs(4_096, inner));
+		bencher
+			.counter(ItemsCount::new(4_096usize))
+			.bench_local(|| {
+				from_bytes::<Vec<Vec<TinyRow>>>(black_box(&bytes)).expect("decode")
+			});
+	}
+
+	#[divan::bench(args = INNER_LENS)]
+	fn decode_bitcode_buf(bencher: Bencher, inner: usize) {
+		let bytes = bitcode::encode(&nested_tiny_vecs(4_096, inner));
+		let mut buf = bitcode::Buffer::new();
+		let _ = buf.decode::<Vec<Vec<TinyRow>>>(&bytes).expect("decode");
+		bencher
+			.counter(ItemsCount::new(4_096usize))
+			.bench_local(|| {
+				buf.decode::<Vec<Vec<TinyRow>>>(black_box(&bytes))
+					.expect("decode")
+			});
+	}
+
+	#[divan::bench(args = INNER_LENS)]
+	fn decode_bincode_fixed(bencher: Bencher, inner: usize) {
+		let bytes =
+			bincode::encode_to_vec(&nested_tiny_vecs(4_096, inner), BINCODE_FIXED)
+				.expect("encode");
+		bencher
+			.counter(ItemsCount::new(4_096usize))
+			.bench_local(|| {
+				bincode::decode_from_slice::<Vec<Vec<TinyRow>>, _>(
+					black_box(&bytes),
+					BINCODE_FIXED,
+				)
+				.expect("decode")
+				.0
+			});
+	}
+}
+
+/// Deeply nested `Vec<Vec<Vec<String>>>` (`16 x 8 x 8 = 1,024` leaf strings).
+/// Catches `O(depth * N)` pre-sizing passes or per-level scratch allocations
+/// vs single-pass flattened columnar encoding.
+#[divan::bench_group(name = "columnar_deep_nested_vec3_string")]
+mod columnar_deep_nested {
+	use super::*;
+
+	#[divan::bench]
+	fn encode_bin_serialize_fresh(bencher: Bencher) {
+		let data = deep_nested_strings(16, 8, 8);
+		bencher
+			.counter(ItemsCount::new(1_024usize))
+			.bench_local(|| to_bytes(black_box(&data)));
+	}
+
+	#[divan::bench]
+	fn encode_bin_serialize_reused(bencher: Bencher) {
+		let data = deep_nested_strings(16, 8, 8);
+		let mut buf = Vec::with_capacity(to_bytes(&data).len());
+		bencher
+			.counter(ItemsCount::new(1_024usize))
+			.bench_local(|| {
+				data.serialize_into(&mut buf);
+				black_box(buf.len())
+			});
+	}
+
+	#[divan::bench]
+	fn encode_bitcode_buf(bencher: Bencher) {
+		let data = deep_nested_strings(16, 8, 8);
+		let mut buf = bitcode::Buffer::new();
+		let _ = buf.encode(&data);
+		bencher
+			.counter(ItemsCount::new(1_024usize))
+			.bench_local(|| black_box(buf.encode(black_box(&data)).len()));
+	}
+
+	#[divan::bench]
+	fn encode_bincode_fixed(bencher: Bencher) {
+		let data = deep_nested_strings(16, 8, 8);
+		let mut buf = vec![
+			0u8;
+			bincode::encode_to_vec(&data, BINCODE_FIXED)
+				.expect("encode")
+				.len()
+		];
+		bencher
+			.counter(ItemsCount::new(1_024usize))
+			.bench_local(|| {
+				black_box(
+					bincode::encode_into_slice(
+						black_box(&data),
+						&mut buf,
+						BINCODE_FIXED,
+					)
+					.expect("encode"),
+				)
+			});
+	}
+
+	#[divan::bench]
+	fn decode_bin_serialize(bencher: Bencher) {
+		let bytes = to_bytes(&deep_nested_strings(16, 8, 8));
+		bencher
+			.counter(ItemsCount::new(1_024usize))
+			.bench_local(|| {
+				from_bytes::<Vec<Vec<Vec<String>>>>(black_box(&bytes))
+					.expect("decode")
+			});
+	}
+
+	#[divan::bench]
+	fn decode_bitcode_buf(bencher: Bencher) {
+		let bytes = bitcode::encode(&deep_nested_strings(16, 8, 8));
+		let mut buf = bitcode::Buffer::new();
+		let _ = buf.decode::<Vec<Vec<Vec<String>>>>(&bytes).expect("decode");
+		bencher
+			.counter(ItemsCount::new(1_024usize))
+			.bench_local(|| {
+				buf.decode::<Vec<Vec<Vec<String>>>>(black_box(&bytes))
+					.expect("decode")
+			});
+	}
+
+	#[divan::bench]
+	fn decode_bincode_fixed(bencher: Bencher) {
+		let bytes =
+			bincode::encode_to_vec(&deep_nested_strings(16, 8, 8), BINCODE_FIXED)
+				.expect("encode");
+		bencher
+			.counter(ItemsCount::new(1_024usize))
+			.bench_local(|| {
+				bincode::decode_from_slice::<Vec<Vec<Vec<String>>>, _>(
+					black_box(&bytes),
+					BINCODE_FIXED,
+				)
+				.expect("decode")
+				.0
+			});
+	}
+
+	#[divan::bench]
+	fn access_rkyv_validated(bencher: Bencher) {
+		let bytes = rkyv_to_bytes(&deep_nested_strings(16, 8, 8));
+		bencher
+			.counter(ItemsCount::new(1_024usize))
+			.bench_local(|| {
+				black_box(
+					rkyv_access::<Vec<Vec<Vec<String>>>>(black_box(&bytes)).len(),
+				)
+			});
+	}
+}
+
+// High-entropy randomized `Vec<EventItem>` (4,096 items): stresses branch
+// misprediction and multi-cursor bucket pulling on columnarized enums.
+bench_wire_trap!(
+	columnar_random_enum_stream_4096,
+	Vec<EventItem>,
+	random_event_stream(4_096)
+);
+
+/// Fresh `to_bytes` allocation check on multi-column structs (`SparseRecord`
+/// and `WideStruct`). `divan::AllocProfiler` immediately exposes if columnar
+/// encode leaks `K` temporary scratch `Vec`s per call.
+#[divan::bench_group(name = "columnar_fresh_encode_alloc_check")]
+mod columnar_fresh_alloc_check {
+	use super::*;
+
+	#[divan::bench]
+	fn sparse_4096_bin_serialize_fresh(bencher: Bencher) {
+		let data = sparse_records(4_096);
+		bencher
+			.counter(ItemsCount::new(data.len()))
+			.bench_local(|| to_bytes(black_box(&data)));
+	}
+
+	#[divan::bench]
+	fn sparse_4096_bitcode_fresh(bencher: Bencher) {
+		let data = sparse_records(4_096);
+		bencher
+			.counter(ItemsCount::new(data.len()))
+			.bench_local(|| bitcode::encode(black_box(&data)));
+	}
+
+	#[divan::bench]
+	fn sparse_4096_bincode_fixed_fresh(bencher: Bencher) {
+		let data = sparse_records(4_096);
+		bencher
+			.counter(ItemsCount::new(data.len()))
+			.bench_local(|| {
+				bincode::encode_to_vec(black_box(&data), BINCODE_FIXED)
+					.expect("encode")
+			});
+	}
+
+	#[divan::bench]
+	fn wide_512_bin_serialize_fresh(bencher: Bencher) {
+		let data = wide_structs(512);
+		bencher
+			.counter(ItemsCount::new(data.len()))
+			.bench_local(|| to_bytes(black_box(&data)));
+	}
+
+	#[divan::bench]
+	fn wide_512_bitcode_fresh(bencher: Bencher) {
+		let data = wide_structs(512);
+		bencher
+			.counter(ItemsCount::new(data.len()))
+			.bench_local(|| bitcode::encode(black_box(&data)));
+	}
+
+	#[divan::bench]
+	fn wide_512_bincode_fixed_fresh(bencher: Bencher) {
+		let data = wide_structs(512);
+		bencher
+			.counter(ItemsCount::new(data.len()))
+			.bench_local(|| {
+				bincode::encode_to_vec(black_box(&data), BINCODE_FIXED)
+					.expect("encode")
+			});
+	}
+
+	#[divan::bench]
+	fn wide_512_rkyv_fresh(bencher: Bencher) {
+		let data = wide_structs(512);
+		bencher
+			.counter(ItemsCount::new(data.len()))
+			.bench_local(|| rkyv_to_bytes(black_box(&data)));
 	}
 }

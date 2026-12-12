@@ -711,6 +711,76 @@ pub struct SingleStringRow {
 	pub text: String,
 }
 
+/// 20-field fixed-width POD struct (112 bytes, zero padding) to stress
+/// AoS<->SoA transpose, cache/TLB stream limits, and multi-pass DRAM reads.
+#[repr(C)]
+#[derive(
+	Debug,
+	Clone,
+	Copy,
+	PartialEq,
+	BinSerialize,
+	bincode::Encode,
+	bincode::Decode,
+	bitcode::Encode,
+	bitcode::Decode,
+	Serialize,
+	Deserialize,
+	rkyv::Archive,
+	rkyv::Serialize,
+	rkyv::Deserialize,
+	zerocopy::IntoBytes,
+	zerocopy::FromBytes,
+	zerocopy::Immutable,
+	zerocopy::KnownLayout,
+)]
+#[bin_serialize(fixed)]
+pub struct WideFixed20 {
+	pub u0: u64,
+	pub u1: u64,
+	pub u2: u64,
+	pub u3: u64,
+	pub u4: u64,
+	pub u5: u64,
+	pub u6: u64,
+	pub u7: u64,
+	pub i0: u32,
+	pub i1: u32,
+	pub i2: u32,
+	pub i3: u32,
+	pub i4: u32,
+	pub i5: u32,
+	pub f0: f32,
+	pub f1: f32,
+	pub f2: f32,
+	pub f3: f32,
+	pub f4: f32,
+	pub f5: f32,
+}
+
+/// Small mixed struct for testing framing overhead of tiny nested `Vec<Vec<T>>`.
+#[derive(
+	Debug,
+	Clone,
+	PartialEq,
+	BinSerialize,
+	bincode::Encode,
+	bincode::Decode,
+	bitcode::Encode,
+	bitcode::Decode,
+	Serialize,
+	Deserialize,
+	rkyv::Archive,
+	rkyv::Serialize,
+	rkyv::Deserialize,
+)]
+pub struct TinyRow {
+	pub id: u32,
+	pub tag: u16,
+	pub active: bool,
+	pub label: String,
+}
+
 // ---------------------------------------------------------------------------
 // Macro-dataset schemas
 // ---------------------------------------------------------------------------
@@ -1071,28 +1141,118 @@ pub fn late_tail_message() -> LateTailMessage {
 }
 
 pub fn wide_struct() -> WideStruct {
+	wide_struct_at(0)
+}
+
+pub fn wide_struct_at(index: u64) -> WideStruct {
 	WideStruct {
-		f0: 101,
-		f1: 202,
-		f2: 303,
-		f3: 404,
-		f4: 3.141_592_65,
-		f5: 2.718_28,
-		f6: 606,
-		f7: 7,
-		f8: true,
+		f0: 101 + index,
+		f1: 202 + index,
+		f2: 303 + index as u32,
+		f3: 404 + index as u32,
+		f4: 3.141_592_65 + index as f64,
+		f5: 2.718_28 + index as f32,
+		f6: (606 + index) as u16,
+		f7: (7 + index) as u8,
+		f8: index % 2 == 0,
 		f9: [true, false, true, true, false, false, true, false],
-		s0: String::from("service-gateway-eu-central-1"),
-		s1: String::from("request-id-7f9a8b2c-4d3e-11ef-8a9b-0242ac120002"),
+		s0: format!("service-gateway-eu-central-{}", index % 8),
+		s1: format!("request-id-{index:08}-4d3e-11ef-8a9b"),
 		s2: String::from("tenant-enterprise-tier"),
-		v0: (0..256).collect(),
-		v1: (0..512).map(|v| (v * 3) as u16).collect(),
-		v2: (0..1024).map(|v| (v & 0xff) as u8).collect(),
-		opt0: Some(9_001),
-		opt1: Some(String::from("optional-annotation")),
-		tail_a: String::from("tail-alpha-marker"),
-		tail_b: String::from("tail-beta-marker"),
+		v0: (0..32).map(|v| v + index as u32).collect(),
+		v1: (0..64)
+			.map(|v| ((v * 3) as u16).wrapping_add(index as u16))
+			.collect(),
+		v2: (0..128)
+			.map(|v| ((v + index as usize) & 0xff) as u8)
+			.collect(),
+		opt0: (index % 2 == 0).then_some(9_001 + index),
+		opt1: (index % 4 == 0).then(|| format!("optional-annotation-{index}")),
+		tail_a: format!("tail-alpha-marker-{index}"),
+		tail_b: format!("tail-beta-marker-{index}"),
 	}
+}
+
+pub fn wide_structs(count: usize) -> Vec<WideStruct> {
+	(0..count as u64).map(wide_struct_at).collect()
+}
+
+pub fn wide_fixed_20(count: usize) -> Vec<WideFixed20> {
+	let mut rng = SplitMix64::new(0x20f1_ced0);
+	(0..count)
+		.map(|_| WideFixed20 {
+			u0: rng.next_u64(),
+			u1: rng.next_u64(),
+			u2: rng.next_u64(),
+			u3: rng.next_u64(),
+			u4: rng.next_u64(),
+			u5: rng.next_u64(),
+			u6: rng.next_u64(),
+			u7: rng.next_u64(),
+			i0: rng.next_u32(),
+			i1: rng.next_u32(),
+			i2: rng.next_u32(),
+			i3: rng.next_u32(),
+			i4: rng.next_u32(),
+			i5: rng.next_u32(),
+			f0: rng.next_f32(),
+			f1: rng.next_f32(),
+			f2: rng.next_f32(),
+			f3: rng.next_f32(),
+			f4: rng.next_f32(),
+			f5: rng.next_f32(),
+		})
+		.collect()
+}
+
+pub fn nested_tiny_vecs(outer: usize, inner: usize) -> Vec<Vec<TinyRow>> {
+	(0..outer as u32)
+		.map(|o| {
+			(0..inner as u32)
+				.map(|i| TinyRow {
+					id: o * 16 + i,
+					tag: ((o + i) % 32) as u16,
+					active: (o + i) % 2 == 0,
+					label: format!("k{i}"),
+				})
+				.collect()
+		})
+		.collect()
+}
+
+pub fn deep_nested_strings(d0: usize, d1: usize, d2: usize) -> Vec<Vec<Vec<String>>> {
+	let mut rng = SplitMix64::new(0xdee9_5712);
+	(0..d0)
+		.map(|_| {
+			(0..d1)
+				.map(|_| (0..d2).map(|_| rng.next_ascii_string(14)).collect())
+				.collect()
+		})
+		.collect()
+}
+
+pub fn random_event_stream(count: usize) -> Vec<EventItem> {
+	let mut rng = SplitMix64::new(0xe7e0_7571);
+	(0..count as u32)
+		.map(|i| match rng.next_u64() % 5 {
+			0 => EventItem::Heartbeat(i),
+			1 => EventItem::Move {
+				entity: i,
+				x: rng.next_f32(),
+				y: rng.next_f32(),
+			},
+			2 => EventItem::Damage {
+				src: i,
+				dst: i + 1,
+				amount: (rng.next_u32() % 500) as u16,
+			},
+			3 => EventItem::Chat {
+				sender: i,
+				text: rng.next_ascii_string(12),
+			},
+			_ => EventItem::Disconnect,
+		})
+		.collect()
 }
 
 pub fn owned_log_frame() -> OwnedLogFrame {

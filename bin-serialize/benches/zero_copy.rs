@@ -609,3 +609,96 @@ mod borrowed_decode {
 		});
 	}
 }
+
+// ---------------------------------------------------------------------------
+// 1g. Column projection (pro-columnar) vs single-row random access
+//     (anti-columnar) on `Vec<WideStruct>` (1,024 rows x 20 fields)
+// ---------------------------------------------------------------------------
+
+#[divan::bench_group(name = "column_scan_vs_row_index_wide_1024")]
+mod column_scan_vs_row_index {
+	use super::*;
+
+	/// Baseline: summing `row.f0` across all 1,024 rows requires full decode
+	/// today in `bin-serialize`; with columnar `Vec<T>`, a direct column scan
+	/// touches only 8 KiB contiguously.
+	#[divan::bench]
+	fn sum_f0_bin_serialize_full_decode(bencher: Bencher) {
+		let bytes = to_bytes(&wide_structs(1_024));
+		bencher.bench_local(|| {
+			from_bytes::<Vec<WideStruct>>(black_box(&bytes))
+				.expect("decode")
+				.iter()
+				.map(|row| row.f0)
+				.sum::<u64>()
+		});
+	}
+
+	#[divan::bench]
+	fn sum_f0_rkyv_unchecked_aos_scan(bencher: Bencher) {
+		let bytes = rkyv_to_bytes(&wide_structs(1_024));
+		bencher.bench_local(|| {
+			common::rkyv_access_unchecked::<Vec<WideStruct>>(black_box(&bytes))
+				.iter()
+				.map(|row| row.f0.to_native())
+				.sum::<u64>()
+		});
+	}
+
+	#[divan::bench]
+	fn sum_f0_rkyv_validated_aos_scan(bencher: Bencher) {
+		let bytes = rkyv_to_bytes(&wide_structs(1_024));
+		bencher.bench_local(|| {
+			rkyv_access::<Vec<WideStruct>>(black_box(&bytes))
+				.iter()
+				.map(|row| row.f0.to_native())
+				.sum::<u64>()
+		});
+	}
+
+	#[divan::bench]
+	fn sum_f0_bitcode_full_decode_buf(bencher: Bencher) {
+		let bytes = bitcode::encode(&wide_structs(1_024));
+		let mut buf = bitcode::Buffer::new();
+		let _ = buf.decode::<Vec<WideStruct>>(&bytes).expect("decode");
+		bencher.bench_local(|| {
+			buf.decode::<Vec<WideStruct>>(black_box(&bytes))
+				.expect("decode")
+				.iter()
+				.map(|row| row.f0)
+				.sum::<u64>()
+		});
+	}
+
+	/// Single-row random access (index 512 of 1,024) on a 20-field struct:
+	/// row-oriented `rkyv` hits 1 contiguous struct, while columnar scatters
+	/// across 20 distant columns.
+	#[divan::bench]
+	fn row_512_bin_serialize_vec_element(bencher: Bencher) {
+		let bytes = to_bytes(&wide_structs(1_024));
+		bencher.bench_local(|| {
+			deserialize_vec_element::<WideStruct>(black_box(&bytes), 512)
+				.expect("elem")
+		});
+	}
+
+	#[divan::bench]
+	fn row_512_rkyv_unchecked(bencher: Bencher) {
+		let bytes = rkyv_to_bytes(&wide_structs(1_024));
+		bencher.bench_local(|| {
+			let row =
+				&common::rkyv_access_unchecked::<Vec<WideStruct>>(black_box(&bytes))
+					[512];
+			black_box((row.f0.to_native(), row.tail_b.as_str().len()))
+		});
+	}
+
+	#[divan::bench]
+	fn row_512_rkyv_validated(bencher: Bencher) {
+		let bytes = rkyv_to_bytes(&wide_structs(1_024));
+		bencher.bench_local(|| {
+			let row = &rkyv_access::<Vec<WideStruct>>(black_box(&bytes))[512];
+			black_box((row.f0.to_native(), row.tail_b.as_str().len()))
+		});
+	}
+}
