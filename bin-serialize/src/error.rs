@@ -113,6 +113,8 @@ pub enum BinReflectError {
 	InvalidField { index: usize },
 	/// Attempted to access an enum variant index that is not currently active.
 	InactiveVariant { index: usize },
+	/// Serializing a reflected field failed.
+	Serialize(BinError),
 	/// Deserializing replacement field bytes failed.
 	Deserialize(BinError),
 }
@@ -132,6 +134,9 @@ impl fmt::Display for BinReflectError {
 			Self::InactiveVariant { index } => {
 				write!(f, "reflected enum variant {index} is not active")
 			}
+			Self::Serialize(_) => {
+				write!(f, "failed to serialize reflected field")
+			}
 			Self::Deserialize(_) => {
 				write!(f, "failed to deserialize reflected field")
 			}
@@ -143,7 +148,7 @@ impl Error for BinReflectError {
 	fn source(&self) -> Option<&(dyn Error + 'static)> {
 		match self {
 			Self::InvalidField { .. } | Self::InactiveVariant { .. } => None,
-			Self::Deserialize(error) => Some(error),
+			Self::Serialize(error) | Self::Deserialize(error) => Some(error),
 		}
 	}
 }

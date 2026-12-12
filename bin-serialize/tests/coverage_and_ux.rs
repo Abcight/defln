@@ -23,9 +23,9 @@ fn assert_roundtrip_with_len<T>(value: &T) -> Vec<u8>
 where
 	T: BinSerialize<DeserTarget = T> + PartialEq + std::fmt::Debug,
 {
-	let bytes = value.to_bytes();
-	assert_eq!(bytes, to_bytes(value));
-	assert_eq!(value.serialized_len(), bytes.len());
+	let bytes = value.to_bytes().expect("to_bytes");
+	assert_eq!(to_bytes(value), Ok(bytes.clone()));
+	assert_eq!(value.serialized_len(), Ok(bytes.len()));
 	assert_eq!(T::serialized_len_at(&bytes, 0), Ok(bytes.len()));
 
 	// Check serialized_len_at at a non-zero offset with prefix and suffix padding.
@@ -128,9 +128,9 @@ fn unit_and_phantom_data_coverage() {
 	);
 
 	let marker = PhantomData::<NotSerializable>;
-	let marker_bytes = marker.to_bytes();
+	let marker_bytes = marker.to_bytes().unwrap();
 	assert!(marker_bytes.is_empty());
-	assert_eq!(marker.serialized_len(), 0);
+	assert_eq!(marker.serialized_len(), Ok(0));
 	assert_eq!(
 		PhantomData::<NotSerializable>::serialized_len_at(&[], 0),
 		Ok(0)
@@ -271,14 +271,14 @@ fn smart_pointers_slices_str_and_wire_equivalence() {
 
 	let rc_val = Rc::new(String::from("shared"));
 	assert_roundtrip_with_len(&rc_val);
-	assert_eq!(rc_val.to_bytes(), "shared".to_bytes());
+	assert_eq!(rc_val.to_bytes().unwrap(), "shared".to_bytes().unwrap());
 
 	// Smart pointer str variants match `String`/`str` wire format exactly.
 	let s = String::from("hello world");
 	let box_str: Box<str> = s.clone().into_boxed_str();
 	let arc_str: Arc<str> = Arc::from(s.as_str());
 	let rc_str: Rc<str> = Rc::from(s.as_str());
-	let expected_str_bytes = s.to_bytes();
+	let expected_str_bytes = s.to_bytes().unwrap();
 
 	assert_eq!(assert_roundtrip_with_len(&box_str), expected_str_bytes);
 	assert_eq!(assert_roundtrip_with_len(&arc_str), expected_str_bytes);
@@ -290,7 +290,7 @@ fn smart_pointers_slices_str_and_wire_equivalence() {
 	let box_u8: Box<[u8]> = raw_bytes.clone().into_boxed_slice();
 	let arc_u8: Arc<[u8]> = Arc::from(raw_bytes.as_slice());
 	let rc_u8: Rc<[u8]> = Rc::from(raw_bytes.as_slice());
-	let expected_u8_bytes = raw_bytes.to_bytes();
+	let expected_u8_bytes = raw_bytes.to_bytes().unwrap();
 	assert_eq!(assert_roundtrip_with_len(&box_u8), expected_u8_bytes);
 	assert_eq!(assert_roundtrip_with_len(&arc_u8), expected_u8_bytes);
 	assert_eq!(assert_roundtrip_with_len(&rc_u8), expected_u8_bytes);
@@ -299,7 +299,7 @@ fn smart_pointers_slices_str_and_wire_equivalence() {
 	let box_strings: Box<[String]> = strings.clone().into_boxed_slice();
 	let arc_strings: Arc<[String]> = Arc::from(strings.as_slice());
 	let rc_strings: Rc<[String]> = Rc::from(strings.as_slice());
-	let expected_strings_bytes = strings.to_bytes();
+	let expected_strings_bytes = strings.to_bytes().unwrap();
 	assert_eq!(
 		assert_roundtrip_with_len(&box_strings),
 		expected_strings_bytes
@@ -319,9 +319,9 @@ fn cow_borrowed_local_lifetimes_and_wire_equivalence() {
 	// Non-'static borrowed str
 	let local_string = String::from("ephemeral-str");
 	let cow_str: Cow<'_, str> = Cow::Borrowed(local_string.as_str());
-	let bytes = cow_str.to_bytes();
-	assert_eq!(bytes, local_string.to_bytes());
-	assert_eq!(cow_str.serialized_len(), bytes.len());
+	let bytes = cow_str.to_bytes().unwrap();
+	assert_eq!(local_string.to_bytes(), Ok(bytes.clone()));
+	assert_eq!(cow_str.serialized_len(), Ok(bytes.len()));
 	assert_eq!(Cow::<str>::serialized_len_at(&bytes, 0), Ok(bytes.len()));
 	let decoded: Cow<'static, str> = from_bytes::<Cow<'_, str>>(&bytes).unwrap();
 	assert_eq!(decoded, Cow::Owned::<str>(local_string.clone()));
@@ -329,9 +329,9 @@ fn cow_borrowed_local_lifetimes_and_wire_equivalence() {
 	// Non-'static borrowed &[u8]
 	let local_bytes = vec![10u8, 20, 30, 40];
 	let cow_u8: Cow<'_, [u8]> = Cow::Borrowed(local_bytes.as_slice());
-	let encoded_u8 = cow_u8.to_bytes();
-	assert_eq!(encoded_u8, local_bytes.to_bytes());
-	assert_eq!(cow_u8.serialized_len(), encoded_u8.len());
+	let encoded_u8 = cow_u8.to_bytes().unwrap();
+	assert_eq!(local_bytes.to_bytes(), Ok(encoded_u8.clone()));
+	assert_eq!(cow_u8.serialized_len(), Ok(encoded_u8.len()));
 	assert_eq!(
 		Cow::<[u8]>::serialized_len_at(&encoded_u8, 0),
 		Ok(encoded_u8.len())
@@ -343,8 +343,8 @@ fn cow_borrowed_local_lifetimes_and_wire_equivalence() {
 	// Non-'static borrowed &[String] (uses StringCollectionAlgorithm)
 	let local_strings = vec![String::from("one"), String::from("two")];
 	let cow_strings: Cow<'_, [String]> = Cow::Borrowed(local_strings.as_slice());
-	let encoded_strings = cow_strings.to_bytes();
-	assert_eq!(encoded_strings, local_strings.to_bytes());
+	let encoded_strings = cow_strings.to_bytes().unwrap();
+	assert_eq!(local_strings.to_bytes(), Ok(encoded_strings.clone()));
 	let decoded_strings: Cow<'static, [String]> =
 		from_bytes::<Cow<'_, [String]>>(&encoded_strings).unwrap();
 	assert_eq!(decoded_strings.as_ref(), local_strings.as_slice());
@@ -410,8 +410,8 @@ fn duration_and_networking_types() {
 	// Reject nanos >= 1_000_000_000 in both deserialize and decode_region.
 	for bad_nanos in [1_000_000_000u32, u32::MAX] {
 		let mut raw = Vec::new();
-		42u64.serialize(&mut raw);
-		bad_nanos.serialize(&mut raw);
+		42u64.serialize(&mut raw).unwrap();
+		bad_nanos.serialize(&mut raw).unwrap();
 		assert_eq!(
 			from_bytes::<Duration>(&raw),
 			Err(BinError::InvalidValue {
@@ -580,10 +580,10 @@ impl BinSerialize for ManualFrame {
 	type SequenceAlgorithm = ScanningSequenceAlgorithm;
 	const FIXED_WIDTH: Option<usize> = None;
 
-	fn serialize(&self, buffer: &mut Vec<u8>) {
-		self.magic.serialize(buffer);
-		self.tag.serialize(buffer);
-		self.payload.serialize(buffer);
+	fn serialize(&self, buffer: &mut Vec<u8>) -> BinResult<()> {
+		self.magic.serialize(buffer)?;
+		self.tag.serialize(buffer)?;
+		self.payload.serialize(buffer)
 	}
 
 	fn deserialize(reader: &mut BinReader<'_>) -> BinResult<Self> {
@@ -612,8 +612,8 @@ fn ux_helpers_to_bytes_prefix_and_reader_read() {
 	};
 
 	let mut reusable = vec![0xFF; 32];
-	frame.serialize_into(&mut reusable);
-	assert_eq!(reusable, frame.to_bytes());
+	frame.serialize_into(&mut reusable).unwrap();
+	assert_eq!(frame.to_bytes(), Ok(reusable.clone()));
 	assert_eq!(from_bytes::<ManualFrame>(&reusable), Ok(frame));
 
 	// Stream multiple concatenated values and decode via from_bytes_prefix.
@@ -621,9 +621,9 @@ fn ux_helpers_to_bytes_prefix_and_reader_read() {
 	let a = 12345u64;
 	let b = String::from("middle");
 	let c = Duration::from_millis(500);
-	a.serialize(&mut stream);
-	b.serialize(&mut stream);
-	c.serialize(&mut stream);
+	a.serialize(&mut stream).unwrap();
+	b.serialize(&mut stream).unwrap();
+	c.serialize(&mut stream).unwrap();
 
 	let (da, used_a) = from_bytes_prefix::<u64>(&stream).unwrap();
 	assert_eq!(da, a);
@@ -743,15 +743,15 @@ fn std_containers_primitives_and_edge_cases() {
 		f64::MIN,
 		f64::MAX,
 	] {
-		let bytes = f.to_bytes();
+		let bytes = f.to_bytes().unwrap();
 		let decoded = from_bytes::<f64>(&bytes).unwrap();
 		assert_eq!(decoded.to_bits(), f.to_bits());
 	}
-	let nan_bytes = f64::NAN.to_bytes();
+	let nan_bytes = f64::NAN.to_bytes().unwrap();
 	assert!(from_bytes::<f64>(&nan_bytes).unwrap().is_nan());
 
 	// Invalid Unicode scalar surrogate.
-	let surrogate = 0xD800u32.to_bytes();
+	let surrogate = 0xD800u32.to_bytes().unwrap();
 	assert_eq!(
 		from_bytes::<char>(&surrogate),
 		Err(BinError::InvalidChar(0xD800))
@@ -793,7 +793,7 @@ fn std_containers_primitives_and_edge_cases() {
 	]));
 
 	// Truncated container errors.
-	let map_bytes = BTreeMap::from([(1u32, 2u32)]).to_bytes();
+	let map_bytes = BTreeMap::from([(1u32, 2u32)]).to_bytes().unwrap();
 	assert!(
 		from_bytes::<BTreeMap<u32, u32>>(&map_bytes[..map_bytes.len() - 1]).is_err()
 	);
@@ -862,7 +862,7 @@ fn string_collection_multibyte_lengths_and_element_access() {
 fn deserialize_vec_element_across_all_sequence_algorithms() {
 	// ByteSequenceAlgorithm
 	let b_vec = vec![10u8, 20, 30, 40];
-	let b_bytes = b_vec.to_bytes();
+	let b_bytes = b_vec.to_bytes().unwrap();
 	assert_eq!(
 		<ByteSequenceAlgorithm as BinarySequenceAlgorithm<u8>>::deserialize_element(
 			&b_bytes, 0, 2
@@ -876,7 +876,7 @@ fn deserialize_vec_element_across_all_sequence_algorithms() {
 
 	// FixedSequenceAlgorithm
 	let f_vec = vec![100u32, 200, 300];
-	let f_bytes = f_vec.to_bytes();
+	let f_bytes = f_vec.to_bytes().unwrap();
 	assert_eq!(
 		<FixedSequenceAlgorithm as BinarySequenceAlgorithm<u32>>::deserialize_element(
 			&f_bytes, 0, 1
@@ -888,23 +888,80 @@ fn deserialize_vec_element_across_all_sequence_algorithms() {
 		Err(BinError::IndexOutOfBounds { index: 3, len: 3 })
 	);
 
-	// ScanningSequenceAlgorithm
+	// ScanningSequenceAlgorithm (explicitly encoded with ScanningSequenceAlgorithm)
 	let s_vec = vec![None, Some(42u32), Some(99)];
-	let s_bytes = s_vec.to_bytes();
+	let mut scan_bytes = Vec::new();
+	<ScanningSequenceAlgorithm as BinarySequenceAlgorithm<Option<u32>>>::serialize(
+		&s_vec,
+		&mut scan_bytes,
+	)
+	.unwrap();
 	assert_eq!(
 		<ScanningSequenceAlgorithm as BinarySequenceAlgorithm<Option<u32>>>::deserialize_element(
-			&s_bytes, 0, 2
+			&scan_bytes, 0, 2
 		),
 		Ok(Some(99))
 	);
+
+	// ColumnarOptionAlgorithm (default Vec<Option<T>> layout)
+	let opt_bytes = s_vec.to_bytes().unwrap();
 	assert_eq!(
-		deserialize_vec_element::<Option<u32>>(&s_bytes, 3),
+		deserialize_vec_element::<Option<u32>>(&opt_bytes, 0),
+		Ok(None)
+	);
+	assert_eq!(
+		deserialize_vec_element::<Option<u32>>(&opt_bytes, 2),
+		Ok(Some(99))
+	);
+	assert_eq!(
+		deserialize_vec_element::<Option<u32>>(&opt_bytes, 3),
 		Err(BinError::IndexOutOfBounds { index: 3, len: 3 })
+	);
+
+	// PackedBoolSequenceAlgorithm (default Vec<bool> layout)
+	let bool_vec = vec![true, false, true, true, false, false, true, false, true];
+	let bool_bytes = bool_vec.to_bytes().unwrap();
+	assert_eq!(bool_bytes.len(), 1 + 2);
+	assert_eq!(deserialize_vec_element::<bool>(&bool_bytes, 0), Ok(true));
+	assert_eq!(deserialize_vec_element::<bool>(&bool_bytes, 1), Ok(false));
+	assert_eq!(deserialize_vec_element::<bool>(&bool_bytes, 8), Ok(true));
+	assert_eq!(
+		deserialize_vec_element::<bool>(&bool_bytes, 9),
+		Err(BinError::IndexOutOfBounds { index: 9, len: 9 })
+	);
+
+	// ColumnarResultAlgorithm
+	let res_vec: Vec<Result<u32, String>> = vec![
+		Ok(10),
+		Err(String::from("bad")),
+		Ok(20),
+		Err(String::from("worse")),
+	];
+	let res_bytes = assert_roundtrip_with_len(&res_vec);
+	assert_eq!(
+		deserialize_vec_element::<Result<u32, String>>(&res_bytes, 1),
+		Ok(Err(String::from("bad")))
+	);
+	assert_eq!(
+		deserialize_vec_element::<Result<u32, String>>(&res_bytes, 2),
+		Ok(Ok(20))
+	);
+
+	// ColumnarVecAlgorithm (Vec<Vec<T>>)
+	let nested_u8 = vec![vec![1u8, 2], Vec::new(), vec![3, 4, 5]];
+	let nested_u8_bytes = assert_roundtrip_with_len(&nested_u8);
+	assert_eq!(
+		deserialize_vec_element::<Vec<u8>>(&nested_u8_bytes, 2),
+		Ok(vec![3u8, 4, 5])
+	);
+	assert_eq!(
+		deserialize_vec_element::<Vec<u8>>(&nested_u8_bytes, 1),
+		Ok(Vec::new())
 	);
 
 	// StringCollectionAlgorithm
 	let str_vec = vec![String::from("zero"), String::from("one")];
-	let str_bytes = str_vec.to_bytes();
+	let str_bytes = str_vec.to_bytes().unwrap();
 	assert_eq!(
 		<StringCollectionAlgorithm as BinarySequenceAlgorithm<String>>::deserialize_element(
 			&str_bytes, 0, 1
@@ -957,7 +1014,7 @@ fn spawn_deserialize_range_happy_path_and_try_take() {
 		String::from("beta"),
 		String::from("gamma"),
 	];
-	let encoded = payload.to_bytes();
+	let encoded = payload.to_bytes().unwrap();
 	let mut framed = vec![0xAA; 5];
 	framed.extend_from_slice(&encoded);
 	framed.extend_from_slice(&[0xBB; 3]);
@@ -1011,7 +1068,7 @@ fn reflect_tuple_unit_and_error_paths() {
 	let mut buf = Vec::new();
 	tuple.get_field(1, &mut buf).unwrap();
 	assert_eq!(from_bytes::<String>(&buf), Ok(String::from("seven")));
-	tuple.set_field(0, &99u32.to_bytes()).unwrap();
+	tuple.set_field(0, &99u32.to_bytes().unwrap()).unwrap();
 	assert_eq!(tuple.0, 99);
 	assert_eq!(
 		tuple.get_field(2, &mut buf),
@@ -1044,7 +1101,7 @@ fn reflect_tuple_unit_and_error_paths() {
 		e.get_field(1, &mut buf),
 		Err(BinReflectError::InactiveVariant { index: 1 })
 	);
-	e.set_field(1, &42u32.to_bytes()).unwrap();
+	e.set_field(1, &42u32.to_bytes().unwrap()).unwrap();
 	assert_eq!(e, EnumReflected::Value(42));
 	assert_eq!(e.active_variant(), Some(1));
 }
@@ -1116,12 +1173,12 @@ fn deserialize_par_propagates_through_all_std_containers() {
 		type SequenceAlgorithm = ScanningSequenceAlgorithm;
 		const FIXED_WIDTH: Option<usize> = None;
 
-		fn serialize(&self, buffer: &mut Vec<u8>) {
-			self.0.serialize(buffer);
+		fn serialize(&self, buffer: &mut Vec<u8>) -> BinResult<()> {
+			self.0.serialize(buffer)
 		}
 
-		fn serialized_len(&self) -> usize {
-			4
+		fn serialized_len(&self) -> BinResult<usize> {
+			Ok(4)
 		}
 
 		fn serialized_len_at(bytes: &[u8], offset: usize) -> BinResult<usize> {
@@ -1148,8 +1205,8 @@ fn deserialize_par_propagates_through_all_std_containers() {
 		type SequenceAlgorithm = FixedSequenceAlgorithm;
 		const FIXED_WIDTH: Option<usize> = Some(4);
 
-		fn serialize(&self, buffer: &mut Vec<u8>) {
-			self.0.serialize(buffer);
+		fn serialize(&self, buffer: &mut Vec<u8>) -> BinResult<()> {
+			self.0.serialize(buffer)
 		}
 
 		fn deserialize(reader: &mut BinReader<'_>) -> BinResult<Self> {
@@ -1182,50 +1239,71 @@ fn deserialize_par_propagates_through_all_std_containers() {
 
 	check(1, &|| {
 		let v = Some(TrackedPar(1));
-		assert_eq!(from_bytes_par::<Option<TrackedPar>>(&to_bytes(&v)), Ok(v));
+		assert_eq!(
+			from_bytes_par::<Option<TrackedPar>>(&to_bytes(&v).unwrap()),
+			Ok(v)
+		);
 	});
 	check(1, &|| {
 		let v: Result<TrackedPar, TrackedPar> = Ok(TrackedPar(2));
 		assert_eq!(
-			from_bytes_par::<Result<TrackedPar, TrackedPar>>(&to_bytes(&v)),
+			from_bytes_par::<Result<TrackedPar, TrackedPar>>(&to_bytes(&v).unwrap()),
 			Ok(v)
 		);
 	});
 	check(1, &|| {
 		let v: Result<TrackedPar, TrackedPar> = Err(TrackedPar(3));
 		assert_eq!(
-			from_bytes_par::<Result<TrackedPar, TrackedPar>>(&to_bytes(&v)),
+			from_bytes_par::<Result<TrackedPar, TrackedPar>>(&to_bytes(&v).unwrap()),
 			Ok(v)
 		);
 	});
 	check(1, &|| {
 		let v = Box::new(TrackedPar(4));
-		assert_eq!(from_bytes_par::<Box<TrackedPar>>(&to_bytes(&v)), Ok(v));
+		assert_eq!(
+			from_bytes_par::<Box<TrackedPar>>(&to_bytes(&v).unwrap()),
+			Ok(v)
+		);
 	});
 	check(1, &|| {
 		let v = Arc::new(TrackedPar(5));
-		assert_eq!(from_bytes_par::<Arc<TrackedPar>>(&to_bytes(&v)), Ok(v));
+		assert_eq!(
+			from_bytes_par::<Arc<TrackedPar>>(&to_bytes(&v).unwrap()),
+			Ok(v)
+		);
 	});
 	check(1, &|| {
 		let v = Rc::new(TrackedPar(6));
-		assert_eq!(from_bytes_par::<Rc<TrackedPar>>(&to_bytes(&v)), Ok(v));
+		assert_eq!(
+			from_bytes_par::<Rc<TrackedPar>>(&to_bytes(&v).unwrap()),
+			Ok(v)
+		);
 	});
 	check(2, &|| {
 		let v = vec![TrackedPar(7), TrackedPar(8)];
-		assert_eq!(from_bytes_par::<Vec<TrackedPar>>(&to_bytes(&v)), Ok(v));
+		assert_eq!(
+			from_bytes_par::<Vec<TrackedPar>>(&to_bytes(&v).unwrap()),
+			Ok(v)
+		);
 	});
 	check(2, &|| {
 		let v = vec![TrackedFixedPar(9), TrackedFixedPar(10)];
-		assert_eq!(from_bytes_par::<Vec<TrackedFixedPar>>(&to_bytes(&v)), Ok(v));
+		assert_eq!(
+			from_bytes_par::<Vec<TrackedFixedPar>>(&to_bytes(&v).unwrap()),
+			Ok(v)
+		);
 	});
 	check(2, &|| {
 		let v = [TrackedPar(11), TrackedPar(12)];
-		assert_eq!(from_bytes_par::<[TrackedPar; 2]>(&to_bytes(&v)), Ok(v));
+		assert_eq!(
+			from_bytes_par::<[TrackedPar; 2]>(&to_bytes(&v).unwrap()),
+			Ok(v)
+		);
 	});
 	check(2, &|| {
 		let v = vec![[TrackedFixedPar(13), TrackedFixedPar(14)]];
 		assert_eq!(
-			from_bytes_par::<Vec<[TrackedFixedPar; 2]>>(&to_bytes(&v)),
+			from_bytes_par::<Vec<[TrackedFixedPar; 2]>>(&to_bytes(&v).unwrap()),
 			Ok(v)
 		);
 	});
@@ -1233,31 +1311,43 @@ fn deserialize_par_propagates_through_all_std_containers() {
 		let v: Cow<'static, [TrackedPar]> =
 			Cow::Owned(vec![TrackedPar(15), TrackedPar(16)]);
 		assert_eq!(
-			from_bytes_par::<Cow<'static, [TrackedPar]>>(&to_bytes(&v)),
+			from_bytes_par::<Cow<'static, [TrackedPar]>>(&to_bytes(&v).unwrap()),
 			Ok(v)
 		);
 	});
 	check(2, &|| {
 		let v: Box<[TrackedPar]> =
 			vec![TrackedPar(17), TrackedPar(18)].into_boxed_slice();
-		assert_eq!(from_bytes_par::<Box<[TrackedPar]>>(&to_bytes(&v)), Ok(v));
+		assert_eq!(
+			from_bytes_par::<Box<[TrackedPar]>>(&to_bytes(&v).unwrap()),
+			Ok(v)
+		);
 	});
 	check(2, &|| {
 		let v: Arc<[TrackedPar]> = Arc::from(vec![TrackedPar(19), TrackedPar(20)]);
-		assert_eq!(from_bytes_par::<Arc<[TrackedPar]>>(&to_bytes(&v)), Ok(v));
+		assert_eq!(
+			from_bytes_par::<Arc<[TrackedPar]>>(&to_bytes(&v).unwrap()),
+			Ok(v)
+		);
 	});
 	check(2, &|| {
 		let v: Rc<[TrackedPar]> = Rc::from(vec![TrackedPar(21), TrackedPar(22)]);
-		assert_eq!(from_bytes_par::<Rc<[TrackedPar]>>(&to_bytes(&v)), Ok(v));
+		assert_eq!(
+			from_bytes_par::<Rc<[TrackedPar]>>(&to_bytes(&v).unwrap()),
+			Ok(v)
+		);
 	});
 	check(2, &|| {
 		let v = VecDeque::from([TrackedPar(23), TrackedPar(24)]);
-		assert_eq!(from_bytes_par::<VecDeque<TrackedPar>>(&to_bytes(&v)), Ok(v));
+		assert_eq!(
+			from_bytes_par::<VecDeque<TrackedPar>>(&to_bytes(&v).unwrap()),
+			Ok(v)
+		);
 	});
 	check(2, &|| {
 		let v = LinkedList::from([TrackedPar(25), TrackedPar(26)]);
 		assert_eq!(
-			from_bytes_par::<LinkedList<TrackedPar>>(&to_bytes(&v)),
+			from_bytes_par::<LinkedList<TrackedPar>>(&to_bytes(&v).unwrap()),
 			Ok(v)
 		);
 	});
@@ -1265,7 +1355,7 @@ fn deserialize_par_propagates_through_all_std_containers() {
 		let mut v = HashMap::new();
 		v.insert(TrackedPar(27), TrackedPar(28));
 		assert_eq!(
-			from_bytes_par::<HashMap<TrackedPar, TrackedPar>>(&to_bytes(&v)),
+			from_bytes_par::<HashMap<TrackedPar, TrackedPar>>(&to_bytes(&v).unwrap()),
 			Ok(v)
 		);
 	});
@@ -1273,51 +1363,67 @@ fn deserialize_par_propagates_through_all_std_containers() {
 		let mut v = BTreeMap::new();
 		v.insert(TrackedPar(29), TrackedPar(30));
 		assert_eq!(
-			from_bytes_par::<BTreeMap<TrackedPar, TrackedPar>>(&to_bytes(&v)),
+			from_bytes_par::<BTreeMap<TrackedPar, TrackedPar>>(
+				&to_bytes(&v).unwrap()
+			),
 			Ok(v)
 		);
 	});
 	check(2, &|| {
 		let v = HashSet::from([TrackedPar(31), TrackedPar(32)]);
-		assert_eq!(from_bytes_par::<HashSet<TrackedPar>>(&to_bytes(&v)), Ok(v));
+		assert_eq!(
+			from_bytes_par::<HashSet<TrackedPar>>(&to_bytes(&v).unwrap()),
+			Ok(v)
+		);
 	});
 	check(2, &|| {
 		let v = BTreeSet::from([TrackedPar(33), TrackedPar(34)]);
-		assert_eq!(from_bytes_par::<BTreeSet<TrackedPar>>(&to_bytes(&v)), Ok(v));
+		assert_eq!(
+			from_bytes_par::<BTreeSet<TrackedPar>>(&to_bytes(&v).unwrap()),
+			Ok(v)
+		);
 	});
 	check(2, &|| {
 		let v = TrackedPar(35)..TrackedPar(36);
-		assert_eq!(from_bytes_par::<Range<TrackedPar>>(&to_bytes(&v)), Ok(v));
+		assert_eq!(
+			from_bytes_par::<Range<TrackedPar>>(&to_bytes(&v).unwrap()),
+			Ok(v)
+		);
 	});
 	check(2, &|| {
 		let v = TrackedPar(37)..=TrackedPar(38);
 		assert_eq!(
-			from_bytes_par::<RangeInclusive<TrackedPar>>(&to_bytes(&v)),
+			from_bytes_par::<RangeInclusive<TrackedPar>>(&to_bytes(&v).unwrap()),
 			Ok(v)
 		);
 	});
 	check(1, &|| {
 		let v = TrackedPar(39)..;
 		assert_eq!(
-			from_bytes_par::<RangeFrom<TrackedPar>>(&to_bytes(&v)),
+			from_bytes_par::<RangeFrom<TrackedPar>>(&to_bytes(&v).unwrap()),
 			Ok(v)
 		);
 	});
 	check(1, &|| {
 		let v = ..TrackedPar(40);
-		assert_eq!(from_bytes_par::<RangeTo<TrackedPar>>(&to_bytes(&v)), Ok(v));
+		assert_eq!(
+			from_bytes_par::<RangeTo<TrackedPar>>(&to_bytes(&v).unwrap()),
+			Ok(v)
+		);
 	});
 	check(1, &|| {
 		let v = ..=TrackedPar(41);
 		assert_eq!(
-			from_bytes_par::<RangeToInclusive<TrackedPar>>(&to_bytes(&v)),
+			from_bytes_par::<RangeToInclusive<TrackedPar>>(&to_bytes(&v).unwrap()),
 			Ok(v)
 		);
 	});
 	check(3, &|| {
 		let v = (TrackedPar(42), TrackedPar(43), TrackedPar(44));
 		assert_eq!(
-			from_bytes_par::<(TrackedPar, TrackedPar, TrackedPar)>(&to_bytes(&v)),
+			from_bytes_par::<(TrackedPar, TrackedPar, TrackedPar)>(
+				&to_bytes(&v).unwrap()
+			),
 			Ok(v)
 		);
 	});
@@ -1334,7 +1440,7 @@ fn default_serialized_len_uses_fixed_width_fast_path() {
 		type SequenceAlgorithm = FixedSequenceAlgorithm;
 		const FIXED_WIDTH: Option<usize> = Some(4);
 
-		fn serialize(&self, _buffer: &mut Vec<u8>) {
+		fn serialize(&self, _buffer: &mut Vec<u8>) -> BinResult<()> {
 			panic!(
 				"serialized_len should not call serialize when FIXED_WIDTH is Some"
 			);
@@ -1347,7 +1453,7 @@ fn default_serialized_len_uses_fixed_width_fast_path() {
 		}
 	}
 
-	assert_eq!(MinimalFixed(7).serialized_len(), 4);
+	assert_eq!(MinimalFixed(7).serialized_len(), Ok(4));
 	assert_eq!(MinimalFixed::serialized_len_at(&[0, 1, 2, 3], 0), Ok(4));
 	assert_eq!(
 		MinimalFixed::serialized_len_at(&[0, 1, 2], 0),
@@ -1438,7 +1544,7 @@ fn primitive_sequence_and_adaptive_array_sequences_round_trip() {
 	);
 
 	let arr_var = [Some(String::from("hi")), None];
-	let var_reg_len = arr_var.serialized_len();
+	let var_reg_len = arr_var.serialized_len().unwrap();
 	let mut var_reg = vec![0u8; var_reg_len];
 	arr_var.encode_region(&mut var_reg).unwrap();
 	assert_eq!(
@@ -1516,8 +1622,8 @@ impl BinSerialize for ManualFixedNonZero {
 	type SequenceAlgorithm = FixedSequenceAlgorithm;
 	const FIXED_WIDTH: Option<usize> = Some(4);
 
-	fn serialize(&self, buffer: &mut Vec<u8>) {
-		self.0.serialize(buffer);
+	fn serialize(&self, buffer: &mut Vec<u8>) -> BinResult<()> {
+		self.0.serialize(buffer)
 	}
 
 	fn deserialize(reader: &mut BinReader<'_>) -> BinResult<Self> {
@@ -1603,16 +1709,27 @@ fn validated_fixed_sequence_modes_and_error_positions() {
 		})
 	));
 
-	// 2. width == 1 (Vec<bool>) happy path and first-invalid error reporting.
-	let bools = vec![true, false, true, true, false, false, true, false, true];
-	let bool_bytes = assert_roundtrip_with_len(&bools);
-	let mut bad_bools = bool_bytes.clone();
-	bad_bools[1 + 3] = 7;
-	bad_bools[1 + 7] = 9;
+	// 2. width == 1 (Vec<NonZeroU8>) happy path and first-invalid error reporting.
+	let nz_bytes_vec: Vec<NonZeroU8> =
+		(1u8..=9).map(|v| NonZeroU8::new(v).unwrap()).collect();
+	let nz_bytes = assert_roundtrip_with_len(&nz_bytes_vec);
+	let mut bad_nz_u8 = nz_bytes.clone();
+	bad_nz_u8[1 + 3] = 0;
+	bad_nz_u8[1 + 7] = 0;
 	assert_eq!(
-		from_bytes::<Vec<bool>>(&bad_bools),
-		Err(BinError::InvalidBool(7))
+		from_bytes::<Vec<NonZeroU8>>(&bad_nz_u8),
+		Err(BinError::InvalidValue {
+			type_name: "NonZeroU8",
+			detail: "value must be non-zero",
+		})
 	);
+
+	// Packed Vec<bool> round-trip (ignores unused high bits in the final byte).
+	let bools = vec![true, false, true, true, false, false, true, false, true];
+	let mut bool_bytes = assert_roundtrip_with_len(&bools);
+	assert_eq!(bool_bytes.len(), 1 + 2);
+	*bool_bytes.last_mut().unwrap() |= 0b1111_1110;
+	assert_eq!(from_bytes::<Vec<bool>>(&bool_bytes), Ok(bools));
 
 	// 3. Manual BinSerialize without VALIDATED_REGION_MODE override (Unsupported fallback),
 	// both standalone and embedded inside a derived fixed struct.
@@ -1707,4 +1824,785 @@ fn short_string_utf8_boundaries_and_invalid_sequences() {
 			);
 		}
 	}
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, BinSerialize)]
+#[bin_serialize(par)]
+struct ColumnarStructSample {
+	label: String,
+	id: u32,
+	active: bool,
+	opt_note: Option<String>,
+	#[bin_serialize(skip)]
+	cached: u64,
+	tags: Vec<u16>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, BinSerialize)]
+enum SingleVariantEnum {
+	Only { code: u16, msg: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, BinSerialize)]
+enum TwoVariantEnum {
+	Off,
+	On(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, BinSerialize)]
+enum MultiVariantEnum {
+	UnitA,
+	UnitB,
+	UnitC,
+	StructD { name: String, value: u32 },
+	TupleE(u16, Option<String>),
+}
+
+#[test]
+fn columnar_struct_projection_par_and_element_access() {
+	let rows = vec![
+		ColumnarStructSample {
+			label: String::from("alpha"),
+			id: 10,
+			active: true,
+			opt_note: Some(String::from("first")),
+			cached: 999,
+			tags: vec![1, 2],
+		},
+		ColumnarStructSample {
+			label: String::from("beta"),
+			id: 20,
+			active: false,
+			opt_note: None,
+			cached: 888,
+			tags: Vec::new(),
+		},
+		ColumnarStructSample {
+			label: String::from("gamma-longer"),
+			id: 30,
+			active: true,
+			opt_note: Some(String::from("third")),
+			cached: 777,
+			tags: vec![3, 4, 5],
+		},
+	];
+	let expected: Vec<_> = rows
+		.iter()
+		.cloned()
+		.map(|mut r| {
+			r.cached = 0;
+			r
+		})
+		.collect();
+
+	let bytes = to_bytes(&rows).unwrap();
+	assert_eq!(rows.serialized_len(), Ok(bytes.len()));
+	assert_eq!(
+		Vec::<ColumnarStructSample>::serialized_len_at(&bytes, 0),
+		Ok(bytes.len())
+	);
+	assert_eq!(
+		from_bytes::<Vec<ColumnarStructSample>>(&bytes),
+		Ok(expected.clone())
+	);
+	assert_eq!(
+		from_bytes_par::<Vec<ColumnarStructSample>>(&bytes),
+		Ok(expected.clone())
+	);
+
+	// Direct column projections.
+	assert_eq!(
+		ColumnarStructSample::deserialize_column_id(&bytes),
+		Ok(vec![10, 20, 30])
+	);
+	assert_eq!(
+		ColumnarStructSample::deserialize_column_active(&bytes),
+		Ok(vec![true, false, true])
+	);
+	assert_eq!(
+		ColumnarStructSample::deserialize_column_label(&bytes),
+		Ok(vec![
+			String::from("alpha"),
+			String::from("beta"),
+			String::from("gamma-longer"),
+		])
+	);
+	assert_eq!(
+		ColumnarStructSample::deserialize_column_opt_note(&bytes),
+		Ok(vec![
+			Some(String::from("first")),
+			None,
+			Some(String::from("third")),
+		])
+	);
+	assert_eq!(
+		ColumnarStructSample::deserialize_column_tags(&bytes),
+		Ok(vec![vec![1, 2], Vec::new(), vec![3, 4, 5]])
+	);
+
+	// Random single-element access.
+	for (idx, exp) in expected.iter().enumerate() {
+		assert_eq!(
+			deserialize_vec_element::<ColumnarStructSample>(&bytes, idx),
+			Ok(exp.clone())
+		);
+	}
+	assert_eq!(
+		deserialize_vec_element::<ColumnarStructSample>(&bytes, 3),
+		Err(BinError::IndexOutOfBounds { index: 3, len: 3 })
+	);
+
+	// Empty Vec column projection returns empty Vec.
+	let empty_bytes = to_bytes(&Vec::<ColumnarStructSample>::new()).unwrap();
+	assert_eq!(
+		ColumnarStructSample::deserialize_column_id(&empty_bytes),
+		Ok(Vec::new())
+	);
+}
+
+#[test]
+fn columnar_bucketed_enums_preserve_order_and_reject_bad_tags() {
+	// 1-variant enum (0 tag bytes).
+	let single = vec![
+		SingleVariantEnum::Only {
+			code: 1,
+			msg: String::from("a"),
+		},
+		SingleVariantEnum::Only {
+			code: 2,
+			msg: String::from("bb"),
+		},
+	];
+	let single_bytes = assert_roundtrip_with_len(&single);
+	assert_eq!(
+		deserialize_vec_element::<SingleVariantEnum>(&single_bytes, 1),
+		Ok(single[1].clone())
+	);
+
+	// 2-variant enum (bit-packed tag column).
+	let two = vec![
+		TwoVariantEnum::Off,
+		TwoVariantEnum::On(String::from("yes")),
+		TwoVariantEnum::Off,
+		TwoVariantEnum::On(String::from("again")),
+	];
+	let two_bytes = assert_roundtrip_with_len(&two);
+	assert_eq!(
+		deserialize_vec_element::<TwoVariantEnum>(&two_bytes, 0),
+		Ok(TwoVariantEnum::Off)
+	);
+	assert_eq!(
+		deserialize_vec_element::<TwoVariantEnum>(&two_bytes, 3),
+		Ok(TwoVariantEnum::On(String::from("again")))
+	);
+
+	// Multi-variant enum with interleaved unit + structural variants.
+	let multi = vec![
+		MultiVariantEnum::UnitA,
+		MultiVariantEnum::StructD {
+			name: String::from("d0"),
+			value: 100,
+		},
+		MultiVariantEnum::UnitB,
+		MultiVariantEnum::TupleE(7, Some(String::from("e0"))),
+		MultiVariantEnum::UnitC,
+		MultiVariantEnum::StructD {
+			name: String::from("d1"),
+			value: 200,
+		},
+		MultiVariantEnum::TupleE(8, None),
+		MultiVariantEnum::UnitA,
+	];
+	let multi_bytes = assert_roundtrip_with_len(&multi);
+	assert_eq!(
+		from_bytes_par::<Vec<MultiVariantEnum>>(&multi_bytes),
+		Ok(multi.clone())
+	);
+	for (idx, exp) in multi.iter().enumerate() {
+		assert_eq!(
+			deserialize_vec_element::<MultiVariantEnum>(&multi_bytes, idx),
+			Ok(exp.clone())
+		);
+	}
+
+	// Only unit variants populated -> structural buckets emit 0 bytes.
+	let units_only = vec![
+		MultiVariantEnum::UnitA,
+		MultiVariantEnum::UnitC,
+		MultiVariantEnum::UnitB,
+	];
+	let unit_bytes = assert_roundtrip_with_len(&units_only);
+	assert_eq!(unit_bytes.len(), 1 + 3);
+
+	// Corrupt u8 tag >= variant_count is rejected cleanly.
+	let mut bad = unit_bytes;
+	bad[2] = 9;
+	assert!(matches!(
+		from_bytes::<Vec<MultiVariantEnum>>(&bad),
+		Err(BinError::InvalidEnumTag { tag: 9, .. })
+	));
+
+	// Large mixed vector (>= 64 elements) exercises branchless bucket scatter.
+	let large_mixed: Vec<MultiVariantEnum> = (0..128u32)
+		.map(|i| match i % 5 {
+			0 => MultiVariantEnum::UnitA,
+			1 => MultiVariantEnum::StructD {
+				name: format!("item-{i}"),
+				value: i,
+			},
+			2 => MultiVariantEnum::UnitB,
+			3 => MultiVariantEnum::TupleE(
+				i as u16,
+				if i % 2 == 0 {
+					Some(format!("opt-{i}"))
+				} else {
+					None
+				},
+			),
+			_ => MultiVariantEnum::UnitC,
+		})
+		.collect();
+	let large_bytes = assert_roundtrip_with_len(&large_mixed);
+	assert_eq!(
+		from_bytes_par::<Vec<MultiVariantEnum>>(&large_bytes),
+		Ok(large_mixed.clone())
+	);
+
+	// Homogeneous single-variant vector (>= 64 elements) skips bucket scatter.
+	let large_homo: Vec<MultiVariantEnum> = (0..96u32)
+		.map(|i| MultiVariantEnum::StructD {
+			name: format!("same-{i}"),
+			value: i,
+		})
+		.collect();
+	assert_roundtrip_with_len(&large_homo);
+
+	// Large 2-variant bit-packed mixed vector (>= 64 elements).
+	let large_two: Vec<TwoVariantEnum> = (0..80usize)
+		.map(|i| {
+			if i % 3 == 0 {
+				TwoVariantEnum::Off
+			} else {
+				TwoVariantEnum::On(format!("v{i}"))
+			}
+		})
+		.collect();
+	assert_roundtrip_with_len(&large_two);
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, BinSerialize)]
+enum UnitOne {
+	Only,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, BinSerialize)]
+enum UnitTwo {
+	Zero,
+	One,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, BinSerialize)]
+enum UnitFour {
+	A,
+	B,
+	C,
+	D,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, BinSerialize)]
+struct StructWithUnitEnum {
+	id: u32,
+	kind: UnitFour,
+	flag: UnitTwo,
+	tag: UnitOne,
+	label: String,
+}
+
+#[test]
+fn unit_enum_sequence_algorithm_all_widths_and_struct_column() {
+	let ones = vec![UnitOne::Only; 12];
+	let one_bytes = assert_roundtrip_with_len(&ones);
+	assert_eq!(one_bytes.len(), 1); // count prefix only, 0 payload bytes
+	assert_eq!(
+		deserialize_vec_element::<UnitOne>(&one_bytes, 7),
+		Ok(UnitOne::Only)
+	);
+
+	let twos: Vec<UnitTwo> = (0..19)
+		.map(|i| {
+			if i % 2 == 0 {
+				UnitTwo::Zero
+			} else {
+				UnitTwo::One
+			}
+		})
+		.collect();
+	let two_bytes = assert_roundtrip_with_len(&twos);
+	assert_eq!(two_bytes.len(), 1 + 19usize.div_ceil(8));
+	for (i, expected) in twos.iter().enumerate() {
+		assert_eq!(
+			deserialize_vec_element::<UnitTwo>(&two_bytes, i),
+			Ok(expected.clone())
+		);
+	}
+
+	let fours = vec![UnitFour::A, UnitFour::D, UnitFour::B, UnitFour::C];
+	let four_bytes = assert_roundtrip_with_len(&fours);
+	assert_eq!(four_bytes.len(), 1 + 4);
+	assert_eq!(
+		deserialize_vec_element::<UnitFour>(&four_bytes, 1),
+		Ok(UnitFour::D)
+	);
+	let mut bad = four_bytes.clone();
+	bad[3] = 4;
+	assert!(matches!(
+		from_bytes::<Vec<UnitFour>>(&bad),
+		Err(BinError::InvalidEnumTag { tag: 4, .. })
+	));
+	assert!(matches!(
+		Vec::<UnitFour>::serialized_len_at(&bad, 0),
+		Err(BinError::InvalidEnumTag { tag: 4, .. })
+	));
+
+	let rows: Vec<StructWithUnitEnum> = (0..16u32)
+		.map(|i| StructWithUnitEnum {
+			id: i,
+			kind: match i % 4 {
+				0 => UnitFour::A,
+				1 => UnitFour::B,
+				2 => UnitFour::C,
+				_ => UnitFour::D,
+			},
+			flag: if i % 2 == 0 {
+				UnitTwo::Zero
+			} else {
+				UnitTwo::One
+			},
+			tag: UnitOne::Only,
+			label: format!("row-{i}"),
+		})
+		.collect();
+	let row_bytes = assert_roundtrip_with_len(&rows);
+	assert_eq!(
+		StructWithUnitEnum::deserialize_column_kind(&row_bytes),
+		Ok(rows.iter().map(|r| r.kind.clone()).collect::<Vec<_>>())
+	);
+}
+
+#[test]
+fn columnar_maybe_uninit_drops_initialized_fields_without_leaks_on_error() {
+	use std::sync::atomic::{AtomicUsize, Ordering};
+
+	static LIVE_DROPS: AtomicUsize = AtomicUsize::new(0);
+	static SKIPPED_DROPS: AtomicUsize = AtomicUsize::new(0);
+
+	#[derive(Debug, Clone, PartialEq, Eq)]
+	struct TrackedPayload(String);
+
+	impl TrackedPayload {
+		fn new(s: String) -> Self {
+			LIVE_DROPS.fetch_add(1, Ordering::SeqCst);
+			Self(s)
+		}
+	}
+
+	impl Drop for TrackedPayload {
+		fn drop(&mut self) {
+			LIVE_DROPS.fetch_sub(1, Ordering::SeqCst);
+		}
+	}
+
+	impl BinSerialize for TrackedPayload {
+		type DeserTarget = Self;
+		type ArrayAlgorithm<const N: usize> = bin_serialize::StandardArrayAlgorithm;
+		type SequenceAlgorithm = bin_serialize::ScanningSequenceAlgorithm;
+		const FIXED_WIDTH: Option<usize> = None;
+
+		fn serialize(&self, buffer: &mut Vec<u8>) -> BinResult<()> {
+			self.0.serialize(buffer)
+		}
+		fn serialized_len(&self) -> BinResult<usize> {
+			self.0.serialized_len()
+		}
+		fn serialized_len_at(
+			bytes: &[u8],
+			offset: usize,
+		) -> bin_serialize::BinResult<usize> {
+			String::serialized_len_at(bytes, offset)
+		}
+		fn deserialize(reader: &mut BinReader<'_>) -> bin_serialize::BinResult<Self> {
+			Ok(Self::new(String::deserialize(reader)?))
+		}
+	}
+
+	#[derive(Debug, PartialEq, Eq)]
+	struct TrackedSkipped(u64);
+
+	impl Default for TrackedSkipped {
+		fn default() -> Self {
+			SKIPPED_DROPS.fetch_add(1, Ordering::SeqCst);
+			Self(42)
+		}
+	}
+
+	impl Drop for TrackedSkipped {
+		fn drop(&mut self) {
+			SKIPPED_DROPS.fetch_sub(1, Ordering::SeqCst);
+		}
+	}
+
+	#[derive(Debug, PartialEq, Eq, BinSerialize)]
+	struct SeqDropRecord {
+		id: u64,
+		first: TrackedPayload,
+		second: String,
+		#[bin_serialize(skip)]
+		skipped: TrackedSkipped,
+	}
+
+	#[derive(Debug, PartialEq, Eq, BinSerialize)]
+	#[bin_serialize(par)]
+	struct ParDropRecord {
+		id: u64,
+		first: TrackedPayload,
+		second: String,
+		#[bin_serialize(skip)]
+		skipped: TrackedSkipped,
+	}
+
+	LIVE_DROPS.store(0, Ordering::SeqCst);
+	SKIPPED_DROPS.store(0, Ordering::SeqCst);
+
+	// 1) Sequential struct: corrupt UTF-8 in `second` (last column) after `first`
+	//    has allocated 64 TrackedPayload values and `skipped` was never initialized.
+	let seq_bytes = {
+		let rows: Vec<SeqDropRecord> = (0..64u64)
+			.map(|i| SeqDropRecord {
+				id: i,
+				first: TrackedPayload::new(format!("payload-value-{i:04}")),
+				second: format!("second-string-{i:04}"),
+				skipped: TrackedSkipped::default(),
+			})
+			.collect();
+		to_bytes(&rows).unwrap()
+	};
+	assert_eq!(LIVE_DROPS.load(Ordering::SeqCst), 0);
+	assert_eq!(SKIPPED_DROPS.load(Ordering::SeqCst), 0);
+
+	// Corrupt a byte inside the `second` string payload (near the end of the buffer).
+	let mut corrupt_seq = seq_bytes.clone();
+	let corrupt_pos = corrupt_seq.len() - 5;
+	corrupt_seq[corrupt_pos] = 0xFF;
+	assert_eq!(
+		from_bytes::<Vec<SeqDropRecord>>(&corrupt_seq),
+		Err(BinError::InvalidUtf8)
+	);
+	assert_eq!(
+		LIVE_DROPS.load(Ordering::SeqCst),
+		0,
+		"sequential ColumnInitGuard leaked TrackedPayload on error"
+	);
+	assert_eq!(
+		SKIPPED_DROPS.load(Ordering::SeqCst),
+		0,
+		"skipped field should not be initialized or dropped on active column error"
+	);
+
+	// 2) Parallel #[bin_serialize(par)] struct (> 256 B per column so rayon::scope spawns).
+	let par_bytes = {
+		let rows: Vec<ParDropRecord> = (0..64u64)
+			.map(|i| ParDropRecord {
+				id: i,
+				first: TrackedPayload::new(format!("parallel-payload-value-{i:04}")),
+				second: format!("parallel-second-string-{i:04}"),
+				skipped: TrackedSkipped::default(),
+			})
+			.collect();
+		to_bytes(&rows).unwrap()
+	};
+	assert_eq!(LIVE_DROPS.load(Ordering::SeqCst), 0);
+	assert_eq!(SKIPPED_DROPS.load(Ordering::SeqCst), 0);
+
+	// Happy path first: verify skipped field initialized and dropped cleanly.
+	{
+		let decoded =
+			from_bytes_par::<Vec<ParDropRecord>>(&par_bytes).expect("par ok");
+		assert_eq!(decoded.len(), 64);
+		assert_eq!(LIVE_DROPS.load(Ordering::SeqCst), 64);
+		assert_eq!(SKIPPED_DROPS.load(Ordering::SeqCst), 64);
+	}
+	assert_eq!(LIVE_DROPS.load(Ordering::SeqCst), 0);
+	assert_eq!(SKIPPED_DROPS.load(Ordering::SeqCst), 0);
+
+	// Error path: corrupt UTF-8 in `second` column while `first` column decodes in parallel!
+	let mut corrupt_par = par_bytes.clone();
+	let corrupt_par_pos = corrupt_par.len() - 5;
+	corrupt_par[corrupt_par_pos] = 0xFF;
+	assert_eq!(
+		from_bytes_par::<Vec<ParDropRecord>>(&corrupt_par),
+		Err(BinError::InvalidUtf8)
+	);
+	assert_eq!(
+		LIVE_DROPS.load(Ordering::SeqCst),
+		0,
+		"parallel ColumnInitGuard leaked TrackedPayload on error"
+	);
+	assert_eq!(
+		SKIPPED_DROPS.load(Ordering::SeqCst),
+		0,
+		"parallel skipped field count mismatch on error"
+	);
+
+	// 3) Tuple `(TrackedPayload, String)` partial-init drop on error.
+	let tuple_bytes = {
+		let rows: Vec<(TrackedPayload, String)> = (0..32u64)
+			.map(|i| {
+				(
+					TrackedPayload::new(format!("tup-{i:03}")),
+					format!("str-{i:03}"),
+				)
+			})
+			.collect();
+		to_bytes(&rows).unwrap()
+	};
+	assert_eq!(LIVE_DROPS.load(Ordering::SeqCst), 0);
+	let mut corrupt_tuple = tuple_bytes;
+	let pos = corrupt_tuple.len() - 3;
+	corrupt_tuple[pos] = 0xFF;
+	assert_eq!(
+		from_bytes::<Vec<(TrackedPayload, String)>>(&corrupt_tuple),
+		Err(BinError::InvalidUtf8)
+	);
+	assert_eq!(
+		LIVE_DROPS.load(Ordering::SeqCst),
+		0,
+		"tuple ColumnInitGuard leaked TrackedPayload on error"
+	);
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, BinSerialize)]
+struct DirectTileRow {
+	id: u64,
+	flag: bool,
+	byte: u8,
+	unit1: UnitOne,
+	unit2: UnitTwo,
+	unit4: UnitFour,
+	text: String,
+	opt_num: Option<u32>,
+	opt_text: Option<String>,
+	nums: Vec<u16>,
+	opt_bytes: Option<Vec<u8>>,
+}
+
+#[test]
+fn tiled_direct_scatter_encode_tile_boundaries_and_nested_refs() {
+	let lengths = [0usize, 1, 7, 8, 9, 63, 64, 65, 127, 128, 129, 255];
+	let mut reused = Vec::new();
+	for &len in &lengths {
+		let rows: Vec<DirectTileRow> = (0..len)
+			.map(|i| DirectTileRow {
+				id: i as u64 * 17 + 3,
+				flag: (i % 3) == 0,
+				byte: (i & 0xff) as u8,
+				unit1: UnitOne::Only,
+				unit2: if i % 5 < 2 {
+					UnitTwo::Zero
+				} else {
+					UnitTwo::One
+				},
+				unit4: match i % 4 {
+					0 => UnitFour::A,
+					1 => UnitFour::B,
+					2 => UnitFour::C,
+					_ => UnitFour::D,
+				},
+				text: if i == 65 {
+					"x".repeat(100) // triggers multi-byte QUIC string length
+				} else if i % 7 == 0 {
+					String::new()
+				} else {
+					format!("s-{i}")
+				},
+				opt_num: if i % 4 == 1 { Some(i as u32 * 9) } else { None },
+				opt_text: if i % 6 == 2 {
+					Some(if i == 128 {
+						"y".repeat(80)
+					} else {
+						format!("opt-{i}")
+					})
+				} else {
+					None
+				},
+				nums: if i == 64 {
+					(0..70u16).collect() // triggers multi-byte QUIC vec length
+				} else {
+					(0..(i % 5) as u16).collect()
+				},
+				opt_bytes: if i % 5 == 0 {
+					Some(vec![i as u8; i % 9])
+				} else {
+					None
+				},
+			})
+			.collect();
+
+		let bytes = assert_roundtrip_with_len(&rows);
+		rows.serialize_into(&mut reused).unwrap();
+		assert_eq!(reused, bytes, "reused buffer mismatch at len={len}");
+
+		// Exercise `serialize_column_refs` via `Vec<Option<DirectTileRow>>`.
+		let opt_rows: Vec<Option<DirectTileRow>> = rows
+			.iter()
+			.enumerate()
+			.map(|(i, r)| if i % 2 == 0 { Some(r.clone()) } else { None })
+			.collect();
+		assert_roundtrip_with_len(&opt_rows);
+
+		// Exercise tiled direct tuple encode across tile boundaries.
+		let tuples: Vec<(u64, bool, String, Option<String>, Vec<u16>)> = rows
+			.into_iter()
+			.map(|r| (r.id, r.flag, r.text, r.opt_text, r.nums))
+			.collect();
+		assert_roundtrip_with_len(&tuples);
+	}
+}
+
+#[test]
+fn fallible_decode_validated_region_and_serialize_errors_never_panic() {
+	use bin_serialize::{BinReflect, BinReflectError};
+	use std::num::NonZeroU32;
+	use std::time::Duration;
+
+	// Wrong region lengths return InvalidRegionLength instead of panicking.
+	assert!(matches!(
+		<() as BinSerialize>::decode_validated_region(&[0]),
+		Err(BinError::InvalidRegionLength {
+			expected: 0,
+			actual: 1
+		})
+	));
+	assert!(matches!(
+		<u8 as BinSerialize>::decode_validated_region(&[]),
+		Err(BinError::InvalidRegionLength {
+			expected: 1,
+			actual: 0
+		})
+	));
+	assert!(matches!(
+		<u32 as BinSerialize>::decode_validated_region(&[1, 2]),
+		Err(BinError::InvalidRegionLength {
+			expected: 4,
+			actual: 2
+		})
+	));
+	assert!(matches!(
+		<[bool; 10] as BinSerialize>::decode_validated_region(&[0]),
+		Err(BinError::InvalidRegionLength {
+			expected: 2,
+			actual: 1
+		})
+	));
+	assert!(matches!(
+		<[u32; 2] as BinSerialize>::decode_validated_region(&[0; 4]),
+		Err(BinError::InvalidRegionLength {
+			expected: 8,
+			actual: 4
+		})
+	));
+
+	// Invalid representations return typed errors instead of panicking.
+	assert_eq!(
+		<bool as BinSerialize>::decode_validated_region(&[2]),
+		Err(BinError::InvalidBool(2))
+	);
+	assert_eq!(
+		<char as BinSerialize>::decode_validated_region(&0xD800u32.to_le_bytes()),
+		Err(BinError::InvalidChar(0xD800))
+	);
+	assert!(matches!(
+		<NonZeroU32 as BinSerialize>::decode_validated_region(&0u32.to_le_bytes()),
+		Err(BinError::InvalidValue { .. })
+	));
+	let mut bad_dur = [0u8; 12];
+	bad_dur[8..12].copy_from_slice(&1_000_000_000u32.to_le_bytes());
+	assert!(matches!(
+		<Duration as BinSerialize>::decode_validated_region(&bad_dur),
+		Err(BinError::InvalidValue { .. })
+	));
+
+	#[derive(Debug, PartialEq, BinSerialize)]
+	#[bin_serialize(fixed)]
+	struct SmallFixed {
+		flag: bool,
+		id: u32,
+	}
+	assert!(matches!(
+		<SmallFixed as BinSerialize>::decode_validated_region(&[1, 0, 0]),
+		Err(BinError::InvalidRegionLength {
+			expected: 5,
+			actual: 3
+		})
+	));
+	assert_eq!(
+		<SmallFixed as BinSerialize>::decode_validated_region(&[9, 0, 0, 0, 0]),
+		Err(BinError::InvalidBool(9))
+	);
+
+	// Serialization errors propagate through containers, derives, and BinReflect.
+	struct AlwaysFailSerialize;
+	impl BinSerialize for AlwaysFailSerialize {
+		type DeserTarget = Self;
+		type ArrayAlgorithm<const N: usize> = bin_serialize::StandardArrayAlgorithm;
+		type SequenceAlgorithm = bin_serialize::ScanningSequenceAlgorithm;
+		const FIXED_WIDTH: Option<usize> = None;
+
+		fn serialize(&self, _buffer: &mut Vec<u8>) -> BinResult<()> {
+			Err(BinError::LengthOverflow(u64::MAX))
+		}
+
+		fn serialized_len(&self) -> BinResult<usize> {
+			Err(BinError::LengthOverflow(u64::MAX))
+		}
+
+		fn serialized_len_at(_bytes: &[u8], _offset: usize) -> BinResult<usize> {
+			Err(BinError::LengthOverflow(u64::MAX))
+		}
+
+		fn deserialize(_reader: &mut BinReader<'_>) -> BinResult<Self> {
+			Err(BinError::LengthOverflow(u64::MAX))
+		}
+	}
+
+	#[derive(BinSerialize, BinReflect)]
+	struct FailingHost {
+		id: u32,
+		bad: AlwaysFailSerialize,
+	}
+
+	let host = FailingHost {
+		id: 1,
+		bad: AlwaysFailSerialize,
+	};
+	assert_eq!(to_bytes(&host), Err(BinError::LengthOverflow(u64::MAX)));
+	assert_eq!(
+		host.serialized_len(),
+		Err(BinError::LengthOverflow(u64::MAX))
+	);
+	assert_eq!(
+		to_bytes(&vec![host]),
+		Err(BinError::LengthOverflow(u64::MAX))
+	);
+
+	let host = FailingHost {
+		id: 1,
+		bad: AlwaysFailSerialize,
+	};
+	let mut buf = Vec::new();
+	assert!(matches!(
+		host.get_field(1, &mut buf),
+		Err(BinReflectError::Serialize(BinError::LengthOverflow(
+			u64::MAX
+		)))
+	));
 }

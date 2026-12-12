@@ -23,10 +23,13 @@ fn bin_format_derives_serialize_and_reflect() {
 	sample.get_field(0, &mut field).expect("get id field");
 	assert_eq!(from_bytes::<u32>(&field), Ok(7));
 
-	let replacement = to_bytes(&42u32);
+	let replacement = to_bytes(&42u32).expect("serialize");
 	sample.set_field(0, &replacement).expect("set id field");
 	assert_eq!(sample.id, 42);
-	assert_eq!(from_bytes::<ReflectSample>(&to_bytes(&sample)), Ok(sample));
+	assert_eq!(
+		from_bytes::<ReflectSample>(&to_bytes(&sample).expect("serialize")),
+		Ok(sample)
+	);
 }
 
 #[derive(Debug, Clone, PartialEq, BinFormat)]
@@ -97,7 +100,7 @@ fn reflected_enum_payloads_round_trip() {
 	));
 
 	value
-		.set_field(1, &to_bytes(&7u32))
+		.set_field(1, &to_bytes(&7u32).expect("serialize"))
 		.expect("number variant");
 	assert_eq!(value, PayloadEnum::Number(7));
 	assert_eq!(value.active_variant(), Some(1));
@@ -110,8 +113,8 @@ fn reflected_enum_payloads_round_trip() {
 		Err(BinReflectError::InactiveVariant { index: 2 })
 	));
 
-	let mut pair = to_bytes(&5u32);
-	pair.extend_from_slice(&to_bytes(&String::from("hi")));
+	let mut pair = to_bytes(&5u32).expect("serialize");
+	pair.extend_from_slice(&to_bytes(&String::from("hi")).expect("serialize"));
 	value.set_field(2, &pair).expect("pair variant");
 	assert_eq!(
 		value,

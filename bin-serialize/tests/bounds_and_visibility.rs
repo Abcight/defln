@@ -22,8 +22,8 @@ impl BinSerialize for NonSendValue {
 	type SequenceAlgorithm = FixedSequenceAlgorithm;
 	const FIXED_WIDTH: Option<usize> = Some(4);
 
-	fn serialize(&self, buffer: &mut Vec<u8>) {
-		(*self.0).serialize(buffer);
+	fn serialize(&self, buffer: &mut Vec<u8>) -> BinResult<()> {
+		(*self.0).serialize(buffer)
 	}
 
 	fn deserialize(reader: &mut BinReader<'_>) -> BinResult<Self> {
@@ -117,12 +117,12 @@ pub mod private_generic_wrappers {
 	pub(crate) fn check_private_accessors() {
 		let p = PrivateStructWithPubField { x: 99 };
 		assert_eq!(
-			PrivateStructWithPubField::deserialize_x(&to_bytes(&p)),
+			PrivateStructWithPubField::deserialize_x(&to_bytes(&p).unwrap()),
 			Ok(99)
 		);
 
 		let c = CrateStructWithPubField { x: 7, r#type: 12 };
-		let bytes = to_bytes(&c);
+		let bytes = to_bytes(&c).unwrap();
 		assert_eq!(CrateStructWithPubField::deserialize_x(&bytes), Ok(7));
 		assert_eq!(CrateStructWithPubField::deserialize_type(&bytes), Ok(12));
 	}
@@ -138,7 +138,7 @@ fn private_generic_field_types_and_visibility_capping_compile_cleanly() {
 		String,
 		NonDefaultNonSerialize,
 	>::new(11, String::from("hello"));
-	let bytes = to_bytes(&value);
+	let bytes = to_bytes(&value).unwrap();
 	assert_eq!(
 		from_bytes::<
 			private_generic_wrappers::PublicGeneric<String, NonDefaultNonSerialize>,
@@ -158,7 +158,7 @@ fn private_generic_field_types_and_visibility_capping_compile_cleanly() {
 
 	let par_val =
 		private_generic_wrappers::PublicParGeneric::new(5, String::from("par"));
-	let par_bytes = to_bytes(&par_val);
+	let par_bytes = to_bytes(&par_val).unwrap();
 	assert_eq!(
 		from_bytes_par::<private_generic_wrappers::PublicParGeneric<String>>(
 			&par_bytes
@@ -173,7 +173,7 @@ fn private_generic_field_types_and_visibility_capping_compile_cleanly() {
 	);
 
 	let fixed_val = private_generic_wrappers::PublicFixedGeneric::new(0x1234, 42u16);
-	let fixed_bytes = to_bytes(&fixed_val);
+	let fixed_bytes = to_bytes(&fixed_val).unwrap();
 	assert_eq!(
 		from_bytes::<private_generic_wrappers::PublicFixedGeneric<u16>>(&fixed_bytes),
 		Ok(fixed_val)
@@ -226,7 +226,7 @@ fn non_send_structs_work_by_default_and_par_opt_in_propagates() {
 		first: NonSendValue(Rc::new(1)),
 		second: NonSendValue(Rc::new(2)),
 	};
-	let bytes = to_bytes(&local);
+	let bytes = to_bytes(&local).unwrap();
 	assert_eq!(from_bytes::<NonSendStruct>(&bytes), Ok(local.clone()));
 	assert_eq!(from_bytes_par::<NonSendStruct>(&bytes), Ok(local));
 
@@ -234,7 +234,7 @@ fn non_send_structs_work_by_default_and_par_opt_in_propagates() {
 		a: NonSendValue(Rc::new(3)),
 		b: NonSendValue(Rc::new(4)),
 	};
-	let gbytes = to_bytes(&generic_local);
+	let gbytes = to_bytes(&generic_local).unwrap();
 	assert_eq!(
 		from_bytes::<GenericMultiField<NonSendValue, NonSendValue>>(&gbytes),
 		Ok(generic_local.clone())
@@ -250,7 +250,7 @@ fn non_send_structs_work_by_default_and_par_opt_in_propagates() {
 			value: NonSendValue(Rc::new(9)),
 			cached: None,
 		};
-	let sbytes = to_bytes(&single);
+	let sbytes = to_bytes(&single).unwrap();
 	assert_eq!(
 		from_bytes_par::<SingleActivePar<NonSendValue, NonDefaultNonSerialize>>(
 			&sbytes
@@ -267,7 +267,7 @@ fn non_send_structs_work_by_default_and_par_opt_in_propagates() {
 		},
 	};
 	assert_eq!(
-		from_bytes_par::<OuterWrappingPar>(&to_bytes(&outer)),
+		from_bytes_par::<OuterWrappingPar>(&to_bytes(&outer).unwrap()),
 		Ok(outer)
 	);
 }
@@ -299,7 +299,7 @@ fn recursive_generic_types_extract_param_bounds_inside_self_references() {
 			},
 		)],
 	};
-	let bytes = to_bytes(&tree);
+	let bytes = to_bytes(&tree).unwrap();
 	assert_eq!(from_bytes::<RecursiveTupleTree<String>>(&bytes), Ok(tree));
 
 	let par_tree = ParRecursiveTree {
@@ -309,7 +309,7 @@ fn recursive_generic_types_extract_param_bounds_inside_self_references() {
 			children: Vec::new(),
 		}],
 	};
-	let pbytes = to_bytes(&par_tree);
+	let pbytes = to_bytes(&par_tree).unwrap();
 	assert_eq!(
 		from_bytes_par::<ParRecursiveTree<u32>>(&pbytes),
 		Ok(par_tree)
@@ -346,7 +346,7 @@ fn associated_type_bounds_and_associated_item_variant_names_work() {
 		id: 42,
 		tags: vec![String::from("a"), String::from("b")],
 	};
-	let bytes = to_bytes(&pkt);
+	let bytes = to_bytes(&pkt).unwrap();
 	let decoded = from_bytes::<AssocPacket<NonSerializableConfig>>(&bytes).unwrap();
 	assert_eq!(decoded.id, 42);
 	assert_eq!(decoded.tags, vec![String::from("a"), String::from("b")]);
@@ -358,7 +358,7 @@ fn associated_type_bounds_and_associated_item_variant_names_work() {
 
 	let variant = AssociatedItemNameCollision::DeserTarget(123u32);
 	assert_eq!(
-		from_bytes::<AssociatedItemNameCollision<u32>>(&to_bytes(&variant)),
+		from_bytes::<AssociatedItemNameCollision<u32>>(&to_bytes(&variant).unwrap()),
 		Ok(variant)
 	);
 }
@@ -386,7 +386,7 @@ fn skipped_fields_bound_bare_params_without_overconstraining_containers_or_acces
 			opt_non_default: Some(NonDefaultNonSerialize),
 			tuple_mixed: (String::from("ignored"), Some(NonDefaultNonSerialize)),
 		};
-	let bytes = to_bytes(&item);
+	let bytes = to_bytes(&item).unwrap();
 	assert_eq!(
 		from_bytes::<SkippedGenericVariety<u16, String, NonDefaultNonSerialize>>(
 			&bytes
@@ -420,8 +420,8 @@ impl<T> BinSerialize for AlwaysSerializableWrapper<T> {
 	type SequenceAlgorithm = FixedSequenceAlgorithm;
 	const FIXED_WIDTH: Option<usize> = Some(4);
 
-	fn serialize(&self, buffer: &mut Vec<u8>) {
-		self.tag.serialize(buffer);
+	fn serialize(&self, buffer: &mut Vec<u8>) -> BinResult<()> {
+		self.tag.serialize(buffer)
 	}
 
 	fn deserialize(reader: &mut BinReader<'_>) -> BinResult<Self> {
@@ -499,7 +499,7 @@ fn custom_bounds_const_generics_lifetimes_and_generic_versioned_work() {
 			_marker: PhantomData,
 		},
 	};
-	let bytes = to_bytes(&empty_bound);
+	let bytes = to_bytes(&empty_bound).unwrap();
 	assert_eq!(
 		from_bytes::<CustomEmptyBoundStruct<NonDefaultNonSerialize>>(&bytes),
 		Ok(empty_bound)
@@ -514,7 +514,9 @@ fn custom_bounds_const_generics_lifetimes_and_generic_versioned_work() {
 		cached: ConditionalDefault(99u16),
 	};
 	assert_eq!(
-		from_bytes::<CustomExplicitBoundStruct<u32, u16>>(&to_bytes(&explicit)),
+		from_bytes::<CustomExplicitBoundStruct<u32, u16>>(
+			&to_bytes(&explicit).unwrap()
+		),
 		Ok(CustomExplicitBoundStruct {
 			value: 12,
 			cached: ConditionalDefault(0),
@@ -527,12 +529,15 @@ fn custom_bounds_const_generics_lifetimes_and_generic_versioned_work() {
 	};
 	assert_eq!(<FixedWithConstAndLifetime<'_>>::FIXED_WIDTH, Some(8));
 	assert_eq!(
-		from_bytes::<FixedWithConstAndLifetime<'_>>(&to_bytes(&fixed_default)),
+		from_bytes::<FixedWithConstAndLifetime<'_>>(
+			&to_bytes(&fixed_default).unwrap()
+		),
 		Ok(fixed_default)
 	);
 
 	let v1 = GenericVersioned::V1(VersionV1(String::from("migrated")));
-	let decoded = from_bytes::<GenericVersioned<String>>(&to_bytes(&v1)).unwrap();
+	let decoded =
+		from_bytes::<GenericVersioned<String>>(&to_bytes(&v1).unwrap()).unwrap();
 	assert_eq!(
 		decoded.latest(),
 		VersionV2 {
@@ -542,8 +547,9 @@ fn custom_bounds_const_generics_lifetimes_and_generic_versioned_work() {
 	);
 
 	let tuple_latest = TupleLatestVersioned::Latest((7, NonSendValue(Rc::new(3))));
-	let decoded_tuple =
-		from_bytes::<TupleLatestVersioned<NonSendValue>>(&to_bytes(&tuple_latest))
-			.unwrap();
+	let decoded_tuple = from_bytes::<TupleLatestVersioned<NonSendValue>>(
+		&to_bytes(&tuple_latest).unwrap(),
+	)
+	.unwrap();
 	assert_eq!(decoded_tuple.latest(), (7, NonSendValue(Rc::new(3))));
 }

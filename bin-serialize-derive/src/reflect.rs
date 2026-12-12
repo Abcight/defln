@@ -45,7 +45,8 @@ impl ReflectArms {
 		});
 		self.get.push(quote! {
 			#field_index => {
-				#crate_path::BinSerialize::serialize(&#access, buffer);
+				#crate_path::BinSerialize::serialize(&#access, buffer)
+					.map_err(#crate_path::BinReflectError::Serialize)?;
 				::std::result::Result::Ok(())
 			}
 		});
@@ -244,7 +245,8 @@ fn expand_enum_reflect(
 				arms.get.push(quote! {
 					#index => match self {
 						#ident::#variant_ident { #(#field_idents: #bindings),* } => {
-							#(#crate_path::BinSerialize::serialize(#bindings, buffer);)*
+							#(#crate_path::BinSerialize::serialize(#bindings, buffer)
+								.map_err(#crate_path::BinReflectError::Serialize)?;)*
 							::std::result::Result::Ok(())
 						}
 						_ => ::std::result::Result::Err(
@@ -286,7 +288,8 @@ fn expand_enum_reflect(
 				arms.get.push(quote! {
 					#index => match self {
 						#ident::#variant_ident(#(#bindings),*) => {
-							#(#crate_path::BinSerialize::serialize(#bindings, buffer);)*
+							#(#crate_path::BinSerialize::serialize(#bindings, buffer)
+								.map_err(#crate_path::BinReflectError::Serialize)?;)*
 							::std::result::Result::Ok(())
 						}
 						_ => ::std::result::Result::Err(

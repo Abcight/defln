@@ -17,7 +17,7 @@ fn skipped_fields_default_on_deserialize() {
 		transient: Some(String::from("runtime only")),
 	};
 
-	let bytes = to_bytes(&value);
+	let bytes = to_bytes(&value).expect("serialize");
 	let restored = from_bytes::<SkipSample>(&bytes).expect("deserialize");
 	assert_eq!(restored.id, 7);
 	assert_eq!(restored.name, "alpha");
@@ -42,7 +42,7 @@ fn skipped_non_serializable_fields_compile_and_round_trip() {
 		cache: Some(NotSerializable),
 	};
 
-	let bytes = to_bytes(&value);
+	let bytes = to_bytes(&value).expect("serialize");
 	let restored = from_bytes::<SkipNonSerialize>(&bytes).expect("deserialize");
 	assert_eq!(restored.id, 7);
 	assert!(restored.cache.is_none());

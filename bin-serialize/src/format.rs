@@ -44,7 +44,7 @@ fn zero_width_len_exceeded() -> BinError {
 /// Validates a collection element count against remaining input bytes and the
 /// zero-wire-width allocation/iteration cap without adding per-element work.
 #[inline]
-pub(crate) fn ensure_collection_len<T>(
+pub fn ensure_collection_len<T>(
 	len: usize,
 	remaining_bytes: usize,
 	fixed_width: Option<usize>,
@@ -76,12 +76,6 @@ pub(crate) fn ensure_collection_len<T>(
 
 #[cold]
 #[inline(never)]
-fn panic_quic_len_overflow(value: u64) -> ! {
-	panic!("binary length {value} exceeds QUIC varint maximum {MAX_QUIC_LEN}");
-}
-
-#[cold]
-#[inline(never)]
 fn unexpected_eof_at(needed: usize, remaining: usize) -> BinError {
 	BinError::UnexpectedEof { needed, remaining }
 }
@@ -99,7 +93,7 @@ pub(crate) fn length_overflow(value: u64) -> BinError {
 }
 
 #[inline]
-pub(crate) fn write_len(buffer: &mut Vec<u8>, len: usize) {
+pub fn write_len(buffer: &mut Vec<u8>, len: usize) -> BinResult<()> {
 	let value = len as u64;
 	if value <= 0x3f {
 		buffer.push(value as u8);
@@ -110,22 +104,24 @@ pub(crate) fn write_len(buffer: &mut Vec<u8>, len: usize) {
 	} else if value <= MAX_QUIC_LEN {
 		buffer.extend_from_slice(&(value | (0b11 << 62)).to_be_bytes());
 	} else {
-		panic_quic_len_overflow(value);
+		return Err(length_overflow(value));
 	}
+	Ok(())
 }
 
 #[inline]
-pub(crate) fn serialized_len_prefix(len: usize) -> usize {
+pub fn serialized_len_prefix(len: usize) -> BinResult<usize> {
 	match len as u64 {
-		0..=0x3f => 1,
-		0x40..=0x3fff => 2,
-		0x4000..=0x3fff_ffff => 4,
-		_ => 8,
+		0..=0x3f => Ok(1),
+		0x40..=0x3fff => Ok(2),
+		0x4000..=0x3fff_ffff => Ok(4),
+		0x4000_0000..=MAX_QUIC_LEN => Ok(8),
+		value => Err(length_overflow(value)),
 	}
 }
 
 #[inline]
-pub(crate) fn read_len(reader: &mut BinReader<'_>) -> BinResult<usize> {
+pub fn read_len(reader: &mut BinReader<'_>) -> BinResult<usize> {
 	let first = reader.read_u8()?;
 	if first < 0x40 {
 		return Ok(usize::from(first));
@@ -143,16 +139,17 @@ pub(crate) fn read_len(reader: &mut BinReader<'_>) -> BinResult<usize> {
 
 #[cold]
 fn read_len_multibyte(reader: &mut BinReader<'_>, first: u8) -> BinResult<usize> {
-	let prefix_len = 1usize << (first >> 6);
+	let tag = first >> 6;
+	let prefix_len = 1usize << tag;
 	let mut value = u64::from(first & 0x3f);
 	for byte in reader.read_exact(prefix_len - 1)? {
 		value = (value << 8) | u64::from(*byte);
 	}
-	validate_len(value, prefix_len)
+	validate_len(value, tag)
 }
 
 #[inline]
-pub(crate) fn read_len_at_with_prefix_len(
+pub fn read_len_at_with_prefix_len(
 	bytes: &[u8],
 	offset: usize,
 ) -> BinResult<(usize, usize)> {
@@ -169,27 +166,27 @@ fn read_len_at_multibyte(
 	offset: usize,
 	first: u8,
 ) -> BinResult<(usize, usize)> {
-	let prefix_len = 1usize << (first >> 6);
+	let tag = first >> 6;
+	let prefix_len = 1usize << tag;
 	ensure_len_at(bytes, offset, prefix_len)?;
 	let mut value = u64::from(first & 0x3f);
 	for byte in &bytes[offset + 1..offset + prefix_len] {
 		value = (value << 8) | u64::from(*byte);
 	}
-	Ok((validate_len(value, prefix_len)?, prefix_len))
+	Ok((validate_len(value, tag)?, prefix_len))
 }
 
-pub(crate) fn validate_len(value: u64, prefix_len: usize) -> BinResult<usize> {
-	let minimum = match prefix_len {
-		1 => 0,
-		2 => 0x40,
-		4 => 0x4000,
-		8 => 0x4000_0000,
-		_ => unreachable!("QUIC lengths have a 1, 2, 4, or 8 byte prefix"),
+pub(crate) fn validate_len(value: u64, tag: u8) -> BinResult<usize> {
+	let minimum = match tag {
+		0 => 0,
+		1 => 0x40,
+		2 => 0x4000,
+		_ => 0x4000_0000,
 	};
 	if value < minimum {
-		return Err(BinError::NonCanonicalLength(value));
+		return Err(non_canonical_length(value));
 	}
-	usize::try_from(value).map_err(|_| BinError::LengthOverflow(value))
+	usize::try_from(value).map_err(|_| length_overflow(value))
 }
 
 #[inline]
@@ -235,8 +232,9 @@ mod tests {
 	#[test]
 	fn primitives_round_trip() {
 		let input = (7u8, -2i16, 10u64, 3.5f32, true, 'z');
+		let bytes = to_bytes(&input).expect("serialize");
 		assert_eq!(
-			from_bytes::<(u8, i16, u64, f32, bool, char)>(&to_bytes(&input)),
+			from_bytes::<(u8, i16, u64, f32, bool, char)>(&bytes),
 			Ok(input)
 		);
 	}
@@ -249,21 +247,23 @@ mod tests {
 
 		let input = (String::from("hello"), Some([1u8, 2, 3]), map);
 		type Input = (String, Option<[u8; 3]>, BTreeMap<String, Vec<u16>>);
-		assert_eq!(from_bytes::<Input>(&to_bytes(&input)), Ok(input));
+		let bytes = to_bytes(&input).expect("serialize");
+		assert_eq!(from_bytes::<Input>(&bytes), Ok(input));
 	}
 
 	#[test]
 	fn cow_str_round_trip_deserializes_owned() {
 		let input: Cow<'static, str> = Cow::Borrowed("hello");
-		let output = from_bytes::<Cow<'static, str>>(&to_bytes(&input))
-			.expect("deserialize cow");
+		let bytes = to_bytes(&input).expect("serialize");
+		let output =
+			from_bytes::<Cow<'static, str>>(&bytes).expect("deserialize cow");
 		assert_eq!(output, input);
 		assert!(matches!(output, Cow::Owned(_)));
 	}
 
 	#[test]
 	fn detects_trailing_bytes() {
-		let mut bytes = to_bytes(&5u8);
+		let mut bytes = to_bytes(&5u8).expect("serialize");
 		bytes.push(9);
 		assert_eq!(from_bytes::<u8>(&bytes), Err(BinError::TrailingBytes(1)));
 	}
@@ -271,11 +271,11 @@ mod tests {
 	#[test]
 	fn serialize_into_replaces_reused_buffer_contents() {
 		let mut buffer = vec![99; 64];
-		5u32.serialize_into(&mut buffer);
-		assert_eq!(buffer, to_bytes(&5u32));
+		5u32.serialize_into(&mut buffer).expect("serialize_into");
+		assert_eq!(buffer, to_bytes(&5u32).expect("serialize"));
 
-		9u32.serialize_into(&mut buffer);
-		assert_eq!(buffer, to_bytes(&9u32));
+		9u32.serialize_into(&mut buffer).expect("serialize_into");
+		assert_eq!(buffer, to_bytes(&9u32).expect("serialize"));
 	}
 
 	#[test]
@@ -288,7 +288,7 @@ mod tests {
 			(16_384, vec![0x80, 0x00, 0x40, 0x00]),
 		] {
 			let values = vec![0u8; len];
-			let bytes = to_bytes(&values);
+			let bytes = to_bytes(&values).expect("serialize");
 			assert_eq!(&bytes[..expected_prefix.len()], expected_prefix);
 			assert_eq!(from_bytes::<Vec<u8>>(&bytes), Ok(values));
 		}
@@ -301,10 +301,16 @@ mod tests {
 
 	#[cfg(target_pointer_width = "64")]
 	#[test]
-	#[should_panic(expected = "exceeds QUIC varint maximum")]
-	fn write_len_panics_above_quic_maximum() {
+	fn write_len_rejects_above_quic_maximum() {
 		let mut buf = Vec::new();
-		write_len(&mut buf, (MAX_QUIC_LEN + 1) as usize);
+		assert_eq!(
+			write_len(&mut buf, (MAX_QUIC_LEN + 1) as usize),
+			Err(BinError::LengthOverflow(MAX_QUIC_LEN + 1))
+		);
+		assert_eq!(
+			serialized_len_prefix((MAX_QUIC_LEN + 1) as usize),
+			Err(BinError::LengthOverflow(MAX_QUIC_LEN + 1))
+		);
 	}
 
 	#[test]
@@ -312,7 +318,7 @@ mod tests {
 		for byte in 0u8..=255 {
 			let expected: [bool; 8] =
 				std::array::from_fn(|bit| (byte & (1 << bit)) != 0);
-			let encoded = to_bytes(&expected);
+			let encoded = to_bytes(&expected).expect("serialize");
 			assert_eq!(encoded, vec![byte]);
 			assert_eq!(from_bytes::<[bool; 8]>(&encoded), Ok(expected));
 			assert_eq!(
@@ -322,12 +328,12 @@ mod tests {
 		}
 
 		let arr17: [bool; 17] = std::array::from_fn(|i| (i * 5 + 1) % 3 == 0);
-		let encoded17 = to_bytes(&arr17);
+		let encoded17 = to_bytes(&arr17).expect("serialize");
 		assert_eq!(encoded17.len(), 3);
 		assert_eq!(from_bytes::<[bool; 17]>(&encoded17), Ok(arr17));
 
 		let arr0: [bool; 0] = [];
-		let encoded0 = to_bytes(&arr0);
+		let encoded0 = to_bytes(&arr0).expect("serialize");
 		assert!(encoded0.is_empty());
 		assert_eq!(from_bytes::<[bool; 0]>(&encoded0), Ok(arr0));
 	}
@@ -336,7 +342,7 @@ mod tests {
 	#[test]
 	fn write_len_accepts_quic_maximum() {
 		let mut buf = Vec::new();
-		write_len(&mut buf, MAX_QUIC_LEN as usize);
+		write_len(&mut buf, MAX_QUIC_LEN as usize).expect("write max quic len");
 		assert_eq!(buf, vec![0xff; 8]);
 		let mut reader = BinReader::new(&buf);
 		assert_eq!(read_len(&mut reader), Ok(MAX_QUIC_LEN as usize));

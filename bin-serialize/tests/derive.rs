@@ -44,7 +44,7 @@ fn derives_named_structs_recursively() {
 		],
 	};
 
-	let bytes = to_bytes(&header);
+	let bytes = to_bytes(&header).unwrap();
 	assert_eq!(from_bytes::<LevelHeader>(&bytes), Ok(header));
 }
 
@@ -59,8 +59,8 @@ fn rejects_invalid_utf8_strings() {
 #[test]
 fn derives_tuple_and_unit_structs() {
 	let pos = TilePos(-4, 9);
-	assert_eq!(from_bytes::<TilePos>(&to_bytes(&pos)), Ok(pos));
-	assert_eq!(from_bytes::<Empty>(&to_bytes(&Empty)), Ok(Empty));
+	assert_eq!(from_bytes::<TilePos>(&to_bytes(&pos).unwrap()), Ok(pos));
+	assert_eq!(from_bytes::<Empty>(&to_bytes(&Empty).unwrap()), Ok(Empty));
 }
 
 #[derive(Debug, PartialEq, BinSerialize)]
@@ -112,7 +112,7 @@ fn derives_fixed_strategies_and_direct_field_accessors() {
 			tile: 3,
 		},
 	];
-	let bytes = to_bytes(&messages);
+	let bytes = to_bytes(&messages).unwrap();
 
 	assert_eq!(
 		deserialize_vec_element::<FixedMessage>(&bytes, 1),
@@ -137,7 +137,7 @@ fn derives_fixed_strategies_and_direct_field_accessors() {
 #[test]
 fn vectors_of_bytes_use_the_bulk_sequence_path() {
 	let values = vec![3u8, 7, 11];
-	let bytes = to_bytes(&values);
+	let bytes = to_bytes(&values).unwrap();
 	assert_eq!(bytes, [3, 3, 7, 11]);
 	assert_eq!(from_bytes::<Vec<u8>>(&bytes), Ok(values));
 }
@@ -145,7 +145,7 @@ fn vectors_of_bytes_use_the_bulk_sequence_path() {
 #[test]
 fn deserializes_indexed_variable_sequence_element() {
 	let values = vec![String::from("short"), String::from("longer value")];
-	let bytes = to_bytes(&values);
+	let bytes = to_bytes(&values).unwrap();
 	assert_eq!(&bytes[..3], &[2, 5, 12]);
 	assert_eq!(
 		deserialize_vec_element::<String>(&bytes, 1),
@@ -166,7 +166,7 @@ fn string_collections_validate_element_boundaries() {
 	);
 
 	let values = [String::from("a"), String::from("bc")];
-	let bytes = to_bytes(&values);
+	let bytes = to_bytes(&values).unwrap();
 	assert_eq!(bytes, [1, 2, b'a', b'b', b'c']);
 	assert_eq!(from_bytes::<[String; 2]>(&bytes), Ok(values));
 }
@@ -183,7 +183,7 @@ fn string_sequence_size_traversal_supports_following_fields() {
 		names: vec![String::from("alpha"), String::from("beta")],
 		note: String::from("after collection"),
 	};
-	let bytes = to_bytes(&value);
+	let bytes = to_bytes(&value).unwrap();
 	assert_eq!(
 		StringCollectionEnvelope::deserialize_note(&bytes),
 		Ok(String::from("after collection"))
@@ -193,7 +193,7 @@ fn string_sequence_size_traversal_supports_following_fields() {
 #[test]
 fn array_walkers_compose_the_element_walker() {
 	let arrays = vec![[1u32, 2], [3, 4]];
-	let bytes = to_bytes(&arrays);
+	let bytes = to_bytes(&arrays).unwrap();
 	assert_eq!(deserialize_vec_element::<[u32; 2]>(&bytes, 1), Ok([3, 4]));
 }
 
@@ -208,7 +208,7 @@ fn fixed_serialization_composes_without_intermediate_buffers() {
 		values: [3, 4],
 	};
 	let mut buffer = vec![99; 128];
-	value.serialize_into(&mut buffer);
+	value.serialize_into(&mut buffer).unwrap();
 
 	assert_eq!(buffer.len(), 11);
 	assert_eq!(from_bytes::<NestedFixedMessage>(&buffer), Ok(value));
@@ -223,7 +223,7 @@ fn packs_boolean_arrays_and_propagates_their_fixed_size() {
 			true, false, true, true, false, false, false, true, true, false,
 		],
 	};
-	let bytes = to_bytes(&flags);
+	let bytes = to_bytes(&flags).unwrap();
 	assert_eq!(bytes, [0b1000_1101, 0b0000_0001]);
 	assert_eq!(from_bytes::<PackedFlags>(&bytes), Ok(flags));
 }
@@ -251,7 +251,7 @@ fn variable_structs_write_fixed_fields_before_the_variable_tail() {
 		value: 0x0102_0304,
 		flags: 0x0506,
 	};
-	let bytes = to_bytes(&message);
+	let bytes = to_bytes(&message).unwrap();
 	assert_eq!(bytes, [b'A', b'B', 4, 3, 2, 1, 6, 5, 2, b'o', b'k']);
 	assert_eq!(
 		FixedPrefixMessage::serialized_len_at(&bytes, 0),
@@ -286,7 +286,7 @@ fn direct_accessors_scan_only_preceding_variable_fields() {
 		value: 42,
 	};
 	assert_eq!(
-		VariableMessage::deserialize_value(&to_bytes(&message)),
+		VariableMessage::deserialize_value(&to_bytes(&message).unwrap()),
 		Ok(42)
 	);
 }
@@ -297,7 +297,7 @@ fn variable_types_use_exact_regions() {
 		name: String::from("variable width"),
 		value: 42,
 	};
-	let bytes = to_bytes(&message);
+	let bytes = to_bytes(&message).unwrap();
 	let mut destination = vec![0; bytes.len()];
 	message
 		.encode_region(&mut destination)
@@ -335,10 +335,10 @@ fn derives_enums_with_stable_tags() {
 	];
 
 	for edit in edits {
-		assert_eq!(from_bytes::<TileEdit>(&to_bytes(&edit)), Ok(edit));
+		assert_eq!(from_bytes::<TileEdit>(&to_bytes(&edit).unwrap()), Ok(edit));
 	}
 
-	let invalid_tag = to_bytes(&99u32);
+	let invalid_tag = to_bytes(&99u32).unwrap();
 	assert_eq!(
 		from_bytes::<TileEdit>(&invalid_tag),
 		Err(BinError::InvalidEnumTag {

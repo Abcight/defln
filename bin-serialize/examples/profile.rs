@@ -104,7 +104,7 @@ fn repeated_strings() -> Vec<RepeatedStrings> {
 fn profile_encode<T: BinSerialize>(values: &Vec<T>, iterations: usize) {
 	let mut buffer = Vec::new();
 	for _ in 0..iterations {
-		values.serialize_into(&mut buffer);
+		values.serialize_into(&mut buffer).expect("encode");
 		black_box(buffer.as_slice());
 	}
 }
@@ -113,7 +113,7 @@ fn profile_decode<T: BinSerialize<DeserTarget = T>>(
 	values: &Vec<T>,
 	iterations: usize,
 ) {
-	let bytes = to_bytes(values);
+	let bytes = to_bytes(values).expect("encode");
 	for _ in 0..iterations {
 		black_box(from_bytes::<Vec<T>>(&bytes).expect("decode"));
 	}
@@ -129,18 +129,18 @@ fn main() {
 		"encode" => {
 			let mut buffer = Vec::new();
 			for _ in 0..ENCODE_ITERATIONS {
-				messages.serialize_into(&mut buffer);
+				messages.serialize_into(&mut buffer).expect("encode");
 				black_box(buffer.as_slice());
 			}
 		}
 		"decode" => {
-			let bytes = to_bytes(&messages);
+			let bytes = to_bytes(&messages).expect("encode");
 			for _ in 0..DECODE_ITERATIONS {
 				black_box(from_bytes::<Vec<FixedMessage>>(&bytes).expect("decode"));
 			}
 		}
 		"partial" => {
-			let bytes = black_box(to_bytes(&messages[0]));
+			let bytes = black_box(to_bytes(&messages[0]).expect("encode"));
 			let mut values = 0;
 			for _ in 0..PARTIAL_ITERATIONS {
 				for _ in 0..PARTIAL_BATCH_SIZE {

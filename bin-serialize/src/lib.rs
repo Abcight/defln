@@ -19,7 +19,7 @@
 //!     flags: [true, false, true, false],
 //! };
 //!
-//! let bytes = packet.to_bytes();
+//! let bytes = packet.to_bytes().unwrap();
 //! assert_eq!(from_bytes::<Packet>(&bytes), Ok(packet));
 //!
 //! // Fixed-width fields are placed upfront so generated accessors read them
@@ -28,7 +28,7 @@
 //!
 //! // Decode a value from a prefix when multiple values are concatenated.
 //! let mut stream = bytes.clone();
-//! 99u32.serialize(&mut stream);
+//! 99u32.serialize(&mut stream).unwrap();
 //! let (_, used) = from_bytes_prefix::<Packet>(&stream).unwrap();
 //! assert_eq!(from_bytes::<u32>(&stream[used..]), Ok(99));
 //! ```
@@ -100,13 +100,25 @@
 //!   selecting fixed-width bulk encoding when `[T; N]` has a fixed width.
 //! - `Vec<u8>` / `[u8]` ([`ByteSequenceAlgorithm`]): QUIC byte length followed
 //!   by raw bytes.
-//! - `Vec<bool>`: uses [`FixedSequenceAlgorithm`] (1 byte per `bool`, **not**
-//!   bit-packed).
+//! - `Vec<bool>` ([`PackedBoolSequenceAlgorithm`]): bit-packed LSB-first into
+//!   `len.div_ceil(8)` bytes after the QUIC length prefix.
+//! - `Vec<Option<T>>` ([`ColumnarOptionAlgorithm`]): QUIC count, bit-packed
+//!   presence bitmap (`1` = `Some`, `0` = `None`), followed by all `Some`
+//!   values encoded via `T::SequenceAlgorithm`.
+//! - `Vec<Result<T, E>>` ([`ColumnarResultAlgorithm`]): QUIC count, bit-packed
+//!   tag bitmap (`0` = `Ok`, `1` = `Err`), followed by all `Ok` values and all
+//!   `Err` values via their respective `SequenceAlgorithm`s.
+//! - `Vec<Vec<T>>` ([`ColumnarVecAlgorithm`]): QUIC outer count, all inner
+//!   QUIC element counts upfront, followed by all inner elements flattened into
+//!   `T::SequenceAlgorithm`.
 //! - `Vec<T>`, `[T]`, `Cow<'a, [T]>`, `Box<[T]>`, `Arc<[T]>`, `Rc<[T]>`:
 //!   delegates to `T::SequenceAlgorithm` (identical wire layout to `[T]`,
 //!   including [`ByteSequenceAlgorithm`] for `[u8]`,
-//!   [`PrimitiveSequenceAlgorithm`] for fixed-width numeric primitives, and
-//!   [`StringCollectionAlgorithm`] for `[String]`).
+//!   [`PrimitiveSequenceAlgorithm`] for fixed-width numeric primitives,
+//!   [`PackedBoolSequenceAlgorithm`] for `[bool]`,
+//!   [`StringCollectionAlgorithm`] for `[String]`, and
+//!   [`ColumnarSequenceAlgorithm`] for derived non-fixed structs, enums, and
+//!   tuples).
 //! - `VecDeque<T>`, `LinkedList<T>`, `HashSet<T, S>`, `BTreeSet<T>`: QUIC
 //!   element count followed by elements (any `S: BuildHasher + Default`).
 //!   `HashSet` serializes in iteration order (non-deterministic with
@@ -149,6 +161,11 @@
 //! - **Default structs (variable-width)**: **all fixed-width active fields
 //!   (`T::FIXED_WIDTH.is_some()`) are serialized first in declaration order,
 //!   followed by all variable-width active fields in declaration order.**
+//!   Sequences (`Vec<Self>`, `[Self]`) use [`ColumnarSequenceAlgorithm`],
+//!   storing each active field as a contiguous column in the same fixed-first
+//!   order, and named structs also generate
+//!   `deserialize_column_<field>(bytes: &[u8]) -> BinResult<Vec<FieldType>>`
+//!   column projection accessors.
 //!   Fields annotated with `#[bin_serialize(skip)]` are omitted from the wire
 //!   format and initialized with [`Default::default()`] on deserialization.
 //! - **`#[bin_serialize(fixed)]` structs**: every active field must have
@@ -164,8 +181,14 @@
 //!
 //! ## Enums (`#[derive(BinSerialize)]`)
 //!
-//! - Encoded as a 4-byte little-endian `u32` variant tag followed by the active
-//!   variant's fields in declaration order (without fixed/variable reordering).
+//! - Single values are encoded as a 4-byte little-endian `u32` variant tag
+//!   followed by the active variant's fields in declaration order (without
+//!   fixed/variable reordering).
+//! - Sequences (`Vec<Self>`, `[Self]`) use [`ColumnarSequenceAlgorithm`],
+//!   storing a compact dense variant-index column (`0` bytes for 1 variant,
+//!   bit-packed for 2 variants, `u8` for `<= 256` variants, `u16` for
+//!   `<= 65_536`, `u32` otherwise) followed by one columnar payload bucket per
+//!   populated structural variant (unit variants emit no payload bucket).
 //! - Variant tags start at `0` and increment by `1` from the previous variant,
 //!   honoring explicit `u32` literal discriminants (e.g. `V2 = 10`). Duplicate
 //!   or out-of-range tags are rejected at compile time.
@@ -215,7 +238,7 @@
 //! - `simd-utf8`: uses `simdutf8` for SIMD-accelerated UTF-8 validation during
 //!   string deserialization.
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_op_in_unsafe_fn)]
 
 mod algorithms;
 mod api;
@@ -225,9 +248,11 @@ mod impls;
 mod reader;
 
 pub use algorithms::{
-	AdaptiveSequenceAlgorithm, ByteSequenceAlgorithm, FixedSequenceAlgorithm,
-	PackedBoolArrayAlgorithm, PrimitiveSequenceAlgorithm, ScanningSequenceAlgorithm,
-	StandardArrayAlgorithm, StringCollectionAlgorithm,
+	AdaptiveSequenceAlgorithm, ByteSequenceAlgorithm, ColumnarOptionAlgorithm,
+	ColumnarResultAlgorithm, ColumnarSequenceAlgorithm, ColumnarVecAlgorithm,
+	FixedSequenceAlgorithm, PackedBoolArrayAlgorithm, PackedBoolSequenceAlgorithm,
+	PrimitiveSequenceAlgorithm, ScanningSequenceAlgorithm, StandardArrayAlgorithm,
+	StringCollectionAlgorithm, UnitEnumSequenceAlgorithm,
 };
 #[cfg(feature = "parallel")]
 pub use api::{BinDeserializePromise, spawn_deserialize_range};
@@ -242,11 +267,17 @@ pub use reader::BinReader;
 
 #[doc(hidden)]
 pub mod __private {
+	pub use crate::algorithms::{count_bitmap_ones, read_bit_at, write_bitmask_iter};
 	pub use crate::api::{
-		ValidatedRegionMode, decode_region_via_deserialize,
+		ColumnInitGuard, ColumnTracker, ColumnarSequence, DirectColumnMeasure,
+		DirectColumnWriter, RawMutPtr, UninitSliceWriter, UnitEnumColumn,
+		ValidatedRegionMode, assert_send, decode_region_via_deserialize,
 		encode_region_via_serialize,
 	};
-	pub use crate::format::ensure_len_at;
+	pub use crate::format::{
+		ensure_collection_len, ensure_len_at, read_len, read_len_at_with_prefix_len,
+		serialized_len_prefix, write_len,
+	};
 
 	pub mod par {
 		#[cfg(feature = "parallel")]

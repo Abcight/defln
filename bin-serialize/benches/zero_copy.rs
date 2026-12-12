@@ -30,7 +30,7 @@ fn main() {
 	verify_all_round_trip(&frame);
 
 	// Verify selective-read invariants before timing.
-	let bs_late = to_bytes(&late);
+	let bs_late = to_bytes(&late).expect("encode");
 	assert_eq!(
 		LateTailMessage::deserialize_tail_tag(&bs_late).expect("tail_tag"),
 		late.tail_tag
@@ -86,7 +86,7 @@ fn main() {
 	print_wire_sizes(
 		"HashMap<String, SparseRecord> (4096 entries)",
 		&[
-			("bin-serialize", to_bytes(&hmap).len()),
+			("bin-serialize", to_bytes(&hmap).expect("encode").len()),
 			("bitcode", bitcode::encode(&hmap).len()),
 			(
 				"bincode (fixed)",
@@ -115,7 +115,7 @@ mod selective_fixed_field {
 
 	#[divan::bench]
 	fn bin_serialize_accessor(bencher: Bencher) {
-		let bytes = to_bytes(&complex_message());
+		let bytes = to_bytes(&complex_message()).expect("encode");
 		bencher.bench_local(|| {
 			ComplexMessage::deserialize_interesting_value(black_box(&bytes))
 				.expect("decode")
@@ -191,7 +191,7 @@ mod selective_late_variable_field {
 	/// it upfront, so this stays O(1).
 	#[divan::bench]
 	fn bin_serialize_reordered_fixed_tail_checksum(bencher: Bencher) {
-		let bytes = to_bytes(&late_tail_message());
+		let bytes = to_bytes(&late_tail_message()).expect("encode");
 		bencher.bench_local(|| {
 			LateTailMessage::deserialize_tail_checksum(black_box(&bytes))
 				.expect("decode")
@@ -203,7 +203,7 @@ mod selective_late_variable_field {
 	/// `serialized_len_at` in O(N) AND heap-allocate the `String`.
 	#[divan::bench]
 	fn bin_serialize_accessor_tail_tag(bencher: Bencher) {
-		let bytes = to_bytes(&late_tail_message());
+		let bytes = to_bytes(&late_tail_message()).expect("encode");
 		bencher.bench_local(|| {
 			LateTailMessage::deserialize_tail_tag(black_box(&bytes)).expect("decode")
 		});
@@ -270,7 +270,7 @@ mod selective_multi_field {
 
 	#[divan::bench]
 	fn bin_serialize_5_accessors(bencher: Bencher) {
-		let bytes = to_bytes(&wide_struct());
+		let bytes = to_bytes(&wide_struct()).expect("encode");
 		bencher.bench_local(|| {
 			let f0 = WideStruct::deserialize_f0(black_box(&bytes)).expect("f0");
 			let f9 = WideStruct::deserialize_f9(black_box(&bytes)).expect("f9");
@@ -285,7 +285,7 @@ mod selective_multi_field {
 
 	#[divan::bench]
 	fn bin_serialize_full_decode(bencher: Bencher) {
-		let bytes = to_bytes(&wide_struct());
+		let bytes = to_bytes(&wide_struct()).expect("encode");
 		bencher.bench_local(|| {
 			let w = from_bytes::<WideStruct>(black_box(&bytes)).expect("decode");
 			(w.f0, w.f9, w.s1, w.tail_a, w.tail_b)
@@ -335,7 +335,7 @@ mod random_vec_index {
 
 	#[divan::bench]
 	fn fixed_struct_bin_serialize(bencher: Bencher) {
-		let bytes = to_bytes(&fixed_messages(4_096));
+		let bytes = to_bytes(&fixed_messages(4_096)).expect("encode");
 		bencher.bench_local(|| {
 			deserialize_vec_element::<FixedMessage>(black_box(&bytes), LAST)
 				.expect("elem")
@@ -363,7 +363,7 @@ mod random_vec_index {
 
 	#[divan::bench]
 	fn variable_struct_bin_serialize(bencher: Bencher) {
-		let bytes = to_bytes(&sparse_records(4_096));
+		let bytes = to_bytes(&sparse_records(4_096)).expect("encode");
 		bencher.bench_local(|| {
 			deserialize_vec_element::<SparseRecord>(black_box(&bytes), LAST)
 				.expect("elem")
@@ -391,7 +391,7 @@ mod random_vec_index {
 
 	#[divan::bench]
 	fn vec_string_bin_serialize(bencher: Bencher) {
-		let bytes = to_bytes(&short_strings(4_096));
+		let bytes = to_bytes(&short_strings(4_096)).expect("encode");
 		bencher.bench_local(|| {
 			deserialize_vec_element::<String>(black_box(&bytes), LAST).expect("elem")
 		});
@@ -453,7 +453,7 @@ mod map_lookup {
 
 	#[divan::bench]
 	fn hashmap_bin_serialize_full_decode_lookup(bencher: Bencher) {
-		let bytes = to_bytes(&string_map(4_096));
+		let bytes = to_bytes(&string_map(4_096)).expect("encode");
 		bencher.bench_local(|| {
 			let map = from_bytes::<HashMap<String, SparseRecord>>(black_box(&bytes))
 				.expect("decode");
@@ -512,7 +512,7 @@ mod map_lookup {
 
 	#[divan::bench]
 	fn btreemap_bin_serialize_full_decode_lookup(bencher: Bencher) {
-		let bytes = to_bytes(&btree_map(4_096));
+		let bytes = to_bytes(&btree_map(4_096)).expect("encode");
 		let key = 2048 * 7 + 3;
 		bencher.bench_local(|| {
 			let map = from_bytes::<BTreeMap<u64, SparseRecord>>(black_box(&bytes))
@@ -570,7 +570,7 @@ mod borrowed_decode {
 
 	#[divan::bench]
 	fn bin_serialize_owned(bencher: Bencher) {
-		let bytes = to_bytes(&owned_log_frame());
+		let bytes = to_bytes(&owned_log_frame()).expect("encode");
 		bencher.bench_local(|| {
 			from_bytes::<OwnedLogFrame>(black_box(&bytes)).expect("decode")
 		});
@@ -589,7 +589,7 @@ mod borrowed_decode {
 			user_agent: std::borrow::Cow::Borrowed(&owned.user_agent),
 			body: std::borrow::Cow::Borrowed(&owned.body),
 		};
-		let bytes = to_bytes(&cow);
+		let bytes = to_bytes(&cow).expect("encode");
 		bencher.bench_local(|| {
 			from_bytes::<CowLogFrame<'static>>(black_box(&bytes)).expect("decode")
 		});
@@ -619,12 +619,24 @@ mod borrowed_decode {
 mod column_scan_vs_row_index {
 	use super::*;
 
-	/// Baseline: summing `row.f0` across all 1,024 rows requires full decode
-	/// today in `bin-serialize`; with columnar `Vec<T>`, a direct column scan
-	/// touches only 8 KiB contiguously.
+	/// Columnar projection: `WideStruct::deserialize_column_f0` reads only the
+	/// contiguous `f0` column (8 KiB) without decoding the other 19 fields.
+	#[divan::bench]
+	fn sum_f0_bin_serialize_column_projection(bencher: Bencher) {
+		let bytes = to_bytes(&wide_structs(1_024)).expect("encode");
+		bencher.bench_local(|| {
+			WideStruct::deserialize_column_f0(black_box(&bytes))
+				.expect("column")
+				.iter()
+				.copied()
+				.sum::<u64>()
+		});
+	}
+
+	/// Baseline: summing `row.f0` via full decode.
 	#[divan::bench]
 	fn sum_f0_bin_serialize_full_decode(bencher: Bencher) {
-		let bytes = to_bytes(&wide_structs(1_024));
+		let bytes = to_bytes(&wide_structs(1_024)).expect("encode");
 		bencher.bench_local(|| {
 			from_bytes::<Vec<WideStruct>>(black_box(&bytes))
 				.expect("decode")
@@ -675,7 +687,7 @@ mod column_scan_vs_row_index {
 	/// across 20 distant columns.
 	#[divan::bench]
 	fn row_512_bin_serialize_vec_element(bencher: Bencher) {
-		let bytes = to_bytes(&wide_structs(1_024));
+		let bytes = to_bytes(&wide_structs(1_024)).expect("encode");
 		bencher.bench_local(|| {
 			deserialize_vec_element::<WideStruct>(black_box(&bytes), 512)
 				.expect("elem")
