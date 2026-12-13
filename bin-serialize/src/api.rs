@@ -1,6 +1,7 @@
 use crate::error::{BinError, BinReflectError, BinResult};
 use crate::format::{
-	ensure_collection_len, ensure_len_at, read_len_at_with_prefix_len,
+	ensure_collection_len, ensure_len_at, read_len, read_len_at_with_prefix_len,
+	serialized_len_prefix, write_len,
 };
 use crate::reader::BinReader;
 use std::mem::MaybeUninit;
@@ -150,7 +151,7 @@ impl<'a> BinReader<'a> {
 	}
 }
 
-pub fn encode_region_via_serialize<T: BinSerialize + ?Sized>(
+pub(crate) fn encode_region_via_serialize<T: BinSerialize + ?Sized>(
 	value: &T,
 	destination: &mut [u8],
 ) -> BinResult<()> {
@@ -166,7 +167,7 @@ pub fn encode_region_via_serialize<T: BinSerialize + ?Sized>(
 	Ok(())
 }
 
-pub fn decode_region_via_deserialize<T: BinSerialize + ?Sized>(
+pub(crate) fn decode_region_via_deserialize<T: BinSerialize + ?Sized>(
 	bytes: &[u8],
 ) -> BinResult<T::DeserTarget> {
 	let mut reader = BinReader::new(bytes);
@@ -226,44 +227,10 @@ pub(crate) fn serialized_len_of_sequence<T: BinSerialize>(
 	let values_offset = offset
 		.checked_add(prefix_len)
 		.ok_or(BinError::LengthOverflow(prefix_len as u64))?;
-	ensure_len_at(bytes, values_offset, 0)?;
-	ensure_collection_len::<T::DeserTarget>(
-		len,
-		bytes.len() - values_offset,
-		T::FIXED_WIDTH,
-		0,
-	)?;
-	if len == 0 {
-		return Ok(prefix_len);
-	}
-	let last_offset = sequence_value_offset::<T>(bytes, values_offset, len - 1)?;
-	let end = advance_by_value::<T>(bytes, last_offset)?;
-	Ok(end - offset)
-}
-
-pub(crate) fn deserialize_sequence_element<T: BinSerialize>(
-	bytes: &[u8],
-	offset: usize,
-	index: usize,
-) -> BinResult<T::DeserTarget> {
-	let (len, prefix_len) = read_len_at_with_prefix_len(bytes, offset)?;
-	if index >= len {
-		return Err(BinError::IndexOutOfBounds { index, len });
-	}
-	let values_offset = offset
-		.checked_add(prefix_len)
-		.ok_or(BinError::LengthOverflow(prefix_len as u64))?;
-	ensure_len_at(bytes, values_offset, 0)?;
-	ensure_collection_len::<T::DeserTarget>(
-		len,
-		bytes.len() - values_offset,
-		T::FIXED_WIDTH,
-		0,
-	)?;
-	let value_offset = sequence_value_offset::<T>(bytes, values_offset, index)?;
-	ensure_len_at(bytes, value_offset, 0)?;
-	let mut reader = BinReader::new(&bytes[value_offset..]);
-	T::deserialize(&mut reader)
+	let col_len = column_serialized_len_at_scanning::<T>(bytes, values_offset, len)?;
+	prefix_len
+		.checked_add(col_len)
+		.ok_or(BinError::LengthOverflow(col_len as u64))
 }
 
 pub(crate) mod sealed {
@@ -615,26 +582,56 @@ pub trait SequenceColumnExt<T: BinSerialize>: sealed::Sealed {
 pub trait BinarySequenceAlgorithm<T: BinSerialize>:
 	sealed::SequenceInternalExt<T>
 {
-	fn serialize(values: &[T], buffer: &mut Vec<u8>) -> BinResult<()>;
+	#[inline]
+	fn serialize(values: &[T], buffer: &mut Vec<u8>) -> BinResult<()> {
+		write_len(buffer, values.len())?;
+		Self::serialize_column(values.iter(), values.len(), buffer)
+	}
 
-	fn serialized_len(values: &[T]) -> BinResult<usize>;
+	#[inline]
+	fn serialized_len(values: &[T]) -> BinResult<usize> {
+		let prefix = serialized_len_prefix(values.len())?;
+		let col_len = Self::column_serialized_len(values.iter(), values.len())?;
+		prefix
+			.checked_add(col_len)
+			.ok_or(BinError::LengthOverflow(col_len as u64))
+	}
 
+	#[inline]
 	fn serialized_len_at(bytes: &[u8], offset: usize) -> BinResult<usize> {
-		serialized_len_of_sequence::<T>(bytes, offset)
+		let (count, prefix_len) = read_len_at_with_prefix_len(bytes, offset)?;
+		let col_offset = offset
+			.checked_add(prefix_len)
+			.ok_or(BinError::LengthOverflow(prefix_len as u64))?;
+		let col_len = Self::column_serialized_len_at(bytes, col_offset, count)?;
+		prefix_len
+			.checked_add(col_len)
+			.ok_or(BinError::LengthOverflow(col_len as u64))
 	}
 
-	fn deserialize(reader: &mut BinReader<'_>) -> BinResult<Vec<T::DeserTarget>>;
+	#[inline]
+	fn deserialize(reader: &mut BinReader<'_>) -> BinResult<Vec<T::DeserTarget>> {
+		let count = read_len(reader)?;
+		Self::deserialize_column(reader, count)
+	}
 
+	#[inline]
 	fn deserialize_par(reader: &mut BinReader<'_>) -> BinResult<Vec<T::DeserTarget>> {
-		Self::deserialize(reader)
+		let count = read_len(reader)?;
+		Self::deserialize_column_par(reader, count)
 	}
 
+	#[inline]
 	fn deserialize_element(
 		bytes: &[u8],
 		offset: usize,
 		index: usize,
 	) -> BinResult<T::DeserTarget> {
-		deserialize_sequence_element::<T>(bytes, offset, index)
+		let (count, prefix_len) = read_len_at_with_prefix_len(bytes, offset)?;
+		let col_offset = offset
+			.checked_add(prefix_len)
+			.ok_or(BinError::LengthOverflow(prefix_len as u64))?;
+		Self::deserialize_column_element(bytes, col_offset, count, index)
 	}
 }
 
@@ -734,6 +731,21 @@ impl<'a> UninitSliceWriter<'a> {
 	}
 
 	#[inline(always)]
+	fn reserve_span(&mut self, len: usize) -> BinResult<(usize, usize)> {
+		let pos = self.pos;
+		let Some(end) = pos.checked_add(len) else {
+			return Err(BinError::LengthOverflow(len as u64));
+		};
+		if end > self.dst.len() {
+			return Err(BinError::InvalidRegionLength {
+				expected: self.dst.len(),
+				actual: end,
+			});
+		}
+		Ok((pos, end))
+	}
+
+	#[inline(always)]
 	pub fn write_u8(&mut self, byte: u8) -> BinResult<()> {
 		let pos = self.pos;
 		let Some(slot) = self.dst.get_mut(pos) else {
@@ -749,16 +761,7 @@ impl<'a> UninitSliceWriter<'a> {
 
 	#[inline(always)]
 	pub fn write_fixed<const N: usize>(&mut self, bytes: [u8; N]) -> BinResult<()> {
-		let pos = self.pos;
-		let Some(end) = pos.checked_add(N) else {
-			return Err(BinError::LengthOverflow(N as u64));
-		};
-		if end > self.dst.len() {
-			return Err(BinError::InvalidRegionLength {
-				expected: self.dst.len(),
-				actual: end,
-			});
-		}
+		let (pos, end) = self.reserve_span(N)?;
 		// SAFETY: `end <= self.dst.len()` checked above; `MaybeUninit<u8>` has
 		// identical layout to `u8` and `dst` is disjoint from stack `bytes`.
 		unsafe {
@@ -778,16 +781,7 @@ impl<'a> UninitSliceWriter<'a> {
 		if len == 0 {
 			return Ok(());
 		}
-		let pos = self.pos;
-		let Some(end) = pos.checked_add(len) else {
-			return Err(BinError::LengthOverflow(len as u64));
-		};
-		if end > self.dst.len() {
-			return Err(BinError::InvalidRegionLength {
-				expected: self.dst.len(),
-				actual: end,
-			});
-		}
+		let (pos, end) = self.reserve_span(len)?;
 		// SAFETY: `end <= self.dst.len()` checked above; `src` is a shared borrow
 		// disjoint from `self.dst`.
 		unsafe {
@@ -804,16 +798,7 @@ impl<'a> UninitSliceWriter<'a> {
 	#[inline(always)]
 	pub fn write_short_bytes(&mut self, src: &[u8]) -> BinResult<()> {
 		let len = src.len();
-		let pos = self.pos;
-		let Some(end) = pos.checked_add(len) else {
-			return Err(BinError::LengthOverflow(len as u64));
-		};
-		if end > self.dst.len() {
-			return Err(BinError::InvalidRegionLength {
-				expected: self.dst.len(),
-				actual: end,
-			});
-		}
+		let (pos, end) = self.reserve_span(len)?;
 		// SAFETY: `end <= self.dst.len()` checked above; `src` and `self.dst` do
 		// not overlap. Overlapping head+tail copies cover every byte in `0..len`
 		// with at most 2 stores for `len <= 16` and avoid CRT `memcpy` overhead.
@@ -862,16 +847,7 @@ impl<'a> UninitSliceWriter<'a> {
 
 	#[inline]
 	pub fn reserve_zeroed(&mut self, len: usize) -> BinResult<&mut [u8]> {
-		let pos = self.pos;
-		let Some(end) = pos.checked_add(len) else {
-			return Err(BinError::LengthOverflow(len as u64));
-		};
-		if end > self.dst.len() {
-			return Err(BinError::InvalidRegionLength {
-				expected: self.dst.len(),
-				actual: end,
-			});
-		}
+		let (pos, end) = self.reserve_span(len)?;
 		// SAFETY: `end <= self.dst.len()` checked above; we zero-initialize every
 		// byte in `pos..end` before returning `&mut [u8]`.
 		unsafe {
@@ -890,54 +866,36 @@ impl<'a> UninitSliceWriter<'a> {
 		mut bits: impl Iterator<Item = bool>,
 		tile_len: usize,
 	) -> BinResult<usize> {
+		let mut ones = 0usize;
+		let mut next_byte = |n: usize| -> u8 {
+			let mut byte = 0u8;
+			for bit in 0..n {
+				byte |= u8::from(bits.next().unwrap_or(false)) << bit;
+			}
+			ones += byte.count_ones() as usize;
+			byte
+		};
 		if tile_len == 64 {
 			let mut out = [0u8; 8];
-			let mut ones = 0usize;
-			for byte_slot in &mut out {
-				let mut byte = 0u8;
-				for bit in 0..8 {
-					byte |= u8::from(bits.next().unwrap_or(false)) << bit;
-				}
-				ones += byte.count_ones() as usize;
-				*byte_slot = byte;
+			for slot in &mut out {
+				*slot = next_byte(8);
 			}
 			self.write_fixed(out)?;
-			return Ok(ones);
-		}
-		let full = tile_len / 8;
-		let rem = tile_len % 8;
-		let mut ones = 0usize;
-		for _ in 0..full {
-			let mut byte = 0u8;
-			for bit in 0..8 {
-				byte |= u8::from(bits.next().unwrap_or(false)) << bit;
+		} else {
+			for _ in 0..(tile_len / 8) {
+				self.write_u8(next_byte(8))?;
 			}
-			ones += byte.count_ones() as usize;
-			self.write_u8(byte)?;
-		}
-		if rem > 0 {
-			let mut byte = 0u8;
-			for bit in 0..rem {
-				byte |= u8::from(bits.next().unwrap_or(false)) << bit;
+			let rem = tile_len % 8;
+			if rem > 0 {
+				self.write_u8(next_byte(rem))?;
 			}
-			ones += byte.count_ones() as usize;
-			self.write_u8(byte)?;
 		}
 		Ok(ones)
 	}
 
 	#[inline(always)]
 	pub fn take_uninit(&mut self, len: usize) -> BinResult<&mut [MaybeUninit<u8>]> {
-		let pos = self.pos;
-		let Some(end) = pos.checked_add(len) else {
-			return Err(BinError::LengthOverflow(len as u64));
-		};
-		if end > self.dst.len() {
-			return Err(BinError::InvalidRegionLength {
-				expected: self.dst.len(),
-				actual: end,
-			});
-		}
+		let (pos, end) = self.reserve_span(len)?;
 		self.pos = end;
 		Ok(&mut self.dst[pos..end])
 	}
@@ -1142,9 +1100,10 @@ pub(crate) fn column_serialized_len_at_scanning<T: BinSerialize>(
 	Ok(end - offset)
 }
 
-pub(crate) fn deserialize_column_scanning<T: BinSerialize>(
+fn deserialize_column_scanning_with<T: BinSerialize>(
 	reader: &mut BinReader<'_>,
 	count: usize,
+	mut decode: impl FnMut(&mut BinReader<'_>) -> BinResult<T::DeserTarget>,
 ) -> BinResult<Vec<T::DeserTarget>> {
 	ensure_collection_len::<T::DeserTarget>(
 		count,
@@ -1156,28 +1115,23 @@ pub(crate) fn deserialize_column_scanning<T: BinSerialize>(
 		T::DeserTarget,
 	>(count, reader.remaining()));
 	for _ in 0..count {
-		items.push(T::deserialize(reader)?);
+		items.push(decode(reader)?);
 	}
 	Ok(items)
+}
+
+pub(crate) fn deserialize_column_scanning<T: BinSerialize>(
+	reader: &mut BinReader<'_>,
+	count: usize,
+) -> BinResult<Vec<T::DeserTarget>> {
+	deserialize_column_scanning_with::<T>(reader, count, T::deserialize)
 }
 
 pub(crate) fn deserialize_column_scanning_par<T: BinSerialize>(
 	reader: &mut BinReader<'_>,
 	count: usize,
 ) -> BinResult<Vec<T::DeserTarget>> {
-	ensure_collection_len::<T::DeserTarget>(
-		count,
-		reader.remaining(),
-		T::FIXED_WIDTH,
-		0,
-	)?;
-	let mut items = Vec::with_capacity(crate::format::bounded_capacity_for::<
-		T::DeserTarget,
-	>(count, reader.remaining()));
-	for _ in 0..count {
-		items.push(T::deserialize_par(reader)?);
-	}
-	Ok(items)
+	deserialize_column_scanning_with::<T>(reader, count, T::deserialize_par)
 }
 
 pub(crate) fn deserialize_column_element_scanning<T: BinSerialize>(

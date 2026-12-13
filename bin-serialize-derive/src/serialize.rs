@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 
 use quote::{format_ident, quote};
-use syn::{Data, DeriveInput, Fields, Path, Type, spanned::Spanned};
+use syn::{Data, DeriveInput, Fields, Path, Type};
 
 use crate::attrs::{
 	SerializeTypeOptions, active_serialize_field_count, field_skip_serialize,
@@ -505,7 +505,7 @@ fn expand_reordered_struct(
 		serialized_len_at,
 		deserialize,
 		deserialize_par,
-		region_methods: default_region_methods(crate_path),
+		region_methods: quote! {},
 		columnar_impl,
 	})
 }
@@ -721,42 +721,31 @@ fn expand_reordered_struct_columnar(
 		writer_decls.push(quote! {
 			let mut #w_ident = #crate_path::__private::DirectColumnWriter::single(&mut []);
 		});
-		fixed_writer_inits.push(quote! {
-			if #fixed {
-				let __bin_rem = __bin_spare.len();
-				let (__bin_col_dst, __bin_rest) =
-					::std::mem::take(&mut __bin_spare)
-						.split_at_mut_checked(#len_ident)
-						.ok_or(#crate_path::BinError::InvalidRegionLength {
-							expected: #len_ident,
-							actual: __bin_rem,
-						})?;
-				__bin_spare = __bin_rest;
-				#w_ident = <#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::direct_init_writer(
-					__bin_col_dst,
-					__bin_count,
-					&#m_ident,
-				)?;
-			}
-		});
-		var_writer_inits.push(quote! {
-			if !#fixed {
-				let __bin_rem = __bin_spare.len();
-				let (__bin_col_dst, __bin_rest) =
-					::std::mem::take(&mut __bin_spare)
-						.split_at_mut_checked(#len_ident)
-						.ok_or(#crate_path::BinError::InvalidRegionLength {
-							expected: #len_ident,
-							actual: __bin_rem,
-						})?;
-				__bin_spare = __bin_rest;
-				#w_ident = <#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::direct_init_writer(
-					__bin_col_dst,
-					__bin_count,
-					&#m_ident,
-				)?;
-			}
-		});
+		let make_writer_init =
+			|cond: proc_macro2::TokenStream,
+			 measure_expr: proc_macro2::TokenStream| {
+				quote! {
+					if #cond {
+						let __bin_rem = __bin_spare.len();
+						let (__bin_col_dst, __bin_rest) =
+							::std::mem::take(&mut __bin_spare)
+								.split_at_mut_checked(#len_ident)
+								.ok_or(#crate_path::BinError::InvalidRegionLength {
+									expected: #len_ident,
+									actual: __bin_rem,
+								})?;
+						__bin_spare = __bin_rest;
+						#w_ident = <#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::direct_init_writer(
+							__bin_col_dst,
+							__bin_count,
+							&#measure_expr,
+						)?;
+					}
+				}
+			};
+		fixed_writer_inits.push(make_writer_init(fixed.clone(), quote! { #m_ident }));
+		var_writer_inits
+			.push(make_writer_init(quote! { !#fixed }, quote! { #m_ident }));
 		all_tile_writes_slice.push(quote! {
 			<#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::direct_write_tile(
 				&mut #w_ident,
@@ -792,24 +781,10 @@ fn expand_reordered_struct_columnar(
 		fixed_only_writer_decls.push(quote! {
 			let mut #w_ident = #crate_path::__private::DirectColumnWriter::single(&mut []);
 		});
-		fixed_only_writer_inits.push(quote! {
-			if #fixed {
-				let __bin_rem = __bin_spare.len();
-				let (__bin_col_dst, __bin_rest) =
-					::std::mem::take(&mut __bin_spare)
-						.split_at_mut_checked(#len_ident)
-						.ok_or(#crate_path::BinError::InvalidRegionLength {
-							expected: #len_ident,
-							actual: __bin_rem,
-						})?;
-				__bin_spare = __bin_rest;
-				#w_ident = <#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::direct_init_writer(
-					__bin_col_dst,
-					__bin_count,
-					&#crate_path::__private::DirectColumnMeasure::default(),
-				)?;
-			}
-		});
+		fixed_only_writer_inits.push(make_writer_init(
+			fixed.clone(),
+			quote! { #crate_path::__private::DirectColumnMeasure::default() },
+		));
 		fixed_only_tile_writes_slice.push(quote! {
 			if #fixed {
 				<#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::direct_write_tile(
@@ -874,40 +849,27 @@ fn expand_reordered_struct_columnar(
 				.checked_add(__bin_len)
 				.ok_or(#crate_path::BinError::LengthOverflow(__bin_len as u64))?;
 		};
-		let deser_step = quote! {
-			{
-				let mut __bin_tracker = __bin_guard.tracker(#slot_idx);
-				<#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::decode_column_into(
-					reader,
-					count,
-					|__bin_idx, __bin_val| {
-						unsafe {
-							::std::ptr::addr_of_mut!(#write_place).write(__bin_val);
-						}
-						if const { ::std::mem::needs_drop::<#ty>() } {
-							__bin_tracker.mark_written(__bin_idx);
-						}
-					},
-				)?;
+		let make_deser_step = |decode_method: proc_macro2::TokenStream| {
+			quote! {
+				{
+					let mut __bin_tracker = __bin_guard.tracker(#slot_idx);
+					<#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::#decode_method(
+						reader,
+						count,
+						|__bin_idx, __bin_val| {
+							unsafe {
+								::std::ptr::addr_of_mut!(#write_place).write(__bin_val);
+							}
+							if const { ::std::mem::needs_drop::<#ty>() } {
+								__bin_tracker.mark_written(__bin_idx);
+							}
+						},
+					)?;
+				}
 			}
 		};
-		let deser_par_seq_step = quote! {
-			{
-				let mut __bin_tracker = __bin_guard.tracker(#slot_idx);
-				<#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::decode_column_par_into(
-					reader,
-					count,
-					|__bin_idx, __bin_val| {
-						unsafe {
-							::std::ptr::addr_of_mut!(#write_place).write(__bin_val);
-						}
-						if const { ::std::mem::needs_drop::<#ty>() } {
-							__bin_tracker.mark_written(__bin_idx);
-						}
-					},
-				)?;
-			}
-		};
+		let deser_step = make_deser_step(quote! { decode_column_into });
+		let deser_par_seq_step = make_deser_step(quote! { decode_column_par_into });
 		let elem_step = quote! {
 			#elem_slot = ::std::option::Option::Some(
 				<#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::deserialize_column_element(
@@ -1120,6 +1082,120 @@ fn expand_reordered_struct_columnar(
 		}
 	};
 
+	let make_all_direct =
+		|with_len: bool, is_refs: bool| -> proc_macro2::TokenStream {
+			let item_pat = if is_refs {
+				quote! { &__bin_item }
+			} else {
+				quote! { __bin_item }
+			};
+			let tile_writes = if is_refs {
+				&all_tile_writes_refs
+			} else {
+				&all_tile_writes_slice
+			};
+			let reserve_and_prefix = if with_len {
+				quote! {
+					let __bin_prefix = #crate_path::__private::serialized_len_prefix(__bin_count)?;
+					let __bin_reserve = __bin_prefix
+						.checked_add(__bin_total)
+						.ok_or(#crate_path::BinError::LengthOverflow(__bin_total as u64))?;
+					buffer.reserve(__bin_reserve);
+					#crate_path::__private::write_len(buffer, __bin_count)?;
+				}
+			} else {
+				quote! { buffer.reserve(__bin_total); }
+			};
+			quote! {
+				if const { true #(#all_direct_checks)* } {
+					#(#measure_decls)*
+					if const { false #(#needs_measure_checks)* } {
+						for #item_pat in values {
+							#(#measure_steps)*
+						}
+					}
+					let mut __bin_total = 0usize;
+					#(#measured_len_decls)*
+					#reserve_and_prefix
+					let __bin_start = buffer.len();
+					let __bin_spare_all = buffer.spare_capacity_mut();
+					let __bin_spare_len = __bin_spare_all.len();
+					let mut __bin_spare = __bin_spare_all.get_mut(..__bin_total).ok_or(
+						#crate_path::BinError::InvalidRegionLength {
+							expected: __bin_total,
+							actual: __bin_spare_len,
+						},
+					)?;
+					#(#writer_decls)*
+					#(#fixed_writer_inits)*
+					#(#var_writer_inits)*
+					let _ = __bin_spare;
+					for __bin_chunk in values.chunks(64) {
+						let __bin_tile_len = __bin_chunk.len();
+						#(#tile_writes)*
+					}
+					#(#all_writer_finishes)*
+					unsafe {
+						buffer.set_len(__bin_start + __bin_total);
+					}
+					return ::std::result::Result::Ok(());
+				}
+			}
+		};
+
+	let make_fixed_direct_and_var = |is_refs: bool| -> proc_macro2::TokenStream {
+		let iter_init = if is_refs {
+			quote! { let __bin_iter = values.iter().copied(); }
+		} else {
+			quote! { let __bin_iter = values.iter(); }
+		};
+		let tile_writes = if is_refs {
+			&fixed_only_tile_writes_refs
+		} else {
+			&fixed_only_tile_writes_slice
+		};
+		quote! {
+			#iter_init
+			#reserve_block
+			if const { true #(#fixed_direct_checks)* } {
+				let mut __bin_fixed_total = 0usize;
+				#(#fixed_only_len_decls)*
+				if __bin_fixed_total > 0 {
+					buffer.reserve(__bin_fixed_total);
+					let __bin_start = buffer.len();
+					let __bin_spare_all = buffer.spare_capacity_mut();
+					let __bin_spare_len = __bin_spare_all.len();
+					let mut __bin_spare = __bin_spare_all
+						.get_mut(..__bin_fixed_total)
+						.ok_or(#crate_path::BinError::InvalidRegionLength {
+							expected: __bin_fixed_total,
+							actual: __bin_spare_len,
+						})?;
+					#(#fixed_only_writer_decls)*
+					#(#fixed_only_writer_inits)*
+					let _ = __bin_spare;
+					for __bin_chunk in values.chunks(64) {
+						let __bin_tile_len = __bin_chunk.len();
+						#(#tile_writes)*
+					}
+					#(#fixed_only_writer_finishes)*
+					unsafe {
+						buffer.set_len(__bin_start + __bin_fixed_total);
+					}
+				}
+			} else {
+				#(#fixed_ser)*
+			}
+			#(#var_ser)*
+		}
+	};
+
+	let all_direct_slice_with_len = make_all_direct(true, false);
+	let all_direct_slice = make_all_direct(false, false);
+	let all_direct_refs = make_all_direct(false, true);
+	let fallback_slice = make_fixed_direct_and_var(false);
+	let fallback_refs = make_fixed_direct_and_var(true);
+
 	quote! {
 		#[allow(unused_variables, unused_mut, unsafe_code)]
 		impl #impl_generics #crate_path::__private::ColumnarSequence for #type_ident #ty_generics #where_clause {
@@ -1146,44 +1222,7 @@ fn expand_reordered_struct_columnar(
 				if __bin_count == 0 {
 					return #crate_path::__private::write_len(buffer, 0);
 				}
-				if const { true #(#all_direct_checks)* } {
-					#(#measure_decls)*
-					if const { false #(#needs_measure_checks)* } {
-						for __bin_item in values {
-							#(#measure_steps)*
-						}
-					}
-					let mut __bin_total = 0usize;
-					#(#measured_len_decls)*
-					let __bin_prefix = #crate_path::__private::serialized_len_prefix(__bin_count)?;
-					let __bin_reserve = __bin_prefix
-						.checked_add(__bin_total)
-						.ok_or(#crate_path::BinError::LengthOverflow(__bin_total as u64))?;
-					buffer.reserve(__bin_reserve);
-					#crate_path::__private::write_len(buffer, __bin_count)?;
-					let __bin_start = buffer.len();
-					let __bin_spare_all = buffer.spare_capacity_mut();
-					let __bin_spare_len = __bin_spare_all.len();
-					let mut __bin_spare = __bin_spare_all.get_mut(..__bin_total).ok_or(
-						#crate_path::BinError::InvalidRegionLength {
-							expected: __bin_total,
-							actual: __bin_spare_len,
-						},
-					)?;
-					#(#writer_decls)*
-					#(#fixed_writer_inits)*
-					#(#var_writer_inits)*
-					let _ = __bin_spare;
-					for __bin_chunk in values.chunks(64) {
-						let __bin_tile_len = __bin_chunk.len();
-						#(#all_tile_writes_slice)*
-					}
-					#(#all_writer_finishes)*
-					unsafe {
-						buffer.set_len(__bin_start + __bin_total);
-					}
-					return ::std::result::Result::Ok(());
-				}
+				#all_direct_slice_with_len
 				let __bin_prefix = #crate_path::__private::serialized_len_prefix(__bin_count)?;
 				let __bin_min_needed = __bin_prefix.saturating_add(
 					<Self as #crate_path::__private::ColumnarSequence>::min_column_bytes(__bin_count)
@@ -1205,71 +1244,8 @@ fn expand_reordered_struct_columnar(
 				buffer: &mut ::std::vec::Vec<u8>,
 			) -> #crate_path::BinResult<()> {
 				let __bin_count = values.len();
-				if const { true #(#all_direct_checks)* } {
-					#(#measure_decls)*
-					if const { false #(#needs_measure_checks)* } {
-						for __bin_item in values {
-							#(#measure_steps)*
-						}
-					}
-					let mut __bin_total = 0usize;
-					#(#measured_len_decls)*
-					buffer.reserve(__bin_total);
-					let __bin_start = buffer.len();
-					let __bin_spare_all = buffer.spare_capacity_mut();
-					let __bin_spare_len = __bin_spare_all.len();
-					let mut __bin_spare = __bin_spare_all.get_mut(..__bin_total).ok_or(
-						#crate_path::BinError::InvalidRegionLength {
-							expected: __bin_total,
-							actual: __bin_spare_len,
-						},
-					)?;
-					#(#writer_decls)*
-					#(#fixed_writer_inits)*
-					#(#var_writer_inits)*
-					let _ = __bin_spare;
-					for __bin_chunk in values.chunks(64) {
-						let __bin_tile_len = __bin_chunk.len();
-						#(#all_tile_writes_slice)*
-					}
-					#(#all_writer_finishes)*
-					unsafe {
-						buffer.set_len(__bin_start + __bin_total);
-					}
-					return ::std::result::Result::Ok(());
-				}
-				let __bin_iter = values.iter();
-				#reserve_block
-				if const { true #(#fixed_direct_checks)* } {
-					let mut __bin_fixed_total = 0usize;
-					#(#fixed_only_len_decls)*
-					if __bin_fixed_total > 0 {
-						buffer.reserve(__bin_fixed_total);
-						let __bin_start = buffer.len();
-						let __bin_spare_all = buffer.spare_capacity_mut();
-						let __bin_spare_len = __bin_spare_all.len();
-						let mut __bin_spare = __bin_spare_all
-							.get_mut(..__bin_fixed_total)
-							.ok_or(#crate_path::BinError::InvalidRegionLength {
-								expected: __bin_fixed_total,
-								actual: __bin_spare_len,
-							})?;
-						#(#fixed_only_writer_decls)*
-						#(#fixed_only_writer_inits)*
-						let _ = __bin_spare;
-						for __bin_chunk in values.chunks(64) {
-							let __bin_tile_len = __bin_chunk.len();
-							#(#fixed_only_tile_writes_slice)*
-						}
-						#(#fixed_only_writer_finishes)*
-						unsafe {
-							buffer.set_len(__bin_start + __bin_fixed_total);
-						}
-					}
-				} else {
-					#(#fixed_ser)*
-				}
-				#(#var_ser)*
+				#all_direct_slice
+				#fallback_slice
 				::std::result::Result::Ok(())
 			}
 
@@ -1278,71 +1254,8 @@ fn expand_reordered_struct_columnar(
 				buffer: &mut ::std::vec::Vec<u8>,
 			) -> #crate_path::BinResult<()> {
 				let __bin_count = values.len();
-				if const { true #(#all_direct_checks)* } {
-					#(#measure_decls)*
-					if const { false #(#needs_measure_checks)* } {
-						for &__bin_item in values {
-							#(#measure_steps)*
-						}
-					}
-					let mut __bin_total = 0usize;
-					#(#measured_len_decls)*
-					buffer.reserve(__bin_total);
-					let __bin_start = buffer.len();
-					let __bin_spare_all = buffer.spare_capacity_mut();
-					let __bin_spare_len = __bin_spare_all.len();
-					let mut __bin_spare = __bin_spare_all.get_mut(..__bin_total).ok_or(
-						#crate_path::BinError::InvalidRegionLength {
-							expected: __bin_total,
-							actual: __bin_spare_len,
-						},
-					)?;
-					#(#writer_decls)*
-					#(#fixed_writer_inits)*
-					#(#var_writer_inits)*
-					let _ = __bin_spare;
-					for __bin_chunk in values.chunks(64) {
-						let __bin_tile_len = __bin_chunk.len();
-						#(#all_tile_writes_refs)*
-					}
-					#(#all_writer_finishes)*
-					unsafe {
-						buffer.set_len(__bin_start + __bin_total);
-					}
-					return ::std::result::Result::Ok(());
-				}
-				let __bin_iter = values.iter().copied();
-				#reserve_block
-				if const { true #(#fixed_direct_checks)* } {
-					let mut __bin_fixed_total = 0usize;
-					#(#fixed_only_len_decls)*
-					if __bin_fixed_total > 0 {
-						buffer.reserve(__bin_fixed_total);
-						let __bin_start = buffer.len();
-						let __bin_spare_all = buffer.spare_capacity_mut();
-						let __bin_spare_len = __bin_spare_all.len();
-						let mut __bin_spare = __bin_spare_all
-							.get_mut(..__bin_fixed_total)
-							.ok_or(#crate_path::BinError::InvalidRegionLength {
-								expected: __bin_fixed_total,
-								actual: __bin_spare_len,
-							})?;
-						#(#fixed_only_writer_decls)*
-						#(#fixed_only_writer_inits)*
-						let _ = __bin_spare;
-						for __bin_chunk in values.chunks(64) {
-							let __bin_tile_len = __bin_chunk.len();
-							#(#fixed_only_tile_writes_refs)*
-						}
-						#(#fixed_only_writer_finishes)*
-						unsafe {
-							buffer.set_len(__bin_start + __bin_fixed_total);
-						}
-					}
-				} else {
-					#(#fixed_ser)*
-				}
-				#(#var_ser)*
+				#all_direct_refs
+				#fallback_refs
 				::std::result::Result::Ok(())
 			}
 
@@ -1694,99 +1607,28 @@ fn expand_enum_serialize(
 		let tag = next_variant_tag(variant, &mut next_tag, &mut seen_tags)?;
 
 		match &variant.fields {
-			Fields::Named(fields) => {
-				let names = fields
-					.named
+			Fields::Named(_) | Fields::Unnamed(_) => {
+				let is_named = matches!(variant.fields, Fields::Named(_));
+				let fields_vec: Vec<&syn::Field> = variant.fields.iter().collect();
+				let bindings: Vec<_> = (0..fields_vec.len())
+					.map(|idx| format_ident!("__bin_field_{idx}"))
+					.collect();
+				let pat_inner: Vec<_> = fields_vec
 					.iter()
-					.map(|field| field.ident.as_ref().expect("named field"))
-					.collect::<Vec<_>>();
-				let bindings = (0..fields.named.len())
-					.map(|field_index| format_ident!("__bin_field_{field_index}"))
-					.collect::<Vec<_>>();
-				let serialize_fields = bindings.iter().map(|binding| {
-					quote! { #crate_path::BinSerialize::serialize(#binding, buffer)?; }
-				});
-				let len_fields = bindings.iter().map(|binding| {
-					quote! {
-						let __bin_len = #crate_path::BinSerialize::serialized_len(#binding)?;
-						__bin_total = __bin_total
-							.checked_add(__bin_len)
-							.ok_or(#crate_path::BinError::LengthOverflow(__bin_len as u64))?;
-					}
-				});
-				let len_at_fields = fields
-					.named
-					.iter()
-					.map(|field| checked_advance_cursor(crate_path, &field.ty));
-				let deserialize_fields = fields.named.iter().map(|field| {
-					let name = field.ident.as_ref().expect("named field");
-					let field_name = format!("{variant_ident}::{name}");
-					let value = deserialize_field_expr(
-						crate_path,
-						type_ident,
-						quote! { #field_name },
-						&field.ty,
-						quote! { reader },
-						false,
-						debug_print,
-					);
-					quote! { #name: #value }
-				});
-				let deserialize_par_fields = fields.named.iter().map(|field| {
-					let name = field.ident.as_ref().expect("named field");
-					let field_name = format!("{variant_ident}::{name}");
-					let value = deserialize_field_expr(
-						crate_path,
-						type_ident,
-						quote! { #field_name },
-						&field.ty,
-						quote! { reader },
-						true,
-						debug_print,
-					);
-					quote! { #name: #value }
-				});
-
-				serialize_arms.push(quote! {
-					#type_ident::#variant_ident { #(#names: #bindings,)* } => {
-						#crate_path::BinSerialize::serialize(&#tag, buffer)?;
-						#(#serialize_fields)*
-						::std::result::Result::Ok(())
-					}
-				});
-				len_arms.push(quote! {
-					#type_ident::#variant_ident { #(#names: #bindings,)* } => {
-						let mut __bin_total = #crate_path::BinSerialize::serialized_len(&#tag)?;
-						#(#len_fields)*
-						::std::result::Result::Ok(__bin_total)
-					}
-				});
-				len_at_arms.push(quote! {
-					#tag => {
-						let __bin_tag_len = <u32 as #crate_path::BinSerialize>::serialized_len_at(bytes, offset)?;
-						let mut cursor = offset
-							.checked_add(__bin_tag_len)
-							.ok_or(#crate_path::BinError::LengthOverflow(__bin_tag_len as u64))?;
-						#(#len_at_fields)*
-						::std::result::Result::Ok(cursor - offset)
-					}
-				});
-				deserialize_arms.push(quote! {
-					#tag => ::std::result::Result::Ok(#type_ident::#variant_ident { #(#deserialize_fields,)* })
-				});
-				deserialize_par_arms.push(quote! {
-					#tag => ::std::result::Result::Ok(#type_ident::#variant_ident { #(#deserialize_par_fields,)* })
-				});
-			}
-			Fields::Unnamed(fields) => {
-				let bindings = (0..fields.unnamed.len())
-					.map(|field_index| {
-						syn::Ident::new(
-							&format!("__bin_field_{field_index}"),
-							variant.span(),
-						)
+					.zip(&bindings)
+					.map(|(field, binding)| {
+						if let Some(name) = &field.ident {
+							quote! { #name: #binding }
+						} else {
+							quote! { #binding }
+						}
 					})
-					.collect::<Vec<_>>();
+					.collect();
+				let variant_pat = if is_named {
+					quote! { #type_ident::#variant_ident { #(#pat_inner,)* } }
+				} else {
+					quote! { #type_ident::#variant_ident(#(#pat_inner,)*) }
+				};
 				let serialize_fields = bindings.iter().map(|binding| {
 					quote! { #crate_path::BinSerialize::serialize(#binding, buffer)?; }
 				});
@@ -1798,46 +1640,53 @@ fn expand_enum_serialize(
 							.ok_or(#crate_path::BinError::LengthOverflow(__bin_len as u64))?;
 					}
 				});
-				let len_at_fields = fields
-					.unnamed
+				let len_at_fields = fields_vec
 					.iter()
 					.map(|field| checked_advance_cursor(crate_path, &field.ty));
-				let deserialize_fields =
-					fields.unnamed.iter().enumerate().map(|(index, field)| {
-						let field_name = format!("{variant_ident}::{index}");
-						deserialize_field_expr(
-							crate_path,
-							type_ident,
-							quote! { #field_name },
-							&field.ty,
-							quote! { reader },
-							false,
-							debug_print,
-						)
-					});
-				let deserialize_par_fields =
-					fields.unnamed.iter().enumerate().map(|(index, field)| {
-						let field_name = format!("{variant_ident}::{index}");
-						deserialize_field_expr(
-							crate_path,
-							type_ident,
-							quote! { #field_name },
-							&field.ty,
-							quote! { reader },
-							true,
-							debug_print,
-						)
-					});
+				let make_deser = |parallel: bool| -> proc_macro2::TokenStream {
+					let inits: Vec<_> = fields_vec
+						.iter()
+						.enumerate()
+						.map(|(idx, field)| {
+							let label = field
+								.ident
+								.as_ref()
+								.map_or_else(|| idx.to_string(), ToString::to_string);
+							let field_name = format!("{variant_ident}::{label}");
+							let value = deserialize_field_expr(
+								crate_path,
+								type_ident,
+								quote! { #field_name },
+								&field.ty,
+								quote! { reader },
+								parallel,
+								debug_print,
+							);
+							if let Some(name) = &field.ident {
+								quote! { #name: #value }
+							} else {
+								value
+							}
+						})
+						.collect();
+					if is_named {
+						quote! { #type_ident::#variant_ident { #(#inits,)* } }
+					} else {
+						quote! { #type_ident::#variant_ident(#(#inits,)*) }
+					}
+				};
+				let deser_expr = make_deser(false);
+				let deser_par_expr = make_deser(true);
 
 				serialize_arms.push(quote! {
-					#type_ident::#variant_ident(#(#bindings,)*) => {
+					#variant_pat => {
 						#crate_path::BinSerialize::serialize(&#tag, buffer)?;
 						#(#serialize_fields)*
 						::std::result::Result::Ok(())
 					}
 				});
 				len_arms.push(quote! {
-					#type_ident::#variant_ident(#(#bindings,)*) => {
+					#variant_pat => {
 						let mut __bin_total = #crate_path::BinSerialize::serialized_len(&#tag)?;
 						#(#len_fields)*
 						::std::result::Result::Ok(__bin_total)
@@ -1853,12 +1702,11 @@ fn expand_enum_serialize(
 						::std::result::Result::Ok(cursor - offset)
 					}
 				});
-				deserialize_arms.push(quote! {
-					#tag => ::std::result::Result::Ok(#type_ident::#variant_ident(#(#deserialize_fields,)*))
-				});
-				deserialize_par_arms.push(quote! {
-					#tag => ::std::result::Result::Ok(#type_ident::#variant_ident(#(#deserialize_par_fields,)*))
-				});
+				deserialize_arms
+					.push(quote! { #tag => ::std::result::Result::Ok(#deser_expr) });
+				deserialize_par_arms.push(
+					quote! { #tag => ::std::result::Result::Ok(#deser_par_expr) },
+				);
 			}
 			Fields::Unit => {
 				serialize_arms.push(quote! {
@@ -2007,7 +1855,7 @@ fn expand_enum_serialize(
 				}),
 			}
 		},
-		region_methods: default_region_methods(crate_path),
+		region_methods: quote! {},
 		columnar_impl,
 	})
 }
@@ -2228,230 +2076,96 @@ fn expand_enum_columnar(
 				if #crate_path::__private::read_bit_at(__bin_tag_bytes, __bin_i) { 1usize } else { 0usize }
 			},
 		)
-	} else if variant_count <= 256 {
-		let max_v = variant_count;
-		(
-			quote! {
-				buffer.reserve(__bin_count);
-				for __bin_item in __bin_iter.clone() {
-					let __bin_idx = match __bin_item { #(#tag_index_arms,)* };
-					__bin_counts[__bin_idx] += 1;
-					buffer.push(__bin_idx as u8);
-				}
-			},
-			quote! { __bin_count },
-			quote! {
-				let __bin_tag_bytes = reader.read_exact(count)?;
-				let mut __bin_counts = [0usize; #variant_count];
-				for &__bin_t in __bin_tag_bytes {
-					let __bin_idx = usize::from(__bin_t);
-					if __bin_idx >= #max_v {
-						return ::std::result::Result::Err(#crate_path::BinError::InvalidEnumTag {
-							type_name: ::std::any::type_name::<Self>(),
-							tag: u32::from(__bin_t),
-						});
-					}
-					__bin_counts[__bin_idx] += 1;
-				}
-			},
-			quote! {
-				#crate_path::__private::ensure_len_at(bytes, offset, count)?;
-				let __bin_tag_bytes = &bytes[offset..offset + count];
-				let mut __bin_counts = [0usize; #variant_count];
-				for &__bin_t in __bin_tag_bytes {
-					let __bin_idx = usize::from(__bin_t);
-					if __bin_idx >= #max_v {
-						return ::std::result::Result::Err(#crate_path::BinError::InvalidEnumTag {
-							type_name: ::std::any::type_name::<Self>(),
-							tag: u32::from(__bin_t),
-						});
-					}
-					__bin_counts[__bin_idx] += 1;
-				}
-				let mut __bin_cursor = offset
-					.checked_add(count)
-					.ok_or(#crate_path::BinError::LengthOverflow(count as u64))?;
-			},
-			quote! {
-				#crate_path::__private::ensure_len_at(bytes, offset, count)?;
-				let __bin_tag_bytes = &bytes[offset..offset + count];
-				let mut __bin_counts = [0usize; #variant_count];
-				let mut __bin_target_tag = 0usize;
-				let mut __bin_target_rank = 0usize;
-				for (__bin_i, &__bin_t) in __bin_tag_bytes.iter().enumerate() {
-					let __bin_idx = usize::from(__bin_t);
-					if __bin_idx >= #max_v {
-						return ::std::result::Result::Err(#crate_path::BinError::InvalidEnumTag {
-							type_name: ::std::any::type_name::<Self>(),
-							tag: u32::from(__bin_t),
-						});
-					}
-					if __bin_i == index {
-						__bin_target_tag = __bin_idx;
-						__bin_target_rank = __bin_counts[__bin_idx];
-					}
-					__bin_counts[__bin_idx] += 1;
-				}
-				let mut __bin_cursor = offset
-					.checked_add(count)
-					.ok_or(#crate_path::BinError::LengthOverflow(count as u64))?;
-			},
-			quote! { for &__bin_t in __bin_tag_bytes },
-			quote! { usize::from(__bin_t) },
-		)
-	} else if variant_count <= 65_536 {
-		let max_v = variant_count;
-		(
-			quote! {
-				let __bin_tag_len = __bin_count
-					.checked_mul(2)
-					.ok_or(#crate_path::BinError::LengthOverflow(__bin_count as u64))?;
-				buffer.reserve(__bin_tag_len);
-				for __bin_item in __bin_iter.clone() {
-					let __bin_idx = match __bin_item { #(#tag_index_arms,)* };
-					__bin_counts[__bin_idx] += 1;
-					buffer.extend_from_slice(&(__bin_idx as u16).to_le_bytes());
-				}
-			},
-			quote! {
-				__bin_count
-					.checked_mul(2)
-					.ok_or(#crate_path::BinError::LengthOverflow(__bin_count as u64))?
-			},
-			quote! {
-				let __bin_tag_len = count.checked_mul(2).ok_or(#crate_path::BinError::LengthOverflow(count as u64))?;
-				let __bin_tag_bytes = reader.read_exact(__bin_tag_len)?;
-				let mut __bin_counts = [0usize; #variant_count];
-				for __bin_chunk in __bin_tag_bytes.chunks_exact(2) {
-					let __bin_t = u16::from_le_bytes([__bin_chunk[0], __bin_chunk[1]]);
-					let __bin_idx = usize::from(__bin_t);
-					if __bin_idx >= #max_v {
-						return ::std::result::Result::Err(#crate_path::BinError::InvalidEnumTag {
-							type_name: ::std::any::type_name::<Self>(),
-							tag: u32::from(__bin_t),
-						});
-					}
-					__bin_counts[__bin_idx] += 1;
-				}
-			},
-			quote! {
-				let __bin_tag_len = count.checked_mul(2).ok_or(#crate_path::BinError::LengthOverflow(count as u64))?;
-				#crate_path::__private::ensure_len_at(bytes, offset, __bin_tag_len)?;
-				let __bin_tag_bytes = &bytes[offset..offset + __bin_tag_len];
-				let mut __bin_counts = [0usize; #variant_count];
-				for __bin_chunk in __bin_tag_bytes.chunks_exact(2) {
-					let __bin_t = u16::from_le_bytes([__bin_chunk[0], __bin_chunk[1]]);
-					let __bin_idx = usize::from(__bin_t);
-					if __bin_idx >= #max_v {
-						return ::std::result::Result::Err(#crate_path::BinError::InvalidEnumTag {
-							type_name: ::std::any::type_name::<Self>(),
-							tag: u32::from(__bin_t),
-						});
-					}
-					__bin_counts[__bin_idx] += 1;
-				}
-				let mut __bin_cursor = offset
-					.checked_add(__bin_tag_len)
-					.ok_or(#crate_path::BinError::LengthOverflow(__bin_tag_len as u64))?;
-			},
-			quote! {
-				let __bin_tag_len = count.checked_mul(2).ok_or(#crate_path::BinError::LengthOverflow(count as u64))?;
-				#crate_path::__private::ensure_len_at(bytes, offset, __bin_tag_len)?;
-				let __bin_tag_bytes = &bytes[offset..offset + __bin_tag_len];
-				let mut __bin_counts = [0usize; #variant_count];
-				let mut __bin_target_tag = 0usize;
-				let mut __bin_target_rank = 0usize;
-				for (__bin_i, __bin_chunk) in __bin_tag_bytes.chunks_exact(2).enumerate() {
-					let __bin_t = u16::from_le_bytes([__bin_chunk[0], __bin_chunk[1]]);
-					let __bin_idx = usize::from(__bin_t);
-					if __bin_idx >= #max_v {
-						return ::std::result::Result::Err(#crate_path::BinError::InvalidEnumTag {
-							type_name: ::std::any::type_name::<Self>(),
-							tag: u32::from(__bin_t),
-						});
-					}
-					if __bin_i == index {
-						__bin_target_tag = __bin_idx;
-						__bin_target_rank = __bin_counts[__bin_idx];
-					}
-					__bin_counts[__bin_idx] += 1;
-				}
-				let mut __bin_cursor = offset
-					.checked_add(__bin_tag_len)
-					.ok_or(#crate_path::BinError::LengthOverflow(__bin_tag_len as u64))?;
-			},
-			quote! { for __bin_chunk in __bin_tag_bytes.chunks_exact(2) },
-			quote! { usize::from(u16::from_le_bytes([__bin_chunk[0], __bin_chunk[1]])) },
-		)
 	} else {
 		let max_v = variant_count;
+		let (tag_width, push_tag, loop_chunks, decode_tag_u32) =
+			if variant_count <= 256 {
+				(
+					1usize,
+					quote! { buffer.push(__bin_idx as u8); },
+					quote! { __bin_tag_bytes.iter().copied() },
+					quote! { u32::from(__bin_t) },
+				)
+			} else if variant_count <= 65_536 {
+				(
+					2usize,
+					quote! { buffer.extend_from_slice(&(__bin_idx as u16).to_le_bytes()); },
+					quote! { __bin_tag_bytes.chunks_exact(2) },
+					quote! { u32::from(u16::from_le_bytes([__bin_t[0], __bin_t[1]])) },
+				)
+			} else {
+				(
+					4usize,
+					quote! { buffer.extend_from_slice(&(__bin_idx as u32).to_le_bytes()); },
+					quote! { __bin_tag_bytes.chunks_exact(4) },
+					quote! { u32::from_le_bytes([__bin_t[0], __bin_t[1], __bin_t[2], __bin_t[3]]) },
+				)
+			};
+		let calc_len = |n: proc_macro2::TokenStream| {
+			if tag_width == 1 {
+				n
+			} else {
+				quote! {
+					#n.checked_mul(#tag_width)
+						.ok_or(#crate_path::BinError::LengthOverflow(#n as u64))?
+				}
+			}
+		};
+		let ser_tag_len = calc_len(quote! { __bin_count });
+		let read_tag_len = calc_len(quote! { count });
+		let tally_loop = quote! {
+			let mut __bin_counts = [0usize; #variant_count];
+			for __bin_t in #loop_chunks {
+				let __bin_tag_u32 = #decode_tag_u32;
+				let __bin_idx = __bin_tag_u32 as usize;
+				if __bin_idx >= #max_v {
+					return ::std::result::Result::Err(#crate_path::BinError::InvalidEnumTag {
+						type_name: ::std::any::type_name::<Self>(),
+						tag: __bin_tag_u32,
+					});
+				}
+				__bin_counts[__bin_idx] += 1;
+			}
+		};
 		(
 			quote! {
-				let __bin_tag_len = __bin_count
-					.checked_mul(4)
-					.ok_or(#crate_path::BinError::LengthOverflow(__bin_count as u64))?;
+				let __bin_tag_len = #ser_tag_len;
 				buffer.reserve(__bin_tag_len);
 				for __bin_item in __bin_iter.clone() {
 					let __bin_idx = match __bin_item { #(#tag_index_arms,)* };
 					__bin_counts[__bin_idx] += 1;
-					buffer.extend_from_slice(&(__bin_idx as u32).to_le_bytes());
+					#push_tag
 				}
 			},
+			ser_tag_len,
 			quote! {
-				__bin_count
-					.checked_mul(4)
-					.ok_or(#crate_path::BinError::LengthOverflow(__bin_count as u64))?
-			},
-			quote! {
-				let __bin_tag_len = count.checked_mul(4).ok_or(#crate_path::BinError::LengthOverflow(count as u64))?;
+				let __bin_tag_len = #read_tag_len;
 				let __bin_tag_bytes = reader.read_exact(__bin_tag_len)?;
-				let mut __bin_counts = [0usize; #variant_count];
-				for __bin_chunk in __bin_tag_bytes.chunks_exact(4) {
-					let __bin_t = u32::from_le_bytes([__bin_chunk[0], __bin_chunk[1], __bin_chunk[2], __bin_chunk[3]]);
-					let __bin_idx = __bin_t as usize;
-					if __bin_idx >= #max_v {
-						return ::std::result::Result::Err(#crate_path::BinError::InvalidEnumTag {
-							type_name: ::std::any::type_name::<Self>(),
-							tag: __bin_t,
-						});
-					}
-					__bin_counts[__bin_idx] += 1;
-				}
+				#tally_loop
 			},
 			quote! {
-				let __bin_tag_len = count.checked_mul(4).ok_or(#crate_path::BinError::LengthOverflow(count as u64))?;
+				let __bin_tag_len = #read_tag_len;
 				#crate_path::__private::ensure_len_at(bytes, offset, __bin_tag_len)?;
 				let __bin_tag_bytes = &bytes[offset..offset + __bin_tag_len];
-				let mut __bin_counts = [0usize; #variant_count];
-				for __bin_chunk in __bin_tag_bytes.chunks_exact(4) {
-					let __bin_t = u32::from_le_bytes([__bin_chunk[0], __bin_chunk[1], __bin_chunk[2], __bin_chunk[3]]);
-					let __bin_idx = __bin_t as usize;
-					if __bin_idx >= #max_v {
-						return ::std::result::Result::Err(#crate_path::BinError::InvalidEnumTag {
-							type_name: ::std::any::type_name::<Self>(),
-							tag: __bin_t,
-						});
-					}
-					__bin_counts[__bin_idx] += 1;
-				}
+				#tally_loop
 				let mut __bin_cursor = offset
 					.checked_add(__bin_tag_len)
 					.ok_or(#crate_path::BinError::LengthOverflow(__bin_tag_len as u64))?;
 			},
 			quote! {
-				let __bin_tag_len = count.checked_mul(4).ok_or(#crate_path::BinError::LengthOverflow(count as u64))?;
+				let __bin_tag_len = #read_tag_len;
 				#crate_path::__private::ensure_len_at(bytes, offset, __bin_tag_len)?;
 				let __bin_tag_bytes = &bytes[offset..offset + __bin_tag_len];
 				let mut __bin_counts = [0usize; #variant_count];
 				let mut __bin_target_tag = 0usize;
 				let mut __bin_target_rank = 0usize;
-				for (__bin_i, __bin_chunk) in __bin_tag_bytes.chunks_exact(4).enumerate() {
-					let __bin_t = u32::from_le_bytes([__bin_chunk[0], __bin_chunk[1], __bin_chunk[2], __bin_chunk[3]]);
-					let __bin_idx = __bin_t as usize;
+				for (__bin_i, __bin_t) in (#loop_chunks).enumerate() {
+					let __bin_tag_u32 = #decode_tag_u32;
+					let __bin_idx = __bin_tag_u32 as usize;
 					if __bin_idx >= #max_v {
 						return ::std::result::Result::Err(#crate_path::BinError::InvalidEnumTag {
 							type_name: ::std::any::type_name::<Self>(),
-							tag: __bin_t,
+							tag: __bin_tag_u32,
 						});
 					}
 					if __bin_i == index {
@@ -2464,10 +2178,8 @@ fn expand_enum_columnar(
 					.checked_add(__bin_tag_len)
 					.ok_or(#crate_path::BinError::LengthOverflow(__bin_tag_len as u64))?;
 			},
-			quote! { for __bin_chunk in __bin_tag_bytes.chunks_exact(4) },
-			quote! {
-				u32::from_le_bytes([__bin_chunk[0], __bin_chunk[1], __bin_chunk[2], __bin_chunk[3]]) as usize
-			},
+			quote! { for __bin_t in #loop_chunks },
+			quote! { (#decode_tag_u32) as usize },
 		)
 	};
 
@@ -2529,282 +2241,8 @@ fn expand_enum_columnar(
 					}
 				});
 			}
-			Fields::Named(named) => {
-				variant_steps.push(quote! { 1usize });
-				let mut field_ser = Vec::new();
-				let mut field_bucket_ser = Vec::new();
-				let mut field_bucket_hint = Vec::new();
-				let mut field_min_payload = Vec::new();
-				let mut field_len = Vec::new();
-				let mut field_len_at = Vec::new();
-				let mut field_deser = Vec::new();
-				let mut field_deser_par = Vec::new();
-				let mut field_reconstruct = Vec::new();
-				let mut field_elem_decode = Vec::new();
-				let mut direct_pat_fields = Vec::new();
-				let mut direct_variant_needs_measure = Vec::new();
-				let mut direct_measure_steps = Vec::new();
-				let mut direct_write_steps = Vec::new();
-
-				for (f_idx, field) in named.named.iter().enumerate() {
-					let f_ident = field.ident.as_ref().expect("named field");
-					let ty = &field.ty;
-					let seq_alg = quote! { <#ty as #crate_path::BinSerialize>::SequenceAlgorithm };
-					let pat = enum_variant_field_pattern(type_ident, variant, f_idx);
-					let col_iter = format_ident!("__bin_v{v_idx}_f{f_idx}");
-					let elem_var = format_ident!("__bin_elem_v{v_idx}_f{f_idx}");
-					let f_bind = format_ident!("__bin_f{f_idx}");
-					let m_ident = format_ident!("__bin_m_v{v_idx}_f{f_idx}");
-					let dlen_ident = format_ident!("__bin_dlen_v{v_idx}_f{f_idx}");
-					let w_ident = format_ident!("__bin_w_v{v_idx}_f{f_idx}");
-
-					direct_field_checks.push(quote! {
-						&& <#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::SUPPORTS_DIRECT_ENCODE
-						&& <#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::DIRECT_BYTE_ALIGNED
-					});
-					direct_needs_measure_checks.push(quote! {
-						|| <#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::DIRECT_NEEDS_MEASURE
-					});
-					direct_variant_needs_measure.push(quote! {
-						|| <#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::DIRECT_NEEDS_MEASURE
-					});
-					direct_measure_decls.push(quote! {
-						let mut #m_ident = #crate_path::__private::DirectColumnMeasure::default();
-					});
-					direct_pat_fields.push(quote! { #f_ident: #f_bind });
-					direct_measure_steps.push(quote! {
-						if <#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::DIRECT_NEEDS_MEASURE {
-							<#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::direct_measure_one(
-								#f_bind,
-								&mut #m_ident,
-							)?;
-						}
-					});
-					direct_len_decls.push(quote! {
-						let #dlen_ident = if __bin_counts[#v_idx] > 0 {
-							let __bin_l = <#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::direct_measured_len(
-								__bin_counts[#v_idx],
-								&#m_ident,
-							)?;
-							__bin_total = __bin_total
-								.checked_add(__bin_l)
-								.ok_or(#crate_path::BinError::LengthOverflow(__bin_l as u64))?;
-							__bin_l
-						} else {
-							0usize
-						};
-					});
-					direct_writer_inits.push(quote! {
-						let mut #w_ident = if __bin_counts[#v_idx] > 0 {
-							let __bin_rem = __bin_spare.len();
-							let (__bin_col_dst, __bin_rest) =
-								::std::mem::take(&mut __bin_spare)
-									.split_at_mut_checked(#dlen_ident)
-									.ok_or(#crate_path::BinError::InvalidRegionLength {
-										expected: #dlen_ident,
-										actual: __bin_rem,
-									})?;
-							__bin_spare = __bin_rest;
-							<#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::direct_init_writer(
-								__bin_col_dst,
-								__bin_counts[#v_idx],
-								&#m_ident,
-							)?
-						} else {
-							#crate_path::__private::DirectColumnWriter::single(&mut [])
-						};
-					});
-					direct_write_steps.push(quote! {
-						<#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::direct_write_one(
-							&mut #w_ident,
-							#f_bind,
-						)?;
-					});
-					direct_writer_finishes.push(quote! {
-						#w_ident.finish()?;
-					});
-
-					field_ser.push(quote! {
-						<#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::serialize_column(
-							__bin_iter.clone().filter_map(|__bin_item| match __bin_item {
-								#pat => ::std::option::Option::Some(__bin_val),
-								_ => ::std::option::Option::None,
-							}),
-							__bin_vcount,
-							buffer,
-						)?;
-					});
-					field_bucket_ser.push(quote! {
-						<#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::serialize_column(
-							__bin_bucket.iter().filter_map(|__bin_item| match *__bin_item {
-								#pat => ::std::option::Option::Some(__bin_val),
-								_ => ::std::option::Option::None,
-							}),
-							__bin_vcount,
-							buffer,
-						)?;
-					});
-					field_bucket_hint.push(quote! {
-						__bin_payload_hint = __bin_payload_hint.saturating_add(
-							<#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::column_size_hint(
-								__bin_bucket.iter().filter_map(|__bin_item| match *__bin_item {
-									#pat => ::std::option::Option::Some(__bin_val),
-									_ => ::std::option::Option::None,
-								}),
-								__bin_vcount,
-							),
-						);
-					});
-					field_min_payload.push(quote! {
-						__bin_min_payload = __bin_min_payload.saturating_add(
-							<#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::min_column_bytes(__bin_vcount)
-								.unwrap_or(usize::MAX),
-						);
-					});
-					field_len.push(quote! {
-						let __bin_flen = <#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::column_serialized_len(
-							__bin_iter.clone().filter_map(|__bin_item| match __bin_item {
-								#pat => ::std::option::Option::Some(__bin_val),
-								_ => ::std::option::Option::None,
-							}),
-							__bin_vcount,
-						)?;
-						__bin_total = __bin_total
-							.checked_add(__bin_flen)
-							.ok_or(#crate_path::BinError::LengthOverflow(__bin_flen as u64))?;
-					});
-					field_len_at.push(quote! {
-						let __bin_len = <#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::column_serialized_len_at(
-							bytes, __bin_cursor, __bin_vcount,
-						)?;
-						__bin_cursor = __bin_cursor
-							.checked_add(__bin_len)
-							.ok_or(#crate_path::BinError::LengthOverflow(__bin_len as u64))?;
-					});
-					field_deser.push(quote! {
-						let mut #col_iter = if __bin_counts[#v_idx] > 0 {
-							<#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::deserialize_column(
-								reader, __bin_counts[#v_idx],
-							)?
-						} else {
-							::std::vec::Vec::new()
-						}
-						.into_iter();
-					});
-					field_deser_par.push(quote! {
-						let mut #col_iter = if __bin_counts[#v_idx] > 0 {
-							<#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::deserialize_column_par(
-								reader, __bin_counts[#v_idx],
-							)?
-						} else {
-							::std::vec::Vec::new()
-						}
-						.into_iter();
-					});
-					field_reconstruct.push(quote! {
-						#f_ident: #col_iter.next().ok_or(#crate_path::BinError::UnexpectedEof {
-							needed: 1,
-							remaining: 0,
-						})?
-					});
-					field_elem_decode.push(quote! {
-						let #elem_var = <#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::deserialize_column_element(
-							bytes, __bin_cursor, __bin_vcount, __bin_target_rank,
-						)?;
-						let __bin_len = <#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::column_serialized_len_at(
-							bytes, __bin_cursor, __bin_vcount,
-						)?;
-						__bin_cursor = __bin_cursor
-							.checked_add(__bin_len)
-							.ok_or(#crate_path::BinError::LengthOverflow(__bin_len as u64))?;
-					});
-				}
-				let elem_inits: Vec<_> = named
-					.named
-					.iter()
-					.enumerate()
-					.map(|(f_idx, field)| {
-						let f_ident = field.ident.as_ref().expect("named field");
-						let elem_var = format_ident!("__bin_elem_v{v_idx}_f{f_idx}");
-						quote! { #f_ident: #elem_var }
-					})
-					.collect();
-
-				direct_measure_ifs.push(quote! {
-					if const { false #(#direct_variant_needs_measure)* } {
-						if let #type_ident::#variant_ident { #(#direct_pat_fields,)* } = __bin_item {
-							#(#direct_measure_steps)*
-						}
-					}
-				});
-				direct_scatter_arms_with_tag.push(quote! {
-					#type_ident::#variant_ident { #(#direct_pat_fields,)* } => {
-						#direct_write_tag
-						#(#direct_write_steps)*
-					}
-				});
-				direct_scatter_arms_no_tag.push(quote! {
-					#type_ident::#variant_ident { #(#direct_pat_fields,)* } => {
-						#(#direct_write_steps)*
-					}
-				});
-
-				variant_ser_blocks.push(quote! {
-					let __bin_vcount = __bin_counts[#v_idx];
-					if __bin_vcount > 0 {
-						#(#field_ser)*
-					}
-				});
-				variant_bucket_ser_blocks.push(quote! {
-					let __bin_vcount = __bin_counts[#v_idx];
-					if __bin_vcount > 0 {
-						let __bin_start = __bin_offsets[#v_idx];
-						let __bin_bucket = &__bin_buckets[__bin_start..__bin_start + __bin_vcount];
-						#(#field_bucket_ser)*
-					}
-				});
-				variant_bucket_hints.push(quote! {
-					let __bin_vcount = __bin_counts[#v_idx];
-					if __bin_vcount > 0 {
-						let __bin_start = __bin_offsets[#v_idx];
-						let __bin_bucket = &__bin_buckets[__bin_start..__bin_start + __bin_vcount];
-						#(#field_bucket_hint)*
-					}
-				});
-				variant_min_payload_terms.push(quote! {
-					let __bin_vcount = __bin_counts[#v_idx];
-					if __bin_vcount > 0 {
-						#(#field_min_payload)*
-					}
-				});
-				variant_len_blocks.push(quote! {
-					let __bin_vcount = __bin_counts[#v_idx];
-					if __bin_vcount > 0 {
-						#(#field_len)*
-					}
-				});
-				variant_len_at_blocks.push(quote! {
-					let __bin_vcount = __bin_counts[#v_idx];
-					if __bin_vcount > 0 {
-						#(#field_len_at)*
-					}
-				});
-				variant_deser_blocks.push(quote! { #(#field_deser)* });
-				variant_deser_par_blocks.push(quote! { #(#field_deser_par)* });
-				reconstruct_arms.push(quote! {
-					#v_idx => #type_ident::#variant_ident { #(#field_reconstruct,)* }
-				});
-				elem_blocks.push(quote! {
-					let __bin_vcount = __bin_counts[#v_idx];
-					if __bin_target_tag == #v_idx {
-						#(#field_elem_decode)*
-						return ::std::result::Result::Ok(#type_ident::#variant_ident { #(#elem_inits,)* });
-					} else if __bin_vcount > 0 {
-						#(#field_len_at)*
-					}
-				});
-			}
-			Fields::Unnamed(unnamed) => {
+			Fields::Named(_) | Fields::Unnamed(_) => {
+				let is_named = matches!(variant.fields, Fields::Named(_));
 				variant_steps.push(quote! { 1usize });
 				let mut field_ser = Vec::new();
 				let mut field_bucket_ser = Vec::new();
@@ -2822,7 +2260,7 @@ fn expand_enum_columnar(
 				let mut direct_measure_steps = Vec::new();
 				let mut direct_write_steps = Vec::new();
 
-				for (f_idx, field) in unnamed.unnamed.iter().enumerate() {
+				for (f_idx, field) in variant.fields.iter().enumerate() {
 					let ty = &field.ty;
 					let seq_alg = quote! { <#ty as #crate_path::BinSerialize>::SequenceAlgorithm };
 					let pat = enum_variant_field_pattern(type_ident, variant, f_idx);
@@ -2846,7 +2284,12 @@ fn expand_enum_columnar(
 					direct_measure_decls.push(quote! {
 						let mut #m_ident = #crate_path::__private::DirectColumnMeasure::default();
 					});
-					direct_pat_fields.push(quote! { #f_bind });
+					let bind_pat = if let Some(f_ident) = &field.ident {
+						quote! { #f_ident: #f_bind }
+					} else {
+						quote! { #f_bind }
+					};
+					direct_pat_fields.push(bind_pat);
 					direct_measure_steps.push(quote! {
 						if <#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::DIRECT_NEEDS_MEASURE {
 							<#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::direct_measure_one(
@@ -2895,9 +2338,7 @@ fn expand_enum_columnar(
 							#f_bind,
 						)?;
 					});
-					direct_writer_finishes.push(quote! {
-						#w_ident.finish()?;
-					});
+					direct_writer_finishes.push(quote! { #w_ident.finish()?; });
 
 					field_ser.push(quote! {
 						<#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::serialize_column(
@@ -2956,32 +2397,34 @@ fn expand_enum_columnar(
 							.checked_add(__bin_len)
 							.ok_or(#crate_path::BinError::LengthOverflow(__bin_len as u64))?;
 					});
-					field_deser.push(quote! {
-						let mut #col_iter = if __bin_counts[#v_idx] > 0 {
-							<#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::deserialize_column(
-								reader, __bin_counts[#v_idx],
-							)?
-						} else {
-							::std::vec::Vec::new()
+					let make_field_deser = |method: proc_macro2::TokenStream| {
+						quote! {
+							let mut #col_iter = if __bin_counts[#v_idx] > 0 {
+								<#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::#method(
+									reader, __bin_counts[#v_idx],
+								)?
+							} else {
+								::std::vec::Vec::new()
+							}
+							.into_iter();
 						}
-						.into_iter();
-					});
-					field_deser_par.push(quote! {
-						let mut #col_iter = if __bin_counts[#v_idx] > 0 {
-							<#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::deserialize_column_par(
-								reader, __bin_counts[#v_idx],
-							)?
-						} else {
-							::std::vec::Vec::new()
-						}
-						.into_iter();
-					});
-					field_reconstruct.push(quote! {
+					};
+					field_deser.push(make_field_deser(quote! { deserialize_column }));
+					field_deser_par
+						.push(make_field_deser(quote! { deserialize_column_par }));
+					let next_val = quote! {
 						#col_iter.next().ok_or(#crate_path::BinError::UnexpectedEof {
 							needed: 1,
 							remaining: 0,
 						})?
-					});
+					};
+					if let Some(f_ident) = &field.ident {
+						field_reconstruct.push(quote! { #f_ident: #next_val });
+						elem_inits.push(quote! { #f_ident: #elem_var });
+					} else {
+						field_reconstruct.push(next_val);
+						elem_inits.push(quote! { #elem_var });
+					}
 					field_elem_decode.push(quote! {
 						let #elem_var = <#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::deserialize_column_element(
 							bytes, __bin_cursor, __bin_vcount, __bin_target_rank,
@@ -2993,24 +2436,34 @@ fn expand_enum_columnar(
 							.checked_add(__bin_len)
 							.ok_or(#crate_path::BinError::LengthOverflow(__bin_len as u64))?;
 					});
-					elem_inits.push(quote! { #elem_var });
 				}
+
+				let wrap_variant = |items: &[proc_macro2::TokenStream]| {
+					if is_named {
+						quote! { #type_ident::#variant_ident { #(#items,)* } }
+					} else {
+						quote! { #type_ident::#variant_ident(#(#items,)*) }
+					}
+				};
+				let direct_pat = wrap_variant(&direct_pat_fields);
+				let reconstruct_expr = wrap_variant(&field_reconstruct);
+				let elem_expr = wrap_variant(&elem_inits);
 
 				direct_measure_ifs.push(quote! {
 					if const { false #(#direct_variant_needs_measure)* } {
-						if let #type_ident::#variant_ident(#(#direct_pat_fields,)*) = __bin_item {
+						if let #direct_pat = __bin_item {
 							#(#direct_measure_steps)*
 						}
 					}
 				});
 				direct_scatter_arms_with_tag.push(quote! {
-					#type_ident::#variant_ident(#(#direct_pat_fields,)*) => {
+					#direct_pat => {
 						#direct_write_tag
 						#(#direct_write_steps)*
 					}
 				});
 				direct_scatter_arms_no_tag.push(quote! {
-					#type_ident::#variant_ident(#(#direct_pat_fields,)*) => {
+					#direct_pat => {
 						#(#direct_write_steps)*
 					}
 				});
@@ -3057,14 +2510,12 @@ fn expand_enum_columnar(
 				});
 				variant_deser_blocks.push(quote! { #(#field_deser)* });
 				variant_deser_par_blocks.push(quote! { #(#field_deser_par)* });
-				reconstruct_arms.push(quote! {
-					#v_idx => #type_ident::#variant_ident(#(#field_reconstruct,)*)
-				});
+				reconstruct_arms.push(quote! { #v_idx => #reconstruct_expr });
 				elem_blocks.push(quote! {
 					let __bin_vcount = __bin_counts[#v_idx];
 					if __bin_target_tag == #v_idx {
 						#(#field_elem_decode)*
-						return ::std::result::Result::Ok(#type_ident::#variant_ident(#(#elem_inits,)*));
+						return ::std::result::Result::Ok(#elem_expr);
 					} else if __bin_vcount > 0 {
 						#(#field_len_at)*
 					}
@@ -3312,6 +2763,30 @@ fn expand_enum_columnar(
 	let direct_slice_col = make_direct_block(false, false);
 	let direct_refs_col = make_direct_block(false, true);
 
+	let make_deser_body = |blocks: &[proc_macro2::TokenStream]| {
+		quote! {
+			#tag_read_and_tally
+			#(#blocks)*
+			let mut __bin_out = ::std::vec::Vec::with_capacity(count);
+			#tag_reconstruct_loop_head {
+				let __bin_tag = #tag_reconstruct_val;
+				let __bin_val = match __bin_tag {
+					#(#reconstruct_arms,)*
+					__bin_other => {
+						return ::std::result::Result::Err(#crate_path::BinError::InvalidEnumTag {
+							type_name: ::std::any::type_name::<Self>(),
+							tag: __bin_other as u32,
+						});
+					}
+				};
+				__bin_out.push(__bin_val);
+			}
+			::std::result::Result::Ok(__bin_out)
+		}
+	};
+	let deser_col_body = make_deser_body(&variant_deser_blocks);
+	let deser_col_par_body = make_deser_body(&variant_deser_par_blocks);
+
 	quote! {
 		#[allow(unused_variables, unused_mut, unreachable_patterns, unreachable_code, unsafe_code)]
 		impl #impl_generics #crate_path::__private::ColumnarSequence for #type_ident #ty_generics #where_clause {
@@ -3402,46 +2877,14 @@ fn expand_enum_columnar(
 				reader: &mut #crate_path::BinReader<'_>,
 				count: usize,
 			) -> #crate_path::BinResult<::std::vec::Vec<Self>> {
-				#tag_read_and_tally
-				#(#variant_deser_blocks)*
-				let mut __bin_out = ::std::vec::Vec::with_capacity(count);
-				#tag_reconstruct_loop_head {
-					let __bin_tag = #tag_reconstruct_val;
-					let __bin_val = match __bin_tag {
-						#(#reconstruct_arms,)*
-						__bin_other => {
-							return ::std::result::Result::Err(#crate_path::BinError::InvalidEnumTag {
-								type_name: ::std::any::type_name::<Self>(),
-								tag: __bin_other as u32,
-							});
-						}
-					};
-					__bin_out.push(__bin_val);
-				}
-				::std::result::Result::Ok(__bin_out)
+				#deser_col_body
 			}
 
 			fn deserialize_column_par(
 				reader: &mut #crate_path::BinReader<'_>,
 				count: usize,
 			) -> #crate_path::BinResult<::std::vec::Vec<Self>> {
-				#tag_read_and_tally
-				#(#variant_deser_par_blocks)*
-				let mut __bin_out = ::std::vec::Vec::with_capacity(count);
-				#tag_reconstruct_loop_head {
-					let __bin_tag = #tag_reconstruct_val;
-					let __bin_val = match __bin_tag {
-						#(#reconstruct_arms,)*
-						__bin_other => {
-							return ::std::result::Result::Err(#crate_path::BinError::InvalidEnumTag {
-								type_name: ::std::any::type_name::<Self>(),
-								tag: __bin_other as u32,
-							});
-						}
-					};
-					__bin_out.push(__bin_val);
-				}
-				::std::result::Result::Ok(__bin_out)
+				#deser_col_par_body
 			}
 
 			fn deserialize_column_element(
@@ -3457,18 +2900,6 @@ fn expand_enum_columnar(
 					tag: __bin_target_tag as u32,
 				})
 			}
-		}
-	}
-}
-
-fn default_region_methods(crate_path: &Path) -> proc_macro2::TokenStream {
-	quote! {
-		fn encode_region(&self, bytes: &mut [u8]) -> #crate_path::BinResult<()> {
-			#crate_path::__private::encode_region_via_serialize(self, bytes)
-		}
-
-		fn decode_region(bytes: &[u8]) -> #crate_path::BinResult<Self> {
-			#crate_path::__private::decode_region_via_deserialize::<Self>(bytes)
 		}
 	}
 }

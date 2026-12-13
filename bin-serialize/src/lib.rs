@@ -272,8 +272,7 @@ pub mod __private {
 	pub use crate::api::{
 		ColumnInitGuard, ColumnTracker, ColumnarSequence, DirectColumnMeasure,
 		DirectColumnWriter, RawMutPtr, SequenceColumnExt, UninitSliceWriter,
-		UnitEnumColumn, assert_send, decode_region_via_deserialize,
-		encode_region_via_serialize,
+		UnitEnumColumn, assert_send,
 	};
 	pub use crate::format::{
 		ensure_len_at, read_len_at_with_prefix_len, serialized_len_prefix, write_len,
