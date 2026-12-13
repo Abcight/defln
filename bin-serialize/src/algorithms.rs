@@ -2505,9 +2505,7 @@ pub fn write_bitmask_iter(
 	for _ in 0..full_bytes {
 		let mut byte = 0u8;
 		for bit in 0..8 {
-			if bits.next().unwrap_or(false) {
-				byte |= 1u8 << bit;
-			}
+			byte |= u8::from(bits.next().unwrap_or(false)) << bit;
 		}
 		buffer.push(byte);
 	}
@@ -2515,9 +2513,7 @@ pub fn write_bitmask_iter(
 	if rem > 0 {
 		let mut byte = 0u8;
 		for bit in 0..rem {
-			if bits.next().unwrap_or(false) {
-				byte |= 1u8 << bit;
-			}
+			byte |= u8::from(bits.next().unwrap_or(false)) << bit;
 		}
 		buffer.push(byte);
 	}
@@ -2527,15 +2523,85 @@ pub fn write_bitmask_iter(
 pub fn count_bitmap_ones(bitmap: &[u8], count: usize) -> usize {
 	let full = count / 8;
 	let rem = count % 8;
-	let mut total: usize = bitmap[..full]
+	let (words, tail) = bitmap[..full].as_chunks::<8>();
+	let mut total: usize = words
+		.iter()
+		.map(|&w| u64::from_le_bytes(w).count_ones() as usize)
+		.sum();
+	total += tail
 		.iter()
 		.map(|&byte| byte.count_ones() as usize)
-		.sum();
+		.sum::<usize>();
 	if rem > 0 {
 		let mask = (1u8 << rem) - 1;
 		total += (bitmap[full] & mask).count_ones() as usize;
 	}
 	total
+}
+
+struct BitmapSetBitScanner<'a> {
+	words: &'a [[u8; 8]],
+	tail: &'a [u8],
+	count: usize,
+	word_idx: usize,
+	current_word: u64,
+	word_base: usize,
+	tail_loaded: bool,
+}
+
+impl<'a> BitmapSetBitScanner<'a> {
+	#[inline]
+	fn new(bitmap: &'a [u8], count: usize) -> Self {
+		let byte_len = count.div_ceil(8);
+		let full_words = count / 64;
+		let full_word_bytes = full_words * 8;
+		let (words, _) = bitmap[..full_word_bytes].as_chunks::<8>();
+		let tail = &bitmap[full_word_bytes..byte_len];
+		Self {
+			words,
+			tail,
+			count,
+			word_idx: 0,
+			current_word: 0,
+			word_base: 0,
+			tail_loaded: false,
+		}
+	}
+
+	#[inline(always)]
+	fn next_set_bit(&mut self) -> Option<usize> {
+		while self.current_word == 0 {
+			if let Some(&chunk) = self.words.get(self.word_idx) {
+				self.word_base = self.word_idx * 64;
+				self.word_idx += 1;
+				self.current_word = u64::from_le_bytes(chunk);
+			} else if !self.tail_loaded {
+				self.tail_loaded = true;
+				let base = self.words.len() * 64;
+				let valid_bits = self.count.saturating_sub(base);
+				if valid_bits == 0 {
+					return None;
+				}
+				let mut w = 0u64;
+				for (i, &b) in self.tail.iter().enumerate() {
+					w |= u64::from(b) << (i * 8);
+				}
+				if valid_bits < 64 {
+					w &= (1u64 << valid_bits) - 1;
+				}
+				self.word_base = base;
+				self.current_word = w;
+				if w == 0 {
+					return None;
+				}
+			} else {
+				return None;
+			}
+		}
+		let tz = self.current_word.trailing_zeros() as usize;
+		self.current_word &= self.current_word - 1;
+		Some(self.word_base + tz)
+	}
 }
 
 #[inline]
@@ -2820,13 +2886,15 @@ where
 		value: &Option<T>,
 		measure: &mut DirectColumnMeasure,
 	) -> BinResult<()> {
-		if let Some(inner) = value {
-			measure.opt_some_count += 1;
-			if <T::SequenceAlgorithm as SequenceColumnExt<T>>::DIRECT_NEEDS_MEASURE {
+		if <T::SequenceAlgorithm as SequenceColumnExt<T>>::DIRECT_NEEDS_MEASURE {
+			if let Some(inner) = value {
+				measure.opt_some_count += 1;
 				<T::SequenceAlgorithm as SequenceColumnExt<T>>::direct_measure_one(
 					inner, measure,
 				)?;
 			}
+		} else {
+			measure.opt_some_count += usize::from(value.is_some());
 		}
 		Ok(())
 	}
@@ -2885,31 +2953,67 @@ where
 	#[inline]
 	fn direct_write_tile<'a, I>(
 		writer: &mut DirectColumnWriter<'_>,
-		values: I,
+		mut values: I,
 		tile_len: usize,
 	) -> BinResult<()>
 	where
 		Option<T>: 'a,
 		I: Iterator<Item = &'a Option<T>> + Clone,
 	{
-		let some_in_tile = writer
-			.w0
-			.write_bitmask_tile(values.clone().map(Option::is_some), tile_len)?;
-		if some_in_tile > 0 {
-			let mut inner_writer = DirectColumnWriter {
-				w0: mem::replace(&mut writer.w1, UninitSliceWriter::empty()),
-				w1: mem::replace(&mut writer.w2, UninitSliceWriter::empty()),
-				w2: UninitSliceWriter::empty(),
-				all_1byte: writer.all_1byte,
-			};
-			<T::SequenceAlgorithm as SequenceColumnExt<T>>::direct_write_tile(
-				&mut inner_writer,
-				values.filter_map(Option::as_ref),
-				some_in_tile,
-			)?;
-			writer.w1 = inner_writer.w0;
-			writer.w2 = inner_writer.w1;
+		let mut inner_writer = DirectColumnWriter {
+			w0: mem::replace(&mut writer.w1, UninitSliceWriter::empty()),
+			w1: mem::replace(&mut writer.w2, UninitSliceWriter::empty()),
+			w2: UninitSliceWriter::empty(),
+			all_1byte: writer.all_1byte,
+		};
+		if tile_len == 64 {
+			let mut mask_bytes = [0u8; 8];
+			for byte_slot in &mut mask_bytes {
+				let mut byte = 0u8;
+				for bit in 0..8 {
+					if let Some(Some(inner)) = values.next() {
+						byte |= 1u8 << bit;
+						<T::SequenceAlgorithm as SequenceColumnExt<T>>::direct_write_one(
+							&mut inner_writer,
+							inner,
+						)?;
+					}
+				}
+				*byte_slot = byte;
+			}
+			writer.w0.write_fixed(mask_bytes)?;
+		} else {
+			let full = tile_len / 8;
+			let rem = tile_len % 8;
+			for _ in 0..full {
+				let mut byte = 0u8;
+				for bit in 0..8 {
+					if let Some(Some(inner)) = values.next() {
+						byte |= 1u8 << bit;
+						<T::SequenceAlgorithm as SequenceColumnExt<T>>::direct_write_one(
+							&mut inner_writer,
+							inner,
+						)?;
+					}
+				}
+				writer.w0.write_u8(byte)?;
+			}
+			if rem > 0 {
+				let mut byte = 0u8;
+				for bit in 0..rem {
+					if let Some(Some(inner)) = values.next() {
+						byte |= 1u8 << bit;
+						<T::SequenceAlgorithm as SequenceColumnExt<T>>::direct_write_one(
+							&mut inner_writer,
+							inner,
+						)?;
+					}
+				}
+				writer.w0.write_u8(byte)?;
+			}
 		}
+		writer.w1 = inner_writer.w0;
+		writer.w2 = inner_writer.w1;
 		Ok(())
 	}
 
@@ -2923,6 +3027,44 @@ where
 		I: Iterator<Item = &'a Option<T>> + Clone,
 	{
 		if count == 0 {
+			return Ok(());
+		}
+		if option_payload_single_pass::<T>() {
+			let item_width =
+				<T::SequenceAlgorithm as SequenceColumnExt<T>>::direct_measured_len(
+					1,
+					&DirectColumnMeasure::default(),
+				)?;
+			let bitmap_len = count.div_ceil(8);
+			let bitmap_start = buffer.len();
+			buffer.resize(bitmap_start + bitmap_len, 0);
+			let full = count / 8;
+			let rem = count % 8;
+			let mut iter = values;
+			for byte_idx in 0..full {
+				let mut byte = 0u8;
+				for bit in 0..8 {
+					if let Some(Some(inner)) = iter.next() {
+						byte |= 1u8 << bit;
+						if item_width > 0 {
+							write_direct_one_to_vec::<T>(inner, item_width, buffer)?;
+						}
+					}
+				}
+				buffer[bitmap_start + byte_idx] = byte;
+			}
+			if rem > 0 {
+				let mut byte = 0u8;
+				for bit in 0..rem {
+					if let Some(Some(inner)) = iter.next() {
+						byte |= 1u8 << bit;
+						if item_width > 0 {
+							write_direct_one_to_vec::<T>(inner, item_width, buffer)?;
+						}
+					}
+				}
+				buffer[bitmap_start + full] = byte;
+			}
 			return Ok(());
 		}
 		let bitmap_start = buffer.len();
@@ -3094,6 +3236,13 @@ where
 	T: BinSerialize,
 {
 	fn serialize(values: &[Option<T>], buffer: &mut Vec<u8>) -> BinResult<()> {
+		if option_payload_single_pass::<T>() {
+			let prefix = serialized_len_prefix(values.len())?;
+			let bitmap_len = values.len().div_ceil(8);
+			buffer.reserve(prefix.saturating_add(bitmap_len));
+			write_len(buffer, values.len())?;
+			return serialize_option_slice_single_pass(values, buffer);
+		}
 		let prefix = serialized_len_prefix(values.len())?;
 		let min_needed = prefix.saturating_add(values.len().div_ceil(8));
 		if buffer.capacity() - buffer.len() < min_needed {
@@ -3165,6 +3314,100 @@ where
 	}
 }
 
+#[inline(always)]
+const fn option_payload_single_pass<T: BinSerialize>() -> bool {
+	<T::SequenceAlgorithm as SequenceColumnExt<T>>::SUPPORTS_DIRECT_ENCODE
+		&& <T::SequenceAlgorithm as SequenceColumnExt<T>>::DIRECT_BYTE_ALIGNED
+		&& !<T::SequenceAlgorithm as SequenceColumnExt<T>>::DIRECT_NEEDS_MEASURE
+		&& <T::SequenceAlgorithm as SequenceInternalExt<T>>::DIRECT_SLOTS == 1
+}
+
+#[inline(always)]
+fn write_direct_one_to_vec<T: BinSerialize>(
+	value: &T,
+	item_width: usize,
+	buffer: &mut Vec<u8>,
+) -> BinResult<()> {
+	buffer.reserve(item_width);
+	let start = buffer.len();
+	let spare = &mut buffer.spare_capacity_mut()[..item_width];
+	let mut w = DirectColumnWriter::single(spare);
+	<T::SequenceAlgorithm as SequenceColumnExt<T>>::direct_write_one(&mut w, value)?;
+	w.finish()?;
+	// SAFETY: `w.finish()` verified all `item_width` bytes in `spare` were written.
+	unsafe {
+		buffer.set_len(start + item_width);
+	}
+	Ok(())
+}
+
+fn serialize_option_slice_single_pass<T: BinSerialize>(
+	values: &[Option<T>],
+	buffer: &mut Vec<u8>,
+) -> BinResult<()> {
+	if values.is_empty() {
+		return Ok(());
+	}
+	let item_width =
+		<T::SequenceAlgorithm as SequenceColumnExt<T>>::direct_measured_len(
+			1,
+			&DirectColumnMeasure::default(),
+		)?;
+	let bitmap_len = values.len().div_ceil(8);
+	let bitmap_start = buffer.len();
+	buffer.resize(bitmap_start + bitmap_len, 0);
+	let (chunks, rem) = values.as_chunks::<8>();
+	for (byte_idx, chunk) in chunks.iter().enumerate() {
+		let mask = u8::from(chunk[0].is_some())
+			| (u8::from(chunk[1].is_some()) << 1)
+			| (u8::from(chunk[2].is_some()) << 2)
+			| (u8::from(chunk[3].is_some()) << 3)
+			| (u8::from(chunk[4].is_some()) << 4)
+			| (u8::from(chunk[5].is_some()) << 5)
+			| (u8::from(chunk[6].is_some()) << 6)
+			| (u8::from(chunk[7].is_some()) << 7);
+		buffer[bitmap_start + byte_idx] = mask;
+		if mask != 0 && item_width > 0 {
+			let ones = mask.count_ones() as usize;
+			let needed = ones
+				.checked_mul(item_width)
+				.ok_or(BinError::LengthOverflow(ones as u64))?;
+			buffer.reserve(needed);
+			let start = buffer.len();
+			let spare = &mut buffer.spare_capacity_mut()[..needed];
+			let mut w = DirectColumnWriter::single(spare);
+			let mut m = mask;
+			while m != 0 {
+				let bit = m.trailing_zeros() as usize;
+				m &= m - 1;
+				if let Some(inner) = &chunk[bit] {
+					<T::SequenceAlgorithm as SequenceColumnExt<T>>::direct_write_one(
+						&mut w, inner,
+					)?;
+				}
+			}
+			w.finish()?;
+			// SAFETY: `w.finish()` verified all `needed` bytes in `spare` were written.
+			unsafe {
+				buffer.set_len(start + needed);
+			}
+		}
+	}
+	if !rem.is_empty() {
+		let mut mask = 0u8;
+		for (bit, opt) in rem.iter().enumerate() {
+			if let Some(inner) = opt {
+				mask |= 1u8 << bit;
+				if item_width > 0 {
+					write_direct_one_to_vec::<T>(inner, item_width, buffer)?;
+				}
+			}
+		}
+		buffer[bitmap_start + chunks.len()] = mask;
+	}
+	Ok(())
+}
+
 fn deserialize_option_column_with<T: BinSerialize>(
 	reader: &mut BinReader<'_>,
 	count: usize,
@@ -3176,53 +3419,45 @@ fn deserialize_option_column_with<T: BinSerialize>(
 		return Ok(Vec::new());
 	}
 	let some_count = count_bitmap_ones(bitmap, count);
-	let somes = if some_count == 0 {
-		Vec::new()
-	} else if use_par {
-		<T::SequenceAlgorithm as SequenceColumnExt<T>>::deserialize_column_par(
-			reader, some_count,
-		)?
-	} else {
-		<T::SequenceAlgorithm as SequenceColumnExt<T>>::deserialize_column(
-			reader, some_count,
-		)?
-	};
-	let mut somes_iter = somes.into_iter();
-	let mut out = Vec::with_capacity(count);
-	let full = count / 8;
-	let rem = count % 8;
-	for &byte in &bitmap[..full] {
-		if byte == 0 {
-			for _ in 0..8 {
-				out.push(None);
-			}
-		} else {
-			for bit in 0..8 {
-				if (byte >> bit) & 1 != 0 {
-					out.push(Some(somes_iter.next().ok_or(
-						BinError::UnexpectedEof {
-							needed: 1,
-							remaining: 0,
-						},
-					)?));
-				} else {
-					out.push(None);
-				}
+	if some_count > 0 {
+		if let Some(min_bytes) =
+			<T::SequenceAlgorithm as SequenceColumnExt<T>>::min_column_bytes(
+				some_count,
+			) {
+			if min_bytes > reader.remaining() {
+				return Err(BinError::UnexpectedEof {
+					needed: min_bytes,
+					remaining: reader.remaining(),
+				});
 			}
 		}
 	}
-	if rem > 0 {
-		let byte = bitmap[full];
-		for bit in 0..rem {
-			if (byte >> bit) & 1 != 0 {
-				out.push(Some(somes_iter.next().ok_or(BinError::UnexpectedEof {
-					needed: 1,
-					remaining: 0,
-				})?));
-			} else {
-				out.push(None);
+	let mut out: Vec<Option<T::DeserTarget>> = Vec::with_capacity(count);
+	out.resize_with(count, || None);
+	if some_count == 0 {
+		return Ok(out);
+	}
+	let mut scanner = BitmapSetBitScanner::new(bitmap, count);
+	let out_slice = out.as_mut_slice();
+	let mut write_some = |_: usize, val: T::DeserTarget| {
+		if let Some(row) = scanner.next_set_bit() {
+			if let Some(slot) = out_slice.get_mut(row) {
+				*slot = Some(val);
 			}
 		}
+	};
+	if use_par {
+		<T::SequenceAlgorithm as SequenceColumnExt<T>>::decode_column_par_into(
+			reader,
+			some_count,
+			&mut write_some,
+		)?;
+	} else {
+		<T::SequenceAlgorithm as SequenceColumnExt<T>>::decode_column_into(
+			reader,
+			some_count,
+			&mut write_some,
+		)?;
 	}
 	Ok(out)
 }
@@ -3249,27 +3484,26 @@ where
 		}
 		return Ok(());
 	}
+	if let Some(min_bytes) =
+		<T::SequenceAlgorithm as SequenceColumnExt<T>>::min_column_bytes(some_count)
+	{
+		if min_bytes > reader.remaining() {
+			return Err(BinError::UnexpectedEof {
+				needed: min_bytes,
+				remaining: reader.remaining(),
+			});
+		}
+	}
 	let mut row = 0usize;
+	let mut scanner = BitmapSetBitScanner::new(bitmap, count);
 	let mut emit_some = |_: usize, val: T::DeserTarget| {
-		// Advance past any 0-bits in the bitmap, writing `None` as we go.
-		while row < count {
-			let byte_idx = row / 8;
-			let bit_idx = row % 8;
-			if bit_idx == 0 && bitmap[byte_idx] == 0 {
-				let end = (row + 8).min(count);
-				while row < end {
-					write_at(row, None);
-					row += 1;
-				}
-				continue;
-			}
-			if (bitmap[byte_idx] >> bit_idx) & 1 != 0 {
-				write_at(row, Some(val));
+		if let Some(some_row) = scanner.next_set_bit() {
+			while row < some_row {
+				write_at(row, None);
 				row += 1;
-				return;
 			}
-			write_at(row, None);
-			row += 1;
+			write_at(some_row, Some(val));
+			row = some_row + 1;
 		}
 	};
 	if use_par {

@@ -908,9 +908,7 @@ impl<'a> UninitSliceWriter<'a> {
 			for byte_slot in &mut out {
 				let mut byte = 0u8;
 				for bit in 0..8 {
-					if bits.next().unwrap_or(false) {
-						byte |= 1u8 << bit;
-					}
+					byte |= u8::from(bits.next().unwrap_or(false)) << bit;
 				}
 				ones += byte.count_ones() as usize;
 				*byte_slot = byte;
@@ -924,9 +922,7 @@ impl<'a> UninitSliceWriter<'a> {
 		for _ in 0..full {
 			let mut byte = 0u8;
 			for bit in 0..8 {
-				if bits.next().unwrap_or(false) {
-					byte |= 1u8 << bit;
-				}
+				byte |= u8::from(bits.next().unwrap_or(false)) << bit;
 			}
 			ones += byte.count_ones() as usize;
 			self.write_u8(byte)?;
@@ -934,9 +930,7 @@ impl<'a> UninitSliceWriter<'a> {
 		if rem > 0 {
 			let mut byte = 0u8;
 			for bit in 0..rem {
-				if bits.next().unwrap_or(false) {
-					byte |= 1u8 << bit;
-				}
+				byte |= u8::from(bits.next().unwrap_or(false)) << bit;
 			}
 			ones += byte.count_ones() as usize;
 			self.write_u8(byte)?;
