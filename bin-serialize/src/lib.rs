@@ -271,8 +271,8 @@ pub mod __private {
 	pub use crate::algorithms::{count_bitmap_ones, read_bit_at, write_bitmask_iter};
 	pub use crate::api::{
 		ColumnInitGuard, ColumnTracker, ColumnarSequence, DirectColumnMeasure,
-		DirectColumnWriter, RawMutPtr, SequenceColumnExt, UninitSliceWriter,
-		UnitEnumColumn, assert_send,
+		DirectColumnWriter, RawMutPtr, SequenceColumnExt, UninitRegion,
+		UninitSliceWriter, UnitEnumColumn, append_uninit_vec, assert_send,
 	};
 	pub use crate::format::{
 		ensure_len_at, read_len_at_with_prefix_len, serialized_len_prefix, write_len,

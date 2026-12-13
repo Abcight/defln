@@ -2642,3 +2642,141 @@ fn fallible_decode_region_and_serialize_errors_never_panic() {
 		)))
 	));
 }
+
+#[test]
+fn flattened_columnar_nested_vecs_round_trip_and_drop_safety() {
+	use std::sync::atomic::{AtomicUsize, Ordering};
+
+	static LIVE: AtomicUsize = AtomicUsize::new(0);
+
+	#[derive(Debug, Clone, PartialEq, Eq)]
+	struct TrackedStr(String);
+
+	impl TrackedStr {
+		fn new(s: String) -> Self {
+			LIVE.fetch_add(1, Ordering::SeqCst);
+			Self(s)
+		}
+	}
+
+	impl Drop for TrackedStr {
+		fn drop(&mut self) {
+			LIVE.fetch_sub(1, Ordering::SeqCst);
+		}
+	}
+
+	impl BinSerialize for TrackedStr {
+		type DeserTarget = Self;
+		type ArrayAlgorithm<const N: usize> = bin_serialize::StandardArrayAlgorithm;
+		type SequenceAlgorithm = bin_serialize::ScanningSequenceAlgorithm;
+		const FIXED_WIDTH: Option<usize> = None;
+
+		fn serialize(&self, buffer: &mut Vec<u8>) -> BinResult<()> {
+			self.0.serialize(buffer)
+		}
+		fn serialized_len(&self) -> BinResult<usize> {
+			self.0.serialized_len()
+		}
+		fn serialized_len_at(bytes: &[u8], offset: usize) -> BinResult<usize> {
+			String::serialized_len_at(bytes, offset)
+		}
+		fn deserialize(reader: &mut BinReader<'_>) -> BinResult<Self> {
+			Ok(Self::new(String::deserialize(reader)?))
+		}
+	}
+
+	// Direct-scatter struct with bit-packed bool + Option + String across mixed slice lengths
+	// (0, 1, 3, 70 (>64 fast path), 65 (>64 multi-byte length prefix), 0, 2).
+	#[derive(Debug, Clone, PartialEq, Eq, BinSerialize)]
+	struct DirectRow {
+		id: u32,
+		flag: bool,
+		opt: Option<u16>,
+		label: String,
+	}
+
+	let lens = [0usize, 1, 3, 70, 65, 0, 2, 19, 64, 5];
+	let mut seq = 0u32;
+	let nested: Vec<Vec<DirectRow>> = lens
+		.iter()
+		.map(|&n| {
+			(0..n)
+				.map(|_| {
+					let i = seq;
+					seq += 1;
+					DirectRow {
+						id: i,
+						flag: (i % 3) == 0,
+						opt: (i % 4 == 0).then_some(i as u16),
+						label: format!("row-{i}"),
+					}
+				})
+				.collect()
+		})
+		.collect();
+
+	let bytes = to_bytes(&nested).unwrap();
+	assert_eq!(bytes.len(), nested.serialized_len().unwrap());
+	assert_eq!(
+		<Vec<Vec<DirectRow>> as BinSerialize>::serialized_len_at(&bytes, 0).unwrap(),
+		bytes.len()
+	);
+	assert_eq!(from_bytes::<Vec<Vec<DirectRow>>>(&bytes).unwrap(), nested);
+	assert_eq!(
+		from_bytes_par::<Vec<Vec<DirectRow>>>(&bytes).unwrap(),
+		nested
+	);
+
+	// Mid-decode error drop safety on FlattenedColumnInitGuard (both 1-byte and multi-byte outer lengths).
+	#[derive(Debug, PartialEq, Eq, BinSerialize)]
+	struct GuardedRow {
+		id: u32,
+		first: TrackedStr,
+		second: String,
+		#[bin_serialize(skip)]
+		skipped: String,
+	}
+
+	LIVE.store(0, Ordering::SeqCst);
+	for outer_lens in [&[0usize, 3, 0, 5, 2][..], &[0usize, 66, 0, 4][..]] {
+		let encoded = {
+			let mut id = 0u32;
+			let data: Vec<Vec<GuardedRow>> = outer_lens
+				.iter()
+				.map(|&n| {
+					(0..n)
+						.map(|_| {
+							id += 1;
+							GuardedRow {
+								id,
+								first: TrackedStr::new(format!("tracked-{id}")),
+								second: format!("second-{id}"),
+								skipped: String::new(),
+							}
+						})
+						.collect()
+				})
+				.collect();
+			let encoded = to_bytes(&data).unwrap();
+			assert_eq!(encoded.len(), data.serialized_len().unwrap());
+			let decoded = from_bytes::<Vec<Vec<GuardedRow>>>(&encoded).unwrap();
+			assert_eq!(decoded, data);
+			encoded
+		};
+		assert_eq!(LIVE.load(Ordering::SeqCst), 0);
+
+		// Corrupt UTF-8 near the end (in `second`, after `first` is fully initialized).
+		let mut corrupt = encoded.clone();
+		let last = corrupt.len() - 2;
+		corrupt[last] = 0xFF;
+		assert_eq!(
+			from_bytes::<Vec<Vec<GuardedRow>>>(&corrupt),
+			Err(BinError::InvalidUtf8)
+		);
+		assert_eq!(
+			LIVE.load(Ordering::SeqCst),
+			0,
+			"FlattenedColumnInitGuard leaked TrackedStr on decode error"
+		);
+	}
+}

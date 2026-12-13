@@ -9,8 +9,8 @@ use crate::api::{
 	BinSerialize, BinaryArrayAlgorithm, BinarySequenceAlgorithm, ColumnInitGuard,
 	ColumnarSequence, DirectColumnMeasure, F32_SIZE, F64_SIZE, I8_SIZE, I16_SIZE,
 	I32_SIZE, I64_SIZE, I128_SIZE, SequenceColumnExt, U8_SIZE, U16_SIZE, U32_SIZE,
-	U64_SIZE, U128_SIZE, advance_by_value, sealed::SequenceInternalExt,
-	serialized_len_of_sequence,
+	U64_SIZE, U128_SIZE, advance_by_value, append_uninit_vec,
+	sealed::SequenceInternalExt, serialized_len_of_sequence,
 };
 use crate::error::{BinError, BinResult};
 use crate::format::{
@@ -2023,50 +2023,33 @@ macro_rules! impl_tuple {
 							.checked_add(len_col)
 							.ok_or(BinError::LengthOverflow(len_col as u64))?;
 					)+
-					let prefix = if with_len { serialized_len_prefix(count)? } else { 0 };
-					let reserve_len = prefix
-						.checked_add(total)
-						.ok_or(BinError::LengthOverflow(total as u64))?;
-					buffer.reserve(reserve_len);
 					if with_len {
+						let prefix = serialized_len_prefix(count)?;
+						let reserve_len = prefix
+							.checked_add(total)
+							.ok_or(BinError::LengthOverflow(total as u64))?;
+						buffer.reserve(reserve_len);
 						write_len(buffer, count)?;
 					}
-					let start = buffer.len();
-					let spare_all = buffer.spare_capacity_mut();
-					let spare_len = spare_all.len();
-					let mut spare = spare_all.get_mut(..total).ok_or(
-						BinError::InvalidRegionLength {
-							expected: total,
-							actual: spare_len,
-						},
-					)?;
-					$(
-						let len_col = <$name::SequenceAlgorithm as SequenceColumnExt<$name>>::direct_measured_len(count, &$name)?;
-						let rem_len = spare.len();
-						let (col_dst, rest) = spare.split_at_mut_checked(len_col).ok_or(
-							BinError::InvalidRegionLength {
-								expected: len_col,
-								actual: rem_len,
-							},
-						)?;
-						spare = rest;
-						let mut $name = <$name::SequenceAlgorithm as SequenceColumnExt<$name>>::direct_init_writer(col_dst, count, &$name)?;
-					)+
-					let _ = spare;
-					for chunk in values.chunks(64) {
-						let tile_len = chunk.len();
+					append_uninit_vec(buffer, total, |mut region| {
 						$(
-							<$name::SequenceAlgorithm as SequenceColumnExt<$name>>::direct_write_tile(
-								&mut $name,
-								chunk.iter().map(|item| &item.$idx),
-								tile_len,
-							)?;
+							let len_col = <$name::SequenceAlgorithm as SequenceColumnExt<$name>>::direct_measured_len(count, &$name)?;
+							let col_dst = region.take_prefix(len_col)?;
+							let mut $name = <$name::SequenceAlgorithm as SequenceColumnExt<$name>>::direct_init_writer(col_dst, count, &$name)?;
 						)+
-					}
-					$($name.finish()?;)+
-					// SAFETY: Every disjoint column writer verified `pos == dst.len()`,
-					// initializing all `total` bytes in `start..start + total`.
-					unsafe { buffer.set_len(start + total); }
+						for chunk in values.chunks(64) {
+							let tile_len = chunk.len();
+							$(
+								<$name::SequenceAlgorithm as SequenceColumnExt<$name>>::direct_write_tile(
+									&mut $name,
+									chunk.iter().map(|item| &item.$idx),
+									tile_len,
+								)?;
+							)+
+						}
+						$($name.finish()?;)+
+						Ok(())
+					})?;
 					return Ok(());
 				}
 				if with_len {

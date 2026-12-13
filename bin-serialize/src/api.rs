@@ -4,6 +4,7 @@ use crate::format::{
 	serialized_len_prefix, write_len,
 };
 use crate::reader::BinReader;
+use std::cell::Cell;
 use std::mem::MaybeUninit;
 #[cfg(feature = "parallel")]
 use std::ops::Range;
@@ -526,7 +527,7 @@ pub trait SequenceColumnExt<T: BinSerialize>: sealed::Sealed {
 
 	#[inline]
 	fn direct_init_writer<'a>(
-		_dst: &'a mut [MaybeUninit<u8>],
+		_dst: UninitRegion<'a>,
 		_count: usize,
 		_measure: &DirectColumnMeasure,
 	) -> BinResult<DirectColumnWriter<'a>> {
@@ -693,6 +694,7 @@ pub trait ColumnarSequence: BinSerialize + Sized {
 	) -> BinResult<Vec<Self::DeserTarget>> {
 		Self::deserialize_column(reader, count)
 	}
+
 	fn deserialize_column_element(
 		bytes: &[u8],
 		offset: usize,
@@ -710,10 +712,114 @@ pub struct DirectColumnMeasure {
 	pub extra_prefix_bytes: usize,
 }
 
+/// Safe, disjoint slice of uninitialized output bytes tracked by
+/// [`append_uninit_vec`].
+#[doc(hidden)]
+pub struct UninitRegion<'a> {
+	dst: &'a mut [MaybeUninit<u8>],
+	written: &'a Cell<usize>,
+}
+
+impl<'a> UninitRegion<'a> {
+	#[inline]
+	pub fn split(self, len: usize) -> BinResult<(Self, Self)> {
+		let actual = self.dst.len();
+		let (left, right) = self.dst.split_at_mut_checked(len).ok_or(
+			BinError::InvalidRegionLength {
+				expected: len,
+				actual,
+			},
+		)?;
+		Ok((
+			Self {
+				dst: left,
+				written: self.written,
+			},
+			Self {
+				dst: right,
+				written: self.written,
+			},
+		))
+	}
+
+	#[inline]
+	pub fn take_prefix(&mut self, len: usize) -> BinResult<Self> {
+		let full = std::mem::take(&mut self.dst);
+		let actual = full.len();
+		let (left, right) =
+			full.split_at_mut_checked(len)
+				.ok_or(BinError::InvalidRegionLength {
+					expected: len,
+					actual,
+				})?;
+		self.dst = right;
+		Ok(Self {
+			dst: left,
+			written: self.written,
+		})
+	}
+
+	#[inline]
+	pub fn into_writer(self) -> UninitSliceWriter<'a> {
+		UninitSliceWriter {
+			dst: self.dst,
+			pos: 0,
+			written: Some(self.written),
+		}
+	}
+}
+
+/// Reserves `len` uninitialized bytes at the end of `buffer`, invokes `write`
+/// with a tracked [`UninitRegion`], and advances `buffer`'s length only after
+/// verifying every single byte was initialized through [`UninitSliceWriter`].
+#[doc(hidden)]
+#[inline]
+pub fn append_uninit_vec(
+	buffer: &mut Vec<u8>,
+	len: usize,
+	write: impl FnOnce(UninitRegion<'_>) -> BinResult<()>,
+) -> BinResult<()> {
+	if len == 0 {
+		return write(UninitRegion {
+			dst: &mut [],
+			written: &Cell::new(0),
+		});
+	}
+	buffer.reserve(len);
+	let start = buffer.len();
+	let spare = buffer.spare_capacity_mut();
+	let actual = spare.len();
+	let dst = spare.get_mut(..len).ok_or(BinError::InvalidRegionLength {
+		expected: len,
+		actual,
+	})?;
+	let written = Cell::new(0usize);
+	write(UninitRegion {
+		dst,
+		written: &written,
+	})?;
+	if written.get() != len {
+		return Err(BinError::InvalidRegionLength {
+			expected: len,
+			actual: written.get(),
+		});
+	}
+	// SAFETY: `UninitRegion` only hands out disjoint sub-slices of `dst` and
+	// `UninitSliceWriter::finish` consumes itself, crediting `dst.len()` to
+	// `written` only after every byte in that sub-slice was initialized.
+	// Thus `written.get() == len` proves all `len` bytes in `start..start+len`
+	// are initialized.
+	unsafe {
+		buffer.set_len(start + len);
+	}
+	Ok(())
+}
+
 #[doc(hidden)]
 pub struct UninitSliceWriter<'a> {
 	dst: &'a mut [MaybeUninit<u8>],
 	pos: usize,
+	written: Option<&'a Cell<usize>>,
 }
 
 impl<'a> UninitSliceWriter<'a> {
@@ -722,12 +828,8 @@ impl<'a> UninitSliceWriter<'a> {
 		Self {
 			dst: &mut [],
 			pos: 0,
+			written: None,
 		}
-	}
-
-	#[inline]
-	pub fn new(dst: &'a mut [MaybeUninit<u8>]) -> Self {
-		Self { dst, pos: 0 }
 	}
 
 	#[inline(always)]
@@ -762,15 +864,7 @@ impl<'a> UninitSliceWriter<'a> {
 	#[inline(always)]
 	pub fn write_fixed<const N: usize>(&mut self, bytes: [u8; N]) -> BinResult<()> {
 		let (pos, end) = self.reserve_span(N)?;
-		// SAFETY: `end <= self.dst.len()` checked above; `MaybeUninit<u8>` has
-		// identical layout to `u8` and `dst` is disjoint from stack `bytes`.
-		unsafe {
-			std::ptr::copy_nonoverlapping(
-				bytes.as_ptr(),
-				self.dst.as_mut_ptr().add(pos).cast::<u8>(),
-				N,
-			);
-		}
+		self.dst[pos..end].copy_from_slice(&bytes.map(MaybeUninit::new));
 		self.pos = end;
 		Ok(())
 	}
@@ -796,34 +890,43 @@ impl<'a> UninitSliceWriter<'a> {
 	}
 
 	#[inline(always)]
+	fn copy_head_tail<const N: usize>(src: &[u8], dst: &mut [MaybeUninit<u8>]) {
+		if let (Some(sh), Some(dh)) =
+			(src.first_chunk::<N>(), dst.first_chunk_mut::<N>())
+		{
+			*dh = sh.map(MaybeUninit::new);
+		}
+		if let (Some(st), Some(dt)) =
+			(src.last_chunk::<N>(), dst.last_chunk_mut::<N>())
+		{
+			*dt = st.map(MaybeUninit::new);
+		}
+	}
+
+	#[inline(always)]
 	pub fn write_short_bytes(&mut self, src: &[u8]) -> BinResult<()> {
 		let len = src.len();
 		let (pos, end) = self.reserve_span(len)?;
-		// SAFETY: `end <= self.dst.len()` checked above; `src` and `self.dst` do
-		// not overlap. Overlapping head+tail copies cover every byte in `0..len`
-		// with at most 2 stores for `len <= 16` and avoid CRT `memcpy` overhead.
-		unsafe {
-			let sp = src.as_ptr();
-			let dp = self.dst.as_mut_ptr().add(pos).cast::<u8>();
-			if len >= 16 {
-				let mut off = 0usize;
-				while off + 16 < len {
-					std::ptr::copy_nonoverlapping(sp.add(off), dp.add(off), 16);
-					off += 16;
-				}
-				std::ptr::copy_nonoverlapping(sp.add(len - 16), dp.add(len - 16), 16);
-			} else if len >= 8 {
-				std::ptr::copy_nonoverlapping(sp, dp, 8);
-				std::ptr::copy_nonoverlapping(sp.add(len - 8), dp.add(len - 8), 8);
-			} else if len >= 4 {
-				std::ptr::copy_nonoverlapping(sp, dp, 4);
-				std::ptr::copy_nonoverlapping(sp.add(len - 4), dp.add(len - 4), 4);
-			} else if len >= 2 {
-				std::ptr::copy_nonoverlapping(sp, dp, 2);
-				std::ptr::copy_nonoverlapping(sp.add(len - 2), dp.add(len - 2), 2);
-			} else if len == 1 {
-				*dp = *sp;
+		let dst = &mut self.dst[pos..end];
+		if len >= 16 {
+			let (sc, _) = src.as_chunks::<16>();
+			let (dc, _) = dst.as_chunks_mut::<16>();
+			for (sa, da) in sc.iter().zip(dc.iter_mut()) {
+				*da = sa.map(MaybeUninit::new);
 			}
+			if let (Some(st), Some(dt)) =
+				(src.last_chunk::<16>(), dst.last_chunk_mut::<16>())
+			{
+				*dt = st.map(MaybeUninit::new);
+			}
+		} else if len >= 8 {
+			Self::copy_head_tail::<8>(src, dst);
+		} else if len >= 4 {
+			Self::copy_head_tail::<4>(src, dst);
+		} else if len >= 2 {
+			Self::copy_head_tail::<2>(src, dst);
+		} else if let (Some(&b), Some(slot)) = (src.first(), dst.first_mut()) {
+			slot.write(b);
 		}
 		self.pos = end;
 		Ok(())
@@ -842,19 +945,6 @@ impl<'a> UninitSliceWriter<'a> {
 			self.write_fixed((value | (0b11 << 62)).to_be_bytes())
 		} else {
 			Err(BinError::LengthOverflow(value))
-		}
-	}
-
-	#[inline]
-	pub fn reserve_zeroed(&mut self, len: usize) -> BinResult<&mut [u8]> {
-		let (pos, end) = self.reserve_span(len)?;
-		// SAFETY: `end <= self.dst.len()` checked above; we zero-initialize every
-		// byte in `pos..end` before returning `&mut [u8]`.
-		unsafe {
-			let ptr = self.dst.as_mut_ptr().add(pos).cast::<u8>();
-			std::ptr::write_bytes(ptr, 0, len);
-			self.pos = end;
-			Ok(std::slice::from_raw_parts_mut(ptr, len))
 		}
 	}
 
@@ -893,20 +983,45 @@ impl<'a> UninitSliceWriter<'a> {
 		Ok(ones)
 	}
 
-	#[inline(always)]
-	pub fn take_uninit(&mut self, len: usize) -> BinResult<&mut [MaybeUninit<u8>]> {
-		let (pos, end) = self.reserve_span(len)?;
+	#[inline]
+	pub fn write_arrays_iter<T, const N: usize>(
+		&mut self,
+		count: usize,
+		values: impl Iterator<Item = T>,
+		mut to_bytes: impl FnMut(T) -> [u8; N],
+	) -> BinResult<()> {
+		if N == 0 {
+			return Ok(());
+		}
+		let byte_len = count
+			.checked_mul(N)
+			.ok_or(BinError::LengthOverflow(count as u64))?;
+		let (pos, end) = self.reserve_span(byte_len)?;
+		let mut written = 0usize;
+		for (slot, value) in self.dst[pos..end].chunks_exact_mut(N).zip(values) {
+			slot.copy_from_slice(&to_bytes(value).map(MaybeUninit::new));
+			written += N;
+		}
+		if written != byte_len {
+			return Err(BinError::InvalidRegionLength {
+				expected: byte_len,
+				actual: written,
+			});
+		}
 		self.pos = end;
-		Ok(&mut self.dst[pos..end])
+		Ok(())
 	}
 
 	#[inline]
-	pub fn finish(&self) -> BinResult<()> {
+	pub fn finish(self) -> BinResult<()> {
 		if self.pos != self.dst.len() {
 			return Err(BinError::InvalidRegionLength {
 				expected: self.dst.len(),
 				actual: self.pos,
 			});
+		}
+		if let Some(written) = self.written {
+			written.set(written.get() + self.pos);
 		}
 		Ok(())
 	}
@@ -922,9 +1037,9 @@ pub struct DirectColumnWriter<'a> {
 
 impl<'a> DirectColumnWriter<'a> {
 	#[inline]
-	pub fn single(dst: &'a mut [MaybeUninit<u8>]) -> Self {
+	pub fn empty() -> Self {
 		Self {
-			w0: UninitSliceWriter::new(dst),
+			w0: UninitSliceWriter::empty(),
 			w1: UninitSliceWriter::empty(),
 			w2: UninitSliceWriter::empty(),
 			all_1byte: true,
@@ -932,7 +1047,17 @@ impl<'a> DirectColumnWriter<'a> {
 	}
 
 	#[inline]
-	pub fn finish(&self) -> BinResult<()> {
+	pub fn single(region: UninitRegion<'a>) -> Self {
+		Self {
+			w0: region.into_writer(),
+			w1: UninitSliceWriter::empty(),
+			w2: UninitSliceWriter::empty(),
+			all_1byte: true,
+		}
+	}
+
+	#[inline]
+	pub fn finish(self) -> BinResult<()> {
 		self.w0.finish()?;
 		self.w1.finish()?;
 		self.w2.finish()
@@ -1004,12 +1129,11 @@ impl Drop for ColumnTracker<'_> {
 
 #[doc(hidden)]
 pub struct ColumnInitGuard<T, const N: usize, F: FnMut(*mut T, &[AtomicUsize; N])> {
+	buf: Vec<MaybeUninit<T>>,
 	ptr: *mut T,
 	len: usize,
-	cap: usize,
 	counts: [AtomicUsize; N],
 	drop_fn: F,
-	disarmed: bool,
 }
 
 impl<T, const N: usize, F: FnMut(*mut T, &[AtomicUsize; N])>
@@ -1019,15 +1143,12 @@ impl<T, const N: usize, F: FnMut(*mut T, &[AtomicUsize; N])>
 	pub fn new(count: usize, drop_fn: F) -> Self {
 		let mut buf: Vec<MaybeUninit<T>> = Vec::with_capacity(count);
 		let ptr = buf.as_mut_ptr().cast::<T>();
-		let cap = buf.capacity();
-		std::mem::forget(buf);
 		Self {
+			buf,
 			ptr,
 			len: count,
-			cap,
 			counts: [const { AtomicUsize::new(0) }; N],
 			drop_fn,
-			disarmed: false,
 		}
 	}
 
@@ -1051,12 +1172,13 @@ impl<T, const N: usize, F: FnMut(*mut T, &[AtomicUsize; N])>
 	/// # Safety
 	/// Every field (active and skipped) of all `len` elements must be initialized.
 	#[inline]
-	pub unsafe fn into_vec(mut self) -> Vec<T> {
-		self.disarmed = true;
+	pub unsafe fn into_vec(self) -> Vec<T> {
+		let this = std::mem::ManuallyDrop::new(self);
+		let cap = this.buf.capacity();
 		// SAFETY: Caller guarantees all `len` elements are fully initialized;
-		// `(ptr, cap)` came from `Vec::<MaybeUninit<T>>::with_capacity` which
-		// has identical layout to `Vec<T>`.
-		unsafe { Vec::from_raw_parts(self.ptr, self.len, self.cap) }
+		// `ManuallyDrop` transfers ownership of `this.buf`'s allocation (whose
+		// `MaybeUninit<T>` layout matches `T`) to the returned `Vec<T>`.
+		unsafe { Vec::from_raw_parts(this.ptr, this.len, cap) }
 	}
 }
 
@@ -1064,19 +1186,10 @@ impl<T, const N: usize, F: FnMut(*mut T, &[AtomicUsize; N])> Drop
 	for ColumnInitGuard<T, N, F>
 {
 	fn drop(&mut self) {
-		if !self.disarmed {
-			// SAFETY: Each `counts[k]` records the exact initialized prefix
-			// `0..counts[k]` for column `k` (published with Release ordering
-			// when each `ColumnTracker` dropped).
-			(self.drop_fn)(self.ptr, &self.counts);
-			unsafe {
-				drop(Vec::<MaybeUninit<T>>::from_raw_parts(
-					self.ptr.cast::<MaybeUninit<T>>(),
-					0,
-					self.cap,
-				));
-			}
-		}
+		// Each `counts[k]` records the exact initialized prefix `0..counts[k]`
+		// for column `k` (published with Release ordering when each
+		// `ColumnTracker` dropped). `self.buf` then frees the backing memory.
+		(self.drop_fn)(self.ptr, &self.counts);
 	}
 }
 
@@ -1157,28 +1270,38 @@ pub(crate) fn deserialize_column_element_scanning<T: BinSerialize>(
 }
 
 pub(crate) fn split_flat_vec<T>(
-	flat: Vec<T>,
+	mut flat: Vec<T>,
 	lengths_bytes: &[u8],
 	count: usize,
 ) -> BinResult<Vec<Vec<T>>> {
 	let mut out = Vec::with_capacity(count);
-	let mut iter = flat.into_iter();
+	let mut take_tail = |len: usize| -> BinResult<Vec<T>> {
+		let split_at =
+			flat.len().checked_sub(len).ok_or(BinError::UnexpectedEof {
+				needed: len,
+				remaining: flat.len(),
+			})?;
+		Ok(if len == 0 {
+			Vec::new()
+		} else {
+			flat.split_off(split_at)
+		})
+	};
 	if lengths_bytes.len() == count {
-		for &len_byte in lengths_bytes {
-			let len = usize::from(len_byte);
-			let mut inner = Vec::with_capacity(len);
-			inner.extend(iter.by_ref().take(len));
-			out.push(inner);
+		for &len_byte in lengths_bytes.iter().rev() {
+			out.push(take_tail(usize::from(len_byte))?);
 		}
 	} else {
 		let mut len_reader = BinReader::new(lengths_bytes);
+		let mut lens = Vec::with_capacity(count);
 		for _ in 0..count {
-			let len = crate::format::read_len(&mut len_reader)?;
-			let mut inner = Vec::with_capacity(len);
-			inner.extend(iter.by_ref().take(len));
-			out.push(inner);
+			lens.push(read_len(&mut len_reader)?);
+		}
+		for len in lens.into_iter().rev() {
+			out.push(take_tail(len)?);
 		}
 	}
+	out.reverse();
 	Ok(out)
 }
 

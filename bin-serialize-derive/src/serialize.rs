@@ -719,22 +719,14 @@ fn expand_reordered_struct_columnar(
 				.ok_or(#crate_path::BinError::LengthOverflow(#len_ident as u64))?;
 		});
 		writer_decls.push(quote! {
-			let mut #w_ident = #crate_path::__private::DirectColumnWriter::single(&mut []);
+			let mut #w_ident = #crate_path::__private::DirectColumnWriter::empty();
 		});
 		let make_writer_init =
 			|cond: proc_macro2::TokenStream,
 			 measure_expr: proc_macro2::TokenStream| {
 				quote! {
 					if #cond {
-						let __bin_rem = __bin_spare.len();
-						let (__bin_col_dst, __bin_rest) =
-							::std::mem::take(&mut __bin_spare)
-								.split_at_mut_checked(#len_ident)
-								.ok_or(#crate_path::BinError::InvalidRegionLength {
-									expected: #len_ident,
-									actual: __bin_rem,
-								})?;
-						__bin_spare = __bin_rest;
+						let __bin_col_dst = __bin_region.take_prefix(#len_ident)?;
 						#w_ident = <#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::direct_init_writer(
 							__bin_col_dst,
 							__bin_count,
@@ -779,7 +771,7 @@ fn expand_reordered_struct_columnar(
 			};
 		});
 		fixed_only_writer_decls.push(quote! {
-			let mut #w_ident = #crate_path::__private::DirectColumnWriter::single(&mut []);
+			let mut #w_ident = #crate_path::__private::DirectColumnWriter::empty();
 		});
 		fixed_only_writer_inits.push(make_writer_init(
 			fixed.clone(),
@@ -1104,7 +1096,7 @@ fn expand_reordered_struct_columnar(
 					#crate_path::__private::write_len(buffer, __bin_count)?;
 				}
 			} else {
-				quote! { buffer.reserve(__bin_total); }
+				quote! {}
 			};
 			quote! {
 				if const { true #(#all_direct_checks)* } {
@@ -1117,27 +1109,21 @@ fn expand_reordered_struct_columnar(
 					let mut __bin_total = 0usize;
 					#(#measured_len_decls)*
 					#reserve_and_prefix
-					let __bin_start = buffer.len();
-					let __bin_spare_all = buffer.spare_capacity_mut();
-					let __bin_spare_len = __bin_spare_all.len();
-					let mut __bin_spare = __bin_spare_all.get_mut(..__bin_total).ok_or(
-						#crate_path::BinError::InvalidRegionLength {
-							expected: __bin_total,
-							actual: __bin_spare_len,
+					#crate_path::__private::append_uninit_vec(
+						buffer,
+						__bin_total,
+						|mut __bin_region| {
+							#(#writer_decls)*
+							#(#fixed_writer_inits)*
+							#(#var_writer_inits)*
+							for __bin_chunk in values.chunks(64) {
+								let __bin_tile_len = __bin_chunk.len();
+								#(#tile_writes)*
+							}
+							#(#all_writer_finishes)*
+							::std::result::Result::Ok(())
 						},
 					)?;
-					#(#writer_decls)*
-					#(#fixed_writer_inits)*
-					#(#var_writer_inits)*
-					let _ = __bin_spare;
-					for __bin_chunk in values.chunks(64) {
-						let __bin_tile_len = __bin_chunk.len();
-						#(#tile_writes)*
-					}
-					#(#all_writer_finishes)*
-					unsafe {
-						buffer.set_len(__bin_start + __bin_total);
-					}
 					return ::std::result::Result::Ok(());
 				}
 			}
@@ -1161,27 +1147,20 @@ fn expand_reordered_struct_columnar(
 				let mut __bin_fixed_total = 0usize;
 				#(#fixed_only_len_decls)*
 				if __bin_fixed_total > 0 {
-					buffer.reserve(__bin_fixed_total);
-					let __bin_start = buffer.len();
-					let __bin_spare_all = buffer.spare_capacity_mut();
-					let __bin_spare_len = __bin_spare_all.len();
-					let mut __bin_spare = __bin_spare_all
-						.get_mut(..__bin_fixed_total)
-						.ok_or(#crate_path::BinError::InvalidRegionLength {
-							expected: __bin_fixed_total,
-							actual: __bin_spare_len,
-						})?;
-					#(#fixed_only_writer_decls)*
-					#(#fixed_only_writer_inits)*
-					let _ = __bin_spare;
-					for __bin_chunk in values.chunks(64) {
-						let __bin_tile_len = __bin_chunk.len();
-						#(#tile_writes)*
-					}
-					#(#fixed_only_writer_finishes)*
-					unsafe {
-						buffer.set_len(__bin_start + __bin_fixed_total);
-					}
+					#crate_path::__private::append_uninit_vec(
+						buffer,
+						__bin_fixed_total,
+						|mut __bin_region| {
+							#(#fixed_only_writer_decls)*
+							#(#fixed_only_writer_inits)*
+							for __bin_chunk in values.chunks(64) {
+								let __bin_tile_len = __bin_chunk.len();
+								#(#tile_writes)*
+							}
+							#(#fixed_only_writer_finishes)*
+							::std::result::Result::Ok(())
+						},
+					)?;
 				}
 			} else {
 				#(#fixed_ser)*
@@ -2314,22 +2293,14 @@ fn expand_enum_columnar(
 					});
 					direct_writer_inits.push(quote! {
 						let mut #w_ident = if __bin_counts[#v_idx] > 0 {
-							let __bin_rem = __bin_spare.len();
-							let (__bin_col_dst, __bin_rest) =
-								::std::mem::take(&mut __bin_spare)
-									.split_at_mut_checked(#dlen_ident)
-									.ok_or(#crate_path::BinError::InvalidRegionLength {
-										expected: #dlen_ident,
-										actual: __bin_rem,
-									})?;
-							__bin_spare = __bin_rest;
+							let __bin_col_dst = __bin_region.take_prefix(#dlen_ident)?;
 							<#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::direct_init_writer(
 								__bin_col_dst,
 								__bin_counts[#v_idx],
 								&#m_ident,
 							)?
 						} else {
-							#crate_path::__private::DirectColumnWriter::single(&mut [])
+							#crate_path::__private::DirectColumnWriter::empty()
 						};
 					});
 					direct_write_steps.push(quote! {
@@ -2713,9 +2684,7 @@ fn expand_enum_columnar(
 					#crate_path::__private::write_len(buffer, __bin_count)?;
 				}
 			} else {
-				quote! {
-					buffer.reserve(__bin_total);
-				}
+				quote! {}
 			};
 			let pass2 = make_direct_pass2(is_refs);
 			quote! {
@@ -2727,33 +2696,19 @@ fn expand_enum_columnar(
 					let mut __bin_total: usize = __bin_tag_len;
 					#(#direct_len_decls)*
 					#reserve_and_prefix
-					let __bin_start = buffer.len();
-					let __bin_spare_all = buffer.spare_capacity_mut();
-					let __bin_spare_len = __bin_spare_all.len();
-					let mut __bin_spare = __bin_spare_all.get_mut(..__bin_total).ok_or(
-						#crate_path::BinError::InvalidRegionLength {
-							expected: __bin_total,
-							actual: __bin_spare_len,
+					#crate_path::__private::append_uninit_vec(
+						buffer,
+						__bin_total,
+						|mut __bin_region| {
+							let mut __bin_tag_writer =
+								__bin_region.take_prefix(__bin_tag_len)?.into_writer();
+							#(#direct_writer_inits)*
+							#pass2
+							__bin_tag_writer.finish()?;
+							#(#direct_writer_finishes)*
+							::std::result::Result::Ok(())
 						},
 					)?;
-					let __bin_rem = __bin_spare.len();
-					let (__bin_tag_dst, __bin_rest) = ::std::mem::take(&mut __bin_spare)
-						.split_at_mut_checked(__bin_tag_len)
-						.ok_or(#crate_path::BinError::InvalidRegionLength {
-							expected: __bin_tag_len,
-							actual: __bin_rem,
-						})?;
-					__bin_spare = __bin_rest;
-					let mut __bin_tag_writer =
-						#crate_path::__private::UninitSliceWriter::new(__bin_tag_dst);
-					#(#direct_writer_inits)*
-					let _ = __bin_spare;
-					#pass2
-					__bin_tag_writer.finish()?;
-					#(#direct_writer_finishes)*
-					unsafe {
-						buffer.set_len(__bin_start + __bin_total);
-					}
 					return ::std::result::Result::Ok(());
 				}
 			}
@@ -2788,7 +2743,7 @@ fn expand_enum_columnar(
 	let deser_col_par_body = make_deser_body(&variant_deser_par_blocks);
 
 	quote! {
-		#[allow(unused_variables, unused_mut, unreachable_patterns, unreachable_code, unsafe_code)]
+		#[allow(unused_variables, unused_mut, unreachable_patterns, unreachable_code)]
 		impl #impl_generics #crate_path::__private::ColumnarSequence for #type_ident #ty_generics #where_clause {
 			const HAS_ZERO_WIRE_WIDTH: bool = #has_zero_wire_width;
 
