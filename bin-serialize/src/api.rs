@@ -23,26 +23,6 @@ pub(crate) const I128_SIZE: usize = std::mem::size_of::<i128>();
 pub(crate) const F32_SIZE: usize = std::mem::size_of::<f32>();
 pub(crate) const F64_SIZE: usize = std::mem::size_of::<f64>();
 
-#[doc(hidden)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ValidatedRegionMode {
-	Unsupported,
-	Infallible,
-	ValidateFirst,
-}
-
-impl ValidatedRegionMode {
-	pub const fn combine(self, other: Self) -> Self {
-		match (self, other) {
-			(Self::Unsupported, _) | (_, Self::Unsupported) => Self::Unsupported,
-			(Self::ValidateFirst, _) | (_, Self::ValidateFirst) => {
-				Self::ValidateFirst
-			}
-			(Self::Infallible, Self::Infallible) => Self::Infallible,
-		}
-	}
-}
-
 /// Binary serialization and deserialization trait.
 ///
 /// Most user types should use `#[derive(BinSerialize)]` (see crate-level docs
@@ -63,10 +43,6 @@ pub trait BinSerialize {
 	/// `Some(width)` when every serialized value occupies exactly that many
 	/// bytes; `None` for variable-width layouts.
 	const FIXED_WIDTH: Option<usize>;
-
-	#[doc(hidden)]
-	const VALIDATED_REGION_MODE: ValidatedRegionMode =
-		ValidatedRegionMode::Unsupported;
 
 	/// Appends the serialized representation of `self` to `buffer`.
 	fn serialize(&self, buffer: &mut Vec<u8>) -> BinResult<()>;
@@ -119,24 +95,6 @@ pub trait BinSerialize {
 	/// Decodes one value from an exact-sized `bytes` slice.
 	fn decode_region(bytes: &[u8]) -> BinResult<Self::DeserTarget> {
 		decode_region_via_deserialize::<Self>(bytes)
-	}
-
-	#[doc(hidden)]
-	#[inline]
-	fn validate_region(bytes: &[u8]) -> BinResult<()> {
-		Self::decode_region(bytes).map(|_| ())
-	}
-
-	#[doc(hidden)]
-	#[inline]
-	fn is_valid_region(bytes: &[u8]) -> bool {
-		Self::validate_region(bytes).is_ok()
-	}
-
-	#[doc(hidden)]
-	#[inline]
-	fn decode_validated_region(bytes: &[u8]) -> BinResult<Self::DeserTarget> {
-		Self::decode_region(bytes)
 	}
 
 	/// Deserializes `self` using parallel decoding for structs annotated with
@@ -308,6 +266,343 @@ pub(crate) fn deserialize_sequence_element<T: BinSerialize>(
 	T::deserialize(&mut reader)
 }
 
+pub(crate) mod sealed {
+	use super::*;
+
+	pub trait Sealed {}
+
+	pub trait SequenceInternalExt<T: BinSerialize>:
+		Sealed + SequenceColumnExt<T>
+	{
+		type ArraySequenceAlgorithm<const N: usize>: BinarySequenceAlgorithm<[T; N]>
+		where
+			T: Sized;
+		const DIRECT_SLOTS: usize = 0;
+		const DIRECT_IS_OPTION: bool = false;
+
+		fn serialize_refs(values: &[&T], buffer: &mut Vec<u8>) -> BinResult<()> {
+			Self::serialize_column(values.iter().copied(), values.len(), buffer)
+		}
+
+		fn serialize_flattened_slices<'a, I>(
+			slices: I,
+			total_elems: usize,
+			buffer: &mut Vec<u8>,
+		) -> BinResult<()>
+		where
+			T: 'a,
+			I: Iterator<Item = &'a [T]> + Clone,
+		{
+			if total_elems == 0 {
+				return Ok(());
+			}
+			let mut refs = Vec::with_capacity(total_elems);
+			for slice in slices {
+				refs.extend(slice.iter());
+			}
+			Self::serialize_refs(&refs, buffer)
+		}
+
+		fn column_serialized_len_refs(values: &[&T]) -> BinResult<usize> {
+			Self::column_serialized_len(values.iter().copied(), values.len())
+		}
+
+		fn column_serialized_len_flattened_slices<'a, I>(
+			slices: I,
+			total_elems: usize,
+		) -> BinResult<usize>
+		where
+			T: 'a,
+			I: Iterator<Item = &'a [T]> + Clone,
+		{
+			if total_elems == 0 {
+				return Ok(0);
+			}
+			let mut refs = Vec::with_capacity(total_elems);
+			for slice in slices {
+				refs.extend(slice.iter());
+			}
+			Self::column_serialized_len_refs(&refs)
+		}
+
+		fn deserialize_flattened_slices(
+			reader: &mut BinReader<'_>,
+			lengths_bytes: &[u8],
+			count: usize,
+			total_elems: usize,
+		) -> BinResult<Vec<Vec<T::DeserTarget>>> {
+			let flat = Self::deserialize_column(reader, total_elems)?;
+			split_flat_vec(flat, lengths_bytes, count)
+		}
+
+		fn deserialize_flattened_slices_par(
+			reader: &mut BinReader<'_>,
+			lengths_bytes: &[u8],
+			count: usize,
+			total_elems: usize,
+		) -> BinResult<Vec<Vec<T::DeserTarget>>> {
+			let flat = Self::deserialize_column_par(reader, total_elems)?;
+			split_flat_vec(flat, lengths_bytes, count)
+		}
+
+		fn decode_flattened_slices_into<F>(
+			reader: &mut BinReader<'_>,
+			lengths_bytes: &[u8],
+			count: usize,
+			total_elems: usize,
+			mut write_at: F,
+		) -> BinResult<()>
+		where
+			F: FnMut(usize, Vec<T::DeserTarget>),
+		{
+			for (idx, value) in Self::deserialize_flattened_slices(
+				reader,
+				lengths_bytes,
+				count,
+				total_elems,
+			)?
+			.into_iter()
+			.enumerate()
+			{
+				write_at(idx, value);
+			}
+			Ok(())
+		}
+
+		fn decode_flattened_slices_par_into<F>(
+			reader: &mut BinReader<'_>,
+			lengths_bytes: &[u8],
+			count: usize,
+			total_elems: usize,
+			mut write_at: F,
+		) -> BinResult<()>
+		where
+			F: FnMut(usize, Vec<T::DeserTarget>),
+		{
+			for (idx, value) in Self::deserialize_flattened_slices_par(
+				reader,
+				lengths_bytes,
+				count,
+				total_elems,
+			)?
+			.into_iter()
+			.enumerate()
+			{
+				write_at(idx, value);
+			}
+			Ok(())
+		}
+
+		#[inline]
+		fn direct_write_slice(
+			_writer: &mut UninitSliceWriter<'_>,
+			_values: &[T],
+		) -> BinResult<()> {
+			const {
+				Err(BinError::InvalidValue {
+					type_name: "BinarySequenceAlgorithm",
+					detail: "direct_write_slice called on non-byte-aligned algorithm",
+				})
+			}
+		}
+	}
+}
+
+/// Sealed extension trait providing columnar and direct-scatter operations
+/// invoked by `#[derive(BinSerialize)]` generated code.
+///
+/// Not exported at the crate root; accessible only via `bin_serialize::__private`.
+#[doc(hidden)]
+#[allow(private_bounds)]
+pub trait SequenceColumnExt<T: BinSerialize>: sealed::Sealed {
+	const SUPPORTS_DIRECT_ENCODE: bool = false;
+	const DIRECT_NEEDS_MEASURE: bool = false;
+	const DIRECT_BYTE_ALIGNED: bool = false;
+
+	fn serialize_column<'a, I>(
+		values: I,
+		count: usize,
+		buffer: &mut Vec<u8>,
+	) -> BinResult<()>
+	where
+		T: 'a,
+		I: Iterator<Item = &'a T> + Clone,
+	{
+		let _ = count;
+		for value in values {
+			value.serialize(buffer)?;
+		}
+		Ok(())
+	}
+
+	fn column_serialized_len<'a, I>(values: I, count: usize) -> BinResult<usize>
+	where
+		T: 'a,
+		I: Iterator<Item = &'a T> + Clone,
+	{
+		let _ = count;
+		let mut total = 0usize;
+		for value in values {
+			let len = value.serialized_len()?;
+			total = total
+				.checked_add(len)
+				.ok_or(BinError::LengthOverflow(len as u64))?;
+		}
+		Ok(total)
+	}
+
+	fn column_serialized_len_at(
+		bytes: &[u8],
+		offset: usize,
+		count: usize,
+	) -> BinResult<usize> {
+		column_serialized_len_at_scanning::<T>(bytes, offset, count)
+	}
+
+	fn deserialize_column(
+		reader: &mut BinReader<'_>,
+		count: usize,
+	) -> BinResult<Vec<T::DeserTarget>> {
+		deserialize_column_scanning::<T>(reader, count)
+	}
+
+	fn deserialize_column_par(
+		reader: &mut BinReader<'_>,
+		count: usize,
+	) -> BinResult<Vec<T::DeserTarget>> {
+		Self::deserialize_column(reader, count)
+	}
+
+	fn deserialize_column_element(
+		bytes: &[u8],
+		offset: usize,
+		count: usize,
+		index: usize,
+	) -> BinResult<T::DeserTarget> {
+		deserialize_column_element_scanning::<T>(bytes, offset, count, index)
+	}
+
+	#[inline]
+	fn min_column_bytes(count: usize) -> Option<usize> {
+		match T::FIXED_WIDTH {
+			Some(width) => count.checked_mul(width),
+			None => Some(0),
+		}
+	}
+
+	fn column_size_hint<'a, I>(_values: I, count: usize) -> usize
+	where
+		T: 'a,
+		I: Iterator<Item = &'a T> + Clone,
+	{
+		if let Some(width) = T::FIXED_WIDTH {
+			count.saturating_mul(width)
+		} else {
+			count
+		}
+	}
+
+	fn decode_column_into<F>(
+		reader: &mut BinReader<'_>,
+		count: usize,
+		mut write_at: F,
+	) -> BinResult<()>
+	where
+		F: FnMut(usize, T::DeserTarget),
+	{
+		for (idx, value) in Self::deserialize_column(reader, count)?
+			.into_iter()
+			.enumerate()
+		{
+			write_at(idx, value);
+		}
+		Ok(())
+	}
+
+	fn decode_column_par_into<F>(
+		reader: &mut BinReader<'_>,
+		count: usize,
+		mut write_at: F,
+	) -> BinResult<()>
+	where
+		F: FnMut(usize, T::DeserTarget),
+	{
+		for (idx, value) in Self::deserialize_column_par(reader, count)?
+			.into_iter()
+			.enumerate()
+		{
+			write_at(idx, value);
+		}
+		Ok(())
+	}
+
+	#[inline]
+	fn direct_measure_one(
+		_value: &T,
+		_measure: &mut DirectColumnMeasure,
+	) -> BinResult<()> {
+		Ok(())
+	}
+
+	#[inline]
+	fn direct_measured_len(
+		_count: usize,
+		_measure: &DirectColumnMeasure,
+	) -> BinResult<usize> {
+		const {
+			Err(BinError::InvalidValue {
+				type_name: "BinarySequenceAlgorithm",
+				detail: "direct_measured_len called on non-direct algorithm",
+			})
+		}
+	}
+
+	#[inline]
+	fn direct_init_writer<'a>(
+		_dst: &'a mut [MaybeUninit<u8>],
+		_count: usize,
+		_measure: &DirectColumnMeasure,
+	) -> BinResult<DirectColumnWriter<'a>> {
+		const {
+			Err(BinError::InvalidValue {
+				type_name: "BinarySequenceAlgorithm",
+				detail: "direct_init_writer called on non-direct algorithm",
+			})
+		}
+	}
+
+	#[inline]
+	fn direct_write_tile<'a, I>(
+		_writer: &mut DirectColumnWriter<'_>,
+		_values: I,
+		_tile_len: usize,
+	) -> BinResult<()>
+	where
+		T: 'a,
+		I: Iterator<Item = &'a T> + Clone,
+	{
+		const {
+			Err(BinError::InvalidValue {
+				type_name: "BinarySequenceAlgorithm",
+				detail: "direct_write_tile called on non-direct algorithm",
+			})
+		}
+	}
+
+	#[inline]
+	fn direct_write_one(
+		_writer: &mut DirectColumnWriter<'_>,
+		_value: &T,
+	) -> BinResult<()> {
+		const {
+			Err(BinError::InvalidValue {
+				type_name: "BinarySequenceAlgorithm",
+				detail: "direct_write_one called on non-byte-aligned algorithm",
+			})
+		}
+	}
+}
+
 /// Selects how a `Vec<T>` or `[T]` is encoded and decoded.
 ///
 /// The selection belongs to `T`, so a generic `Vec<T>` implementation can use
@@ -316,7 +611,10 @@ pub(crate) fn deserialize_sequence_element<T: BinSerialize>(
 /// [`StringCollectionAlgorithm`](crate::StringCollectionAlgorithm), or
 /// [`ColumnarSequenceAlgorithm`](crate::ColumnarSequenceAlgorithm)) without
 /// overlapping Rust trait implementations.
-pub trait BinarySequenceAlgorithm<T: BinSerialize> {
+#[allow(private_bounds)]
+pub trait BinarySequenceAlgorithm<T: BinSerialize>:
+	sealed::SequenceInternalExt<T>
+{
 	fn serialize(values: &[T], buffer: &mut Vec<u8>) -> BinResult<()>;
 
 	fn serialized_len(values: &[T]) -> BinResult<usize>;
@@ -337,340 +635,6 @@ pub trait BinarySequenceAlgorithm<T: BinSerialize> {
 		index: usize,
 	) -> BinResult<T::DeserTarget> {
 		deserialize_sequence_element::<T>(bytes, offset, index)
-	}
-
-	#[doc(hidden)]
-	fn serialize_column<'a, I>(
-		values: I,
-		count: usize,
-		buffer: &mut Vec<u8>,
-	) -> BinResult<()>
-	where
-		T: 'a,
-		I: Iterator<Item = &'a T> + Clone,
-	{
-		let _ = count;
-		for value in values {
-			value.serialize(buffer)?;
-		}
-		Ok(())
-	}
-
-	#[doc(hidden)]
-	fn serialize_refs(values: &[&T], buffer: &mut Vec<u8>) -> BinResult<()> {
-		Self::serialize_column(values.iter().copied(), values.len(), buffer)
-	}
-
-	#[doc(hidden)]
-	fn serialize_flattened_slices<'a, I>(
-		slices: I,
-		total_elems: usize,
-		buffer: &mut Vec<u8>,
-	) -> BinResult<()>
-	where
-		T: 'a,
-		I: Iterator<Item = &'a [T]> + Clone,
-	{
-		if total_elems == 0 {
-			return Ok(());
-		}
-		let mut refs = Vec::with_capacity(total_elems);
-		for slice in slices {
-			refs.extend(slice.iter());
-		}
-		Self::serialize_refs(&refs, buffer)
-	}
-
-	#[doc(hidden)]
-	fn column_serialized_len<'a, I>(values: I, count: usize) -> BinResult<usize>
-	where
-		T: 'a,
-		I: Iterator<Item = &'a T> + Clone,
-	{
-		let _ = count;
-		let mut total = 0usize;
-		for value in values {
-			let len = value.serialized_len()?;
-			total = total
-				.checked_add(len)
-				.ok_or(BinError::LengthOverflow(len as u64))?;
-		}
-		Ok(total)
-	}
-
-	#[doc(hidden)]
-	fn column_serialized_len_refs(values: &[&T]) -> BinResult<usize> {
-		Self::column_serialized_len(values.iter().copied(), values.len())
-	}
-
-	#[doc(hidden)]
-	fn column_serialized_len_flattened_slices<'a, I>(
-		slices: I,
-		total_elems: usize,
-	) -> BinResult<usize>
-	where
-		T: 'a,
-		I: Iterator<Item = &'a [T]> + Clone,
-	{
-		if total_elems == 0 {
-			return Ok(0);
-		}
-		let mut refs = Vec::with_capacity(total_elems);
-		for slice in slices {
-			refs.extend(slice.iter());
-		}
-		Self::column_serialized_len_refs(&refs)
-	}
-
-	#[doc(hidden)]
-	fn column_serialized_len_at(
-		bytes: &[u8],
-		offset: usize,
-		count: usize,
-	) -> BinResult<usize> {
-		column_serialized_len_at_scanning::<T>(bytes, offset, count)
-	}
-
-	#[doc(hidden)]
-	fn deserialize_column(
-		reader: &mut BinReader<'_>,
-		count: usize,
-	) -> BinResult<Vec<T::DeserTarget>> {
-		deserialize_column_scanning::<T>(reader, count)
-	}
-
-	#[doc(hidden)]
-	fn deserialize_column_par(
-		reader: &mut BinReader<'_>,
-		count: usize,
-	) -> BinResult<Vec<T::DeserTarget>> {
-		Self::deserialize_column(reader, count)
-	}
-
-	#[doc(hidden)]
-	fn deserialize_column_element(
-		bytes: &[u8],
-		offset: usize,
-		count: usize,
-		index: usize,
-	) -> BinResult<T::DeserTarget> {
-		deserialize_column_element_scanning::<T>(bytes, offset, count, index)
-	}
-
-	#[doc(hidden)]
-	#[inline]
-	fn min_column_bytes(count: usize) -> Option<usize> {
-		match T::FIXED_WIDTH {
-			Some(width) => count.checked_mul(width),
-			None => Some(0),
-		}
-	}
-
-	#[doc(hidden)]
-	fn column_size_hint<'a, I>(_values: I, count: usize) -> usize
-	where
-		T: 'a,
-		I: Iterator<Item = &'a T> + Clone,
-	{
-		if let Some(width) = T::FIXED_WIDTH {
-			count.saturating_mul(width)
-		} else {
-			count
-		}
-	}
-
-	#[doc(hidden)]
-	fn decode_column_into<F>(
-		reader: &mut BinReader<'_>,
-		count: usize,
-		mut write_at: F,
-	) -> BinResult<()>
-	where
-		F: FnMut(usize, T::DeserTarget),
-	{
-		for (idx, value) in Self::deserialize_column(reader, count)?
-			.into_iter()
-			.enumerate()
-		{
-			write_at(idx, value);
-		}
-		Ok(())
-	}
-
-	#[doc(hidden)]
-	fn decode_column_par_into<F>(
-		reader: &mut BinReader<'_>,
-		count: usize,
-		mut write_at: F,
-	) -> BinResult<()>
-	where
-		F: FnMut(usize, T::DeserTarget),
-	{
-		for (idx, value) in Self::deserialize_column_par(reader, count)?
-			.into_iter()
-			.enumerate()
-		{
-			write_at(idx, value);
-		}
-		Ok(())
-	}
-
-	#[doc(hidden)]
-	fn deserialize_flattened_slices(
-		reader: &mut BinReader<'_>,
-		lengths_bytes: &[u8],
-		count: usize,
-		total_elems: usize,
-	) -> BinResult<Vec<Vec<T::DeserTarget>>> {
-		let flat = Self::deserialize_column(reader, total_elems)?;
-		split_flat_vec(flat, lengths_bytes, count)
-	}
-
-	#[doc(hidden)]
-	fn deserialize_flattened_slices_par(
-		reader: &mut BinReader<'_>,
-		lengths_bytes: &[u8],
-		count: usize,
-		total_elems: usize,
-	) -> BinResult<Vec<Vec<T::DeserTarget>>> {
-		let flat = Self::deserialize_column_par(reader, total_elems)?;
-		split_flat_vec(flat, lengths_bytes, count)
-	}
-
-	#[doc(hidden)]
-	fn decode_flattened_slices_into<F>(
-		reader: &mut BinReader<'_>,
-		lengths_bytes: &[u8],
-		count: usize,
-		total_elems: usize,
-		mut write_at: F,
-	) -> BinResult<()>
-	where
-		F: FnMut(usize, Vec<T::DeserTarget>),
-	{
-		for (idx, value) in Self::deserialize_flattened_slices(
-			reader,
-			lengths_bytes,
-			count,
-			total_elems,
-		)?
-		.into_iter()
-		.enumerate()
-		{
-			write_at(idx, value);
-		}
-		Ok(())
-	}
-
-	#[doc(hidden)]
-	const SUPPORTS_DIRECT_ENCODE: bool = false;
-	#[doc(hidden)]
-	const DIRECT_NEEDS_MEASURE: bool = false;
-	#[doc(hidden)]
-	const DIRECT_SLOTS: usize = 0;
-	#[doc(hidden)]
-	const DIRECT_BYTE_ALIGNED: bool = false;
-	#[doc(hidden)]
-	const DIRECT_IS_OPTION: bool = false;
-
-	#[doc(hidden)]
-	#[inline]
-	fn direct_measure_one(
-		_value: &T,
-		_measure: &mut DirectColumnMeasure,
-	) -> BinResult<()> {
-		Ok(())
-	}
-
-	#[doc(hidden)]
-	#[inline]
-	fn direct_measured_len(
-		_count: usize,
-		_measure: &DirectColumnMeasure,
-	) -> BinResult<usize> {
-		Err(BinError::InvalidValue {
-			type_name: std::any::type_name::<T>(),
-			detail: "direct_measured_len called on non-direct algorithm",
-		})
-	}
-
-	#[doc(hidden)]
-	#[inline]
-	fn direct_init_writer<'a>(
-		_dst: &'a mut [MaybeUninit<u8>],
-		_count: usize,
-		_measure: &DirectColumnMeasure,
-	) -> BinResult<DirectColumnWriter<'a>> {
-		Err(BinError::InvalidValue {
-			type_name: std::any::type_name::<T>(),
-			detail: "direct_init_writer called on non-direct algorithm",
-		})
-	}
-
-	#[doc(hidden)]
-	#[inline]
-	fn direct_write_tile<'a, I>(
-		_writer: &mut DirectColumnWriter<'_>,
-		_values: I,
-		_tile_len: usize,
-	) -> BinResult<()>
-	where
-		T: 'a,
-		I: Iterator<Item = &'a T> + Clone,
-	{
-		Err(BinError::InvalidValue {
-			type_name: std::any::type_name::<T>(),
-			detail: "direct_write_tile called on non-direct algorithm",
-		})
-	}
-
-	#[doc(hidden)]
-	#[inline]
-	fn direct_write_one(
-		_writer: &mut DirectColumnWriter<'_>,
-		_value: &T,
-	) -> BinResult<()> {
-		Err(BinError::InvalidValue {
-			type_name: std::any::type_name::<T>(),
-			detail: "direct_write_one called on non-byte-aligned algorithm",
-		})
-	}
-
-	#[doc(hidden)]
-	#[inline]
-	fn direct_write_slice(
-		_writer: &mut UninitSliceWriter<'_>,
-		_values: &[T],
-	) -> BinResult<()> {
-		Err(BinError::InvalidValue {
-			type_name: std::any::type_name::<T>(),
-			detail: "direct_write_slice called on non-byte-aligned algorithm",
-		})
-	}
-
-	#[doc(hidden)]
-	fn decode_flattened_slices_par_into<F>(
-		reader: &mut BinReader<'_>,
-		lengths_bytes: &[u8],
-		count: usize,
-		total_elems: usize,
-		mut write_at: F,
-	) -> BinResult<()>
-	where
-		F: FnMut(usize, Vec<T::DeserTarget>),
-	{
-		for (idx, value) in Self::deserialize_flattened_slices_par(
-			reader,
-			lengths_bytes,
-			count,
-			total_elems,
-		)?
-		.into_iter()
-		.enumerate()
-		{
-			write_at(idx, value);
-		}
-		Ok(())
 	}
 }
 
@@ -1290,10 +1254,6 @@ pub(crate) fn split_flat_vec<T>(
 pub trait BinaryArrayAlgorithm<T: BinSerialize, const N: usize> {
 	const FIXED_WIDTH: Option<usize>;
 
-	#[doc(hidden)]
-	const VALIDATED_REGION_MODE: ValidatedRegionMode =
-		ValidatedRegionMode::Unsupported;
-
 	fn serialize(values: &[T; N], buffer: &mut Vec<u8>) -> BinResult<()>;
 	fn serialized_len(values: &[T; N]) -> BinResult<usize>;
 	fn serialized_len_at(bytes: &[u8], offset: usize) -> BinResult<usize>;
@@ -1303,24 +1263,6 @@ pub trait BinaryArrayAlgorithm<T: BinSerialize, const N: usize> {
 	}
 	fn encode_region(values: &[T; N], destination: &mut [u8]) -> BinResult<()>;
 	fn decode_region(bytes: &[u8]) -> BinResult<[T::DeserTarget; N]>;
-
-	#[doc(hidden)]
-	#[inline]
-	fn validate_region(bytes: &[u8]) -> BinResult<()> {
-		Self::decode_region(bytes).map(|_| ())
-	}
-
-	#[doc(hidden)]
-	#[inline]
-	fn is_valid_region(bytes: &[u8]) -> bool {
-		Self::validate_region(bytes).is_ok()
-	}
-
-	#[doc(hidden)]
-	#[inline]
-	fn decode_validated_region(bytes: &[u8]) -> BinResult<[T::DeserTarget; N]> {
-		Self::decode_region(bytes)
-	}
 }
 
 /// Runtime field/variant metadata and binary field-level get/set access.

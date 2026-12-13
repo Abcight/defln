@@ -2469,42 +2469,42 @@ fn tiled_direct_scatter_encode_tile_boundaries_and_nested_refs() {
 }
 
 #[test]
-fn fallible_decode_validated_region_and_serialize_errors_never_panic() {
+fn fallible_decode_region_and_serialize_errors_never_panic() {
 	use bin_serialize::{BinReflect, BinReflectError};
 	use std::num::NonZeroU32;
 	use std::time::Duration;
 
 	// Wrong region lengths return InvalidRegionLength instead of panicking.
 	assert!(matches!(
-		<() as BinSerialize>::decode_validated_region(&[0]),
+		<() as BinSerialize>::decode_region(&[0]),
 		Err(BinError::InvalidRegionLength {
 			expected: 0,
 			actual: 1
 		})
 	));
 	assert!(matches!(
-		<u8 as BinSerialize>::decode_validated_region(&[]),
+		<u8 as BinSerialize>::decode_region(&[]),
 		Err(BinError::InvalidRegionLength {
 			expected: 1,
 			actual: 0
 		})
 	));
 	assert!(matches!(
-		<u32 as BinSerialize>::decode_validated_region(&[1, 2]),
+		<u32 as BinSerialize>::decode_region(&[1, 2]),
 		Err(BinError::InvalidRegionLength {
 			expected: 4,
 			actual: 2
 		})
 	));
 	assert!(matches!(
-		<[bool; 10] as BinSerialize>::decode_validated_region(&[0]),
+		<[bool; 10] as BinSerialize>::decode_region(&[0]),
 		Err(BinError::InvalidRegionLength {
 			expected: 2,
 			actual: 1
 		})
 	));
 	assert!(matches!(
-		<[u32; 2] as BinSerialize>::decode_validated_region(&[0; 4]),
+		<[u32; 2] as BinSerialize>::decode_region(&[0; 4]),
 		Err(BinError::InvalidRegionLength {
 			expected: 8,
 			actual: 4
@@ -2513,21 +2513,21 @@ fn fallible_decode_validated_region_and_serialize_errors_never_panic() {
 
 	// Invalid representations return typed errors instead of panicking.
 	assert_eq!(
-		<bool as BinSerialize>::decode_validated_region(&[2]),
+		<bool as BinSerialize>::decode_region(&[2]),
 		Err(BinError::InvalidBool(2))
 	);
 	assert_eq!(
-		<char as BinSerialize>::decode_validated_region(&0xD800u32.to_le_bytes()),
+		<char as BinSerialize>::decode_region(&0xD800u32.to_le_bytes()),
 		Err(BinError::InvalidChar(0xD800))
 	);
 	assert!(matches!(
-		<NonZeroU32 as BinSerialize>::decode_validated_region(&0u32.to_le_bytes()),
+		<NonZeroU32 as BinSerialize>::decode_region(&0u32.to_le_bytes()),
 		Err(BinError::InvalidValue { .. })
 	));
 	let mut bad_dur = [0u8; 12];
 	bad_dur[8..12].copy_from_slice(&1_000_000_000u32.to_le_bytes());
 	assert!(matches!(
-		<Duration as BinSerialize>::decode_validated_region(&bad_dur),
+		<Duration as BinSerialize>::decode_region(&bad_dur),
 		Err(BinError::InvalidValue { .. })
 	));
 
@@ -2538,15 +2538,51 @@ fn fallible_decode_validated_region_and_serialize_errors_never_panic() {
 		id: u32,
 	}
 	assert!(matches!(
-		<SmallFixed as BinSerialize>::decode_validated_region(&[1, 0, 0]),
+		<SmallFixed as BinSerialize>::decode_region(&[1, 0, 0]),
 		Err(BinError::InvalidRegionLength {
 			expected: 5,
 			actual: 3
 		})
 	));
 	assert_eq!(
-		<SmallFixed as BinSerialize>::decode_validated_region(&[9, 0, 0, 0, 0]),
+		<SmallFixed as BinSerialize>::decode_region(&[9, 0, 0, 0, 0]),
 		Err(BinError::InvalidBool(9))
+	);
+
+	// Variable-width arrays ([String; 2]) inside columnar structs and enums exercise
+	// AdaptiveSequenceAlgorithm when SUPPORTS_DIRECT_ENCODE is false.
+	#[derive(Debug, PartialEq, BinSerialize)]
+	struct RowWithVarArray {
+		id: u32,
+		tags: [String; 2],
+	}
+	#[derive(Debug, PartialEq, BinSerialize)]
+	enum EventWithVarArray {
+		Empty,
+		Pair([String; 2]),
+	}
+	let rows = vec![
+		RowWithVarArray {
+			id: 1,
+			tags: ["a".into(), "bb".into()],
+		},
+		RowWithVarArray {
+			id: 2,
+			tags: ["ccc".into(), String::new()],
+		},
+	];
+	let rows_bytes = to_bytes(&rows).expect("encode RowWithVarArray");
+	assert_eq!(from_bytes::<Vec<RowWithVarArray>>(&rows_bytes), Ok(rows));
+
+	let events = vec![
+		EventWithVarArray::Empty,
+		EventWithVarArray::Pair(["x".into(), "yy".into()]),
+		EventWithVarArray::Empty,
+	];
+	let events_bytes = to_bytes(&events).expect("encode EventWithVarArray");
+	assert_eq!(
+		from_bytes::<Vec<EventWithVarArray>>(&events_bytes),
+		Ok(events)
 	);
 
 	// Serialization errors propagate through containers, derives, and BinReflect.

@@ -96,8 +96,9 @@
 //!   bits in the final byte are zeroed on encode and ignored on decode.
 //! - Other `[T; N]` ([`StandardArrayAlgorithm`]): `N` elements back-to-back
 //!   with no length prefix; `FIXED_WIDTH = Some(width * N)` when `T` is
-//!   fixed-width. Sequences of `[T; N]` use [`AdaptiveSequenceAlgorithm`],
-//!   selecting fixed-width bulk encoding when `[T; N]` has a fixed width.
+//!   fixed-width. Sequences of `[T; N]` resolve at the type level to
+//!   [`FixedSequenceAlgorithm`] for fixed-width element types and
+//!   [`ScanningSequenceAlgorithm`] for variable-width element types.
 //! - `Vec<u8>` / `[u8]` ([`ByteSequenceAlgorithm`]): QUIC byte length followed
 //!   by raw bytes.
 //! - `Vec<bool>` ([`PackedBoolSequenceAlgorithm`]): bit-packed LSB-first into
@@ -248,9 +249,9 @@ mod impls;
 mod reader;
 
 pub use algorithms::{
-	AdaptiveSequenceAlgorithm, ByteSequenceAlgorithm, ColumnarOptionAlgorithm,
-	ColumnarResultAlgorithm, ColumnarSequenceAlgorithm, ColumnarVecAlgorithm,
-	FixedSequenceAlgorithm, PackedBoolArrayAlgorithm, PackedBoolSequenceAlgorithm,
+	ByteSequenceAlgorithm, ColumnarOptionAlgorithm, ColumnarResultAlgorithm,
+	ColumnarSequenceAlgorithm, ColumnarVecAlgorithm, FixedSequenceAlgorithm,
+	PackedBoolArrayAlgorithm, PackedBoolSequenceAlgorithm,
 	PrimitiveSequenceAlgorithm, ScanningSequenceAlgorithm, StandardArrayAlgorithm,
 	StringCollectionAlgorithm, UnitEnumSequenceAlgorithm,
 };
@@ -270,13 +271,12 @@ pub mod __private {
 	pub use crate::algorithms::{count_bitmap_ones, read_bit_at, write_bitmask_iter};
 	pub use crate::api::{
 		ColumnInitGuard, ColumnTracker, ColumnarSequence, DirectColumnMeasure,
-		DirectColumnWriter, RawMutPtr, UninitSliceWriter, UnitEnumColumn,
-		ValidatedRegionMode, assert_send, decode_region_via_deserialize,
+		DirectColumnWriter, RawMutPtr, SequenceColumnExt, UninitSliceWriter,
+		UnitEnumColumn, assert_send, decode_region_via_deserialize,
 		encode_region_via_serialize,
 	};
 	pub use crate::format::{
-		ensure_collection_len, ensure_len_at, read_len, read_len_at_with_prefix_len,
-		serialized_len_prefix, write_len,
+		ensure_len_at, read_len_at_with_prefix_len, serialized_len_prefix, write_len,
 	};
 
 	pub mod par {

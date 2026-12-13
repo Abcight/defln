@@ -14,7 +14,6 @@ use crate::bounds::{
 struct SerializeMethods {
 	sequence_algorithm: proc_macro2::TokenStream,
 	fixed_width: proc_macro2::TokenStream,
-	validated_region_mode: proc_macro2::TokenStream,
 	serialize: proc_macro2::TokenStream,
 	serialized_len: proc_macro2::TokenStream,
 	serialized_len_at: proc_macro2::TokenStream,
@@ -164,7 +163,6 @@ pub(crate) fn expand_bin_serialize(
 		expand_field_accessors_impl(input, &options, parallel_struct_enabled)?;
 	let sequence_algorithm = methods.sequence_algorithm;
 	let fixed_width = methods.fixed_width;
-	let validated_region_mode = methods.validated_region_mode;
 	let serialize_body = methods.serialize;
 	let serialized_len_body = methods.serialized_len;
 	let serialized_len_at_body = methods.serialized_len_at;
@@ -180,7 +178,6 @@ pub(crate) fn expand_bin_serialize(
 			type ArrayAlgorithm<const __BIN_ARRAY_LEN: usize> = #crate_path::StandardArrayAlgorithm;
 			type SequenceAlgorithm = #sequence_algorithm;
 			const FIXED_WIDTH: ::std::option::Option<usize> = #fixed_width;
-			const VALIDATED_REGION_MODE: #crate_path::__private::ValidatedRegionMode = #validated_region_mode;
 
 			fn serialize(&self, buffer: &mut ::std::vec::Vec<u8>) -> #crate_path::BinResult<()> {
 				#serialize_body
@@ -307,10 +304,6 @@ fn expand_fixed_struct(
 	Ok(SerializeMethods {
 		sequence_algorithm: quote! { #crate_path::FixedSequenceAlgorithm },
 		fixed_width: quote! { ::std::option::Option::Some(#fixed_total) },
-		validated_region_mode: quote! {
-			#crate_path::__private::ValidatedRegionMode::Infallible
-				#(.combine(<#active_types as #crate_path::BinSerialize>::VALIDATED_REGION_MODE))*
-		},
 		serialize,
 		serialized_len,
 		serialized_len_at,
@@ -340,17 +333,12 @@ fn expand_fixed_region_methods(
 	let mut encode_steps = Vec::new();
 	let mut decode_steps = Vec::new();
 	let mut decode_inits = Vec::new();
-	let mut validate_steps = Vec::new();
-	let mut is_valid_steps = Vec::new();
-	let mut decode_validated_steps = Vec::new();
-	let mut decode_validated_inits = Vec::new();
 	let mut preceding_sizes: Vec<proc_macro2::TokenStream> = Vec::new();
 
 	for field in fields {
 		if field.skipped {
-			let default_expr = quote! { ::std::default::Default::default() };
-			decode_inits.push(field.init(default_expr.clone()));
-			decode_validated_inits.push(field.init(default_expr));
+			decode_inits
+				.push(field.init(quote! { ::std::default::Default::default() }));
 			continue;
 		}
 		let ty = field.ty;
@@ -381,31 +369,9 @@ fn expand_fixed_region_methods(
 			let #slot = <#ty as #crate_path::BinSerialize>::decode_region(&bytes[#start_const..#end_const])?;
 		});
 		decode_inits.push(field.init(quote! { #slot }));
-
-		validate_steps.push(quote! {
-			if !matches!(
-				<#ty as #crate_path::BinSerialize>::VALIDATED_REGION_MODE,
-				#crate_path::__private::ValidatedRegionMode::Infallible
-			) {
-				<#ty as #crate_path::BinSerialize>::validate_region(&bytes[#start_const..#end_const])?;
-			}
-		});
-
-		is_valid_steps.push(quote! {
-			ok &= matches!(
-				<#ty as #crate_path::BinSerialize>::VALIDATED_REGION_MODE,
-				#crate_path::__private::ValidatedRegionMode::Infallible
-			) || <#ty as #crate_path::BinSerialize>::is_valid_region(&bytes[#start_const..#end_const]);
-		});
-
-		decode_validated_steps.push(quote! {
-			let #slot = <#ty as #crate_path::BinSerialize>::decode_validated_region(&bytes[#start_const..#end_const])?;
-		});
-		decode_validated_inits.push(field.init(quote! { #slot }));
 	}
 
 	let decode_self = construct_self(kind, &decode_inits);
-	let decode_validated_self = construct_self(kind, &decode_validated_inits);
 
 	quote! {
 		#[inline]
@@ -421,30 +387,6 @@ fn expand_fixed_region_methods(
 			#check_len_result
 			#(#decode_steps)*
 			::std::result::Result::Ok(#decode_self)
-		}
-
-		#[inline]
-		fn validate_region(bytes: &[u8]) -> #crate_path::BinResult<()> {
-			#check_len_result
-			#(#validate_steps)*
-			::std::result::Result::Ok(())
-		}
-
-		#[inline]
-		fn is_valid_region(bytes: &[u8]) -> bool {
-			if bytes.len() != #fixed_total {
-				return false;
-			}
-			let mut ok = true;
-			#(#is_valid_steps)*
-			ok
-		}
-
-		#[inline]
-		fn decode_validated_region(bytes: &[u8]) -> #crate_path::BinResult<Self> {
-			#check_len_result
-			#(#decode_validated_steps)*
-			::std::result::Result::Ok(#decode_validated_self)
 		}
 	}
 }
@@ -558,7 +500,6 @@ fn expand_reordered_struct(
 	Ok(SerializeMethods {
 		sequence_algorithm: quote! { #crate_path::ColumnarSequenceAlgorithm },
 		fixed_width: quote! { ::std::option::Option::None },
-		validated_region_mode: quote! { #crate_path::__private::ValidatedRegionMode::Unsupported },
 		serialize,
 		serialized_len,
 		serialized_len_at,
@@ -703,7 +644,7 @@ fn expand_reordered_struct_columnar(
 		let slot_idx = field.index;
 		let drop_place = field.access(quote! { (*__bin_ptr.add(__bin_i)) });
 		drop_loops.push(quote! {
-			if ::std::mem::needs_drop::<#ty>() {
+			if const { ::std::mem::needs_drop::<#ty>() } {
 				let __bin_written =
 					__bin_counts[#slot_idx].load(::std::sync::atomic::Ordering::Acquire);
 				for __bin_i in 0..__bin_written {
@@ -724,7 +665,7 @@ fn expand_reordered_struct_columnar(
 							::std::ptr::addr_of_mut!(#skip_place)
 								.write(::std::default::Default::default());
 						}
-						if ::std::mem::needs_drop::<#ty>() {
+						if const { ::std::mem::needs_drop::<#ty>() } {
 							__bin_tracker.mark_written(__bin_idx);
 						}
 					}
@@ -748,28 +689,28 @@ fn expand_reordered_struct_columnar(
 		let w_ident = format_ident!("__bin_w_{}", field.index);
 
 		all_direct_checks.push(quote! {
-			&& <#seq_alg as #crate_path::BinarySequenceAlgorithm<#ty>>::SUPPORTS_DIRECT_ENCODE
+			&& <#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::SUPPORTS_DIRECT_ENCODE
 		});
 		fixed_direct_checks.push(quote! {
-			&& (!#fixed || (<#seq_alg as #crate_path::BinarySequenceAlgorithm<#ty>>::SUPPORTS_DIRECT_ENCODE
-				&& !<#seq_alg as #crate_path::BinarySequenceAlgorithm<#ty>>::DIRECT_NEEDS_MEASURE))
+			&& (!#fixed || (<#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::SUPPORTS_DIRECT_ENCODE
+				&& !<#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::DIRECT_NEEDS_MEASURE))
 		});
 		needs_measure_checks.push(quote! {
-			|| <#seq_alg as #crate_path::BinarySequenceAlgorithm<#ty>>::DIRECT_NEEDS_MEASURE
+			|| <#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::DIRECT_NEEDS_MEASURE
 		});
 		measure_decls.push(quote! {
 			let mut #m_ident = #crate_path::__private::DirectColumnMeasure::default();
 		});
 		measure_steps.push(quote! {
-			if <#seq_alg as #crate_path::BinarySequenceAlgorithm<#ty>>::DIRECT_NEEDS_MEASURE {
-				<#seq_alg as #crate_path::BinarySequenceAlgorithm<#ty>>::direct_measure_one(
+			if <#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::DIRECT_NEEDS_MEASURE {
+				<#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::direct_measure_one(
 					&#access_item,
 					&mut #m_ident,
 				)?;
 			}
 		});
 		measured_len_decls.push(quote! {
-			let #len_ident = <#seq_alg as #crate_path::BinarySequenceAlgorithm<#ty>>::direct_measured_len(
+			let #len_ident = <#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::direct_measured_len(
 				__bin_count,
 				&#m_ident,
 			)?;
@@ -791,7 +732,7 @@ fn expand_reordered_struct_columnar(
 							actual: __bin_rem,
 						})?;
 				__bin_spare = __bin_rest;
-				#w_ident = <#seq_alg as #crate_path::BinarySequenceAlgorithm<#ty>>::direct_init_writer(
+				#w_ident = <#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::direct_init_writer(
 					__bin_col_dst,
 					__bin_count,
 					&#m_ident,
@@ -809,7 +750,7 @@ fn expand_reordered_struct_columnar(
 							actual: __bin_rem,
 						})?;
 				__bin_spare = __bin_rest;
-				#w_ident = <#seq_alg as #crate_path::BinarySequenceAlgorithm<#ty>>::direct_init_writer(
+				#w_ident = <#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::direct_init_writer(
 					__bin_col_dst,
 					__bin_count,
 					&#m_ident,
@@ -817,14 +758,14 @@ fn expand_reordered_struct_columnar(
 			}
 		});
 		all_tile_writes_slice.push(quote! {
-			<#seq_alg as #crate_path::BinarySequenceAlgorithm<#ty>>::direct_write_tile(
+			<#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::direct_write_tile(
 				&mut #w_ident,
 				__bin_chunk.iter().map(|__bin_item| &#access_item),
 				__bin_tile_len,
 			)?;
 		});
 		all_tile_writes_refs.push(quote! {
-			<#seq_alg as #crate_path::BinarySequenceAlgorithm<#ty>>::direct_write_tile(
+			<#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::direct_write_tile(
 				&mut #w_ident,
 				__bin_chunk.iter().copied().map(|__bin_item| &#access_item),
 				__bin_tile_len,
@@ -836,7 +777,7 @@ fn expand_reordered_struct_columnar(
 
 		fixed_only_len_decls.push(quote! {
 			let #len_ident = if #fixed {
-				let __bin_l = <#seq_alg as #crate_path::BinarySequenceAlgorithm<#ty>>::direct_measured_len(
+				let __bin_l = <#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::direct_measured_len(
 					__bin_count,
 					&#crate_path::__private::DirectColumnMeasure::default(),
 				)?;
@@ -862,7 +803,7 @@ fn expand_reordered_struct_columnar(
 							actual: __bin_rem,
 						})?;
 				__bin_spare = __bin_rest;
-				#w_ident = <#seq_alg as #crate_path::BinarySequenceAlgorithm<#ty>>::direct_init_writer(
+				#w_ident = <#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::direct_init_writer(
 					__bin_col_dst,
 					__bin_count,
 					&#crate_path::__private::DirectColumnMeasure::default(),
@@ -871,7 +812,7 @@ fn expand_reordered_struct_columnar(
 		});
 		fixed_only_tile_writes_slice.push(quote! {
 			if #fixed {
-				<#seq_alg as #crate_path::BinarySequenceAlgorithm<#ty>>::direct_write_tile(
+				<#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::direct_write_tile(
 					&mut #w_ident,
 					__bin_chunk.iter().map(|__bin_item| &#access_item),
 					__bin_tile_len,
@@ -880,7 +821,7 @@ fn expand_reordered_struct_columnar(
 		});
 		fixed_only_tile_writes_refs.push(quote! {
 			if #fixed {
-				<#seq_alg as #crate_path::BinarySequenceAlgorithm<#ty>>::direct_write_tile(
+				<#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::direct_write_tile(
 					&mut #w_ident,
 					__bin_chunk.iter().copied().map(|__bin_item| &#access_item),
 					__bin_tile_len,
@@ -895,12 +836,12 @@ fn expand_reordered_struct_columnar(
 
 		min_bytes_terms.push(quote! {
 			__bin_min = __bin_min.checked_add(
-				<#seq_alg as #crate_path::BinarySequenceAlgorithm<#ty>>::min_column_bytes(count)?,
+				<#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::min_column_bytes(count)?,
 			)?;
 		});
 		all_hints.push(quote! {
 			__bin_total_hint = __bin_total_hint.saturating_add(
-				<#seq_alg as #crate_path::BinarySequenceAlgorithm<#ty>>::column_size_hint(
+				<#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::column_size_hint(
 					__bin_iter.clone().map(|__bin_item| &#access_item),
 					__bin_count,
 				),
@@ -908,14 +849,14 @@ fn expand_reordered_struct_columnar(
 		});
 
 		let ser_step = quote! {
-			<#seq_alg as #crate_path::BinarySequenceAlgorithm<#ty>>::serialize_column(
+			<#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::serialize_column(
 				__bin_iter.clone().map(|__bin_item| &#access_item),
 				__bin_count,
 				buffer,
 			)?;
 		};
 		let len_step = quote! {
-			let __bin_col_len = <#seq_alg as #crate_path::BinarySequenceAlgorithm<#ty>>::column_serialized_len(
+			let __bin_col_len = <#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::column_serialized_len(
 				__bin_iter.clone().map(|__bin_item| &#access_item),
 				__bin_count,
 			)?;
@@ -924,7 +865,7 @@ fn expand_reordered_struct_columnar(
 				.ok_or(#crate_path::BinError::LengthOverflow(__bin_col_len as u64))?;
 		};
 		let len_at_step = quote! {
-			let __bin_len = <#seq_alg as #crate_path::BinarySequenceAlgorithm<#ty>>::column_serialized_len_at(
+			let __bin_len = <#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::column_serialized_len_at(
 				bytes,
 				__bin_cursor,
 				count,
@@ -936,14 +877,14 @@ fn expand_reordered_struct_columnar(
 		let deser_step = quote! {
 			{
 				let mut __bin_tracker = __bin_guard.tracker(#slot_idx);
-				<#seq_alg as #crate_path::BinarySequenceAlgorithm<#ty>>::decode_column_into(
+				<#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::decode_column_into(
 					reader,
 					count,
 					|__bin_idx, __bin_val| {
 						unsafe {
 							::std::ptr::addr_of_mut!(#write_place).write(__bin_val);
 						}
-						if ::std::mem::needs_drop::<#ty>() {
+						if const { ::std::mem::needs_drop::<#ty>() } {
 							__bin_tracker.mark_written(__bin_idx);
 						}
 					},
@@ -953,14 +894,14 @@ fn expand_reordered_struct_columnar(
 		let deser_par_seq_step = quote! {
 			{
 				let mut __bin_tracker = __bin_guard.tracker(#slot_idx);
-				<#seq_alg as #crate_path::BinarySequenceAlgorithm<#ty>>::decode_column_par_into(
+				<#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::decode_column_par_into(
 					reader,
 					count,
 					|__bin_idx, __bin_val| {
 						unsafe {
 							::std::ptr::addr_of_mut!(#write_place).write(__bin_val);
 						}
-						if ::std::mem::needs_drop::<#ty>() {
+						if const { ::std::mem::needs_drop::<#ty>() } {
 							__bin_tracker.mark_written(__bin_idx);
 						}
 					},
@@ -969,14 +910,14 @@ fn expand_reordered_struct_columnar(
 		};
 		let elem_step = quote! {
 			#elem_slot = ::std::option::Option::Some(
-				<#seq_alg as #crate_path::BinarySequenceAlgorithm<#ty>>::deserialize_column_element(
+				<#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::deserialize_column_element(
 					bytes,
 					__bin_cursor,
 					count,
 					index,
 				)?,
 			);
-			let __bin_len = <#seq_alg as #crate_path::BinarySequenceAlgorithm<#ty>>::column_serialized_len_at(
+			let __bin_len = <#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::column_serialized_len_at(
 				bytes,
 				__bin_cursor,
 				count,
@@ -1017,7 +958,7 @@ fn expand_reordered_struct_columnar(
 			});
 			let scan_step = quote! {
 				#start = __bin_cursor;
-				let __bin_len = <#seq_alg as #crate_path::BinarySequenceAlgorithm<#ty>>::column_serialized_len_at(
+				let __bin_len = <#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::column_serialized_len_at(
 					__bin_bytes,
 					__bin_cursor,
 					count,
@@ -1037,14 +978,14 @@ fn expand_reordered_struct_columnar(
 				(|| -> #crate_path::BinResult<()> {
 					let mut __bin_col_reader =
 						#crate_path::BinReader::new(&__bin_bytes[#start..#end]);
-					<#seq_alg as #crate_path::BinarySequenceAlgorithm<#ty>>::decode_column_par_into(
+					<#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::decode_column_par_into(
 						&mut __bin_col_reader,
 						count,
 						|__bin_idx, __bin_val| {
 							unsafe {
 								::std::ptr::addr_of_mut!(#write_place).write(__bin_val);
 							}
-							if ::std::mem::needs_drop::<#ty>() {
+							if const { ::std::mem::needs_drop::<#ty>() } {
 								__bin_tracker.mark_written(__bin_idx);
 							}
 						},
@@ -1205,11 +1146,9 @@ fn expand_reordered_struct_columnar(
 				if __bin_count == 0 {
 					return #crate_path::__private::write_len(buffer, 0);
 				}
-				let __bin_all_direct = true #(#all_direct_checks)*;
-				if __bin_all_direct {
+				if const { true #(#all_direct_checks)* } {
 					#(#measure_decls)*
-					let __bin_needs_measure = false #(#needs_measure_checks)*;
-					if __bin_needs_measure {
+					if const { false #(#needs_measure_checks)* } {
 						for __bin_item in values {
 							#(#measure_steps)*
 						}
@@ -1266,11 +1205,9 @@ fn expand_reordered_struct_columnar(
 				buffer: &mut ::std::vec::Vec<u8>,
 			) -> #crate_path::BinResult<()> {
 				let __bin_count = values.len();
-				let __bin_all_direct = true #(#all_direct_checks)*;
-				if __bin_all_direct {
+				if const { true #(#all_direct_checks)* } {
 					#(#measure_decls)*
-					let __bin_needs_measure = false #(#needs_measure_checks)*;
-					if __bin_needs_measure {
+					if const { false #(#needs_measure_checks)* } {
 						for __bin_item in values {
 							#(#measure_steps)*
 						}
@@ -1303,8 +1240,7 @@ fn expand_reordered_struct_columnar(
 				}
 				let __bin_iter = values.iter();
 				#reserve_block
-				let __bin_fixed_direct = true #(#fixed_direct_checks)*;
-				if __bin_fixed_direct {
+				if const { true #(#fixed_direct_checks)* } {
 					let mut __bin_fixed_total = 0usize;
 					#(#fixed_only_len_decls)*
 					if __bin_fixed_total > 0 {
@@ -1342,11 +1278,9 @@ fn expand_reordered_struct_columnar(
 				buffer: &mut ::std::vec::Vec<u8>,
 			) -> #crate_path::BinResult<()> {
 				let __bin_count = values.len();
-				let __bin_all_direct = true #(#all_direct_checks)*;
-				if __bin_all_direct {
+				if const { true #(#all_direct_checks)* } {
 					#(#measure_decls)*
-					let __bin_needs_measure = false #(#needs_measure_checks)*;
-					if __bin_needs_measure {
+					if const { false #(#needs_measure_checks)* } {
 						for &__bin_item in values {
 							#(#measure_steps)*
 						}
@@ -1379,8 +1313,7 @@ fn expand_reordered_struct_columnar(
 				}
 				let __bin_iter = values.iter().copied();
 				#reserve_block
-				let __bin_fixed_direct = true #(#fixed_direct_checks)*;
-				if __bin_fixed_direct {
+				if const { true #(#fixed_direct_checks)* } {
 					let mut __bin_fixed_total = 0usize;
 					#(#fixed_only_len_decls)*
 					if __bin_fixed_total > 0 {
@@ -2009,7 +1942,6 @@ fn expand_enum_serialize(
 	Ok(SerializeMethods {
 		sequence_algorithm,
 		fixed_width: quote! { ::std::option::Option::None },
-		validated_region_mode: quote! { #crate_path::__private::ValidatedRegionMode::Unsupported },
 		serialize: quote! {
 			match self {
 				#(#serialize_arms,)*
@@ -2609,22 +2541,22 @@ fn expand_enum_columnar(
 					let w_ident = format_ident!("__bin_w_v{v_idx}_f{f_idx}");
 
 					direct_field_checks.push(quote! {
-						&& <#seq_alg as #crate_path::BinarySequenceAlgorithm<#ty>>::SUPPORTS_DIRECT_ENCODE
-						&& <#seq_alg as #crate_path::BinarySequenceAlgorithm<#ty>>::DIRECT_BYTE_ALIGNED
+						&& <#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::SUPPORTS_DIRECT_ENCODE
+						&& <#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::DIRECT_BYTE_ALIGNED
 					});
 					direct_needs_measure_checks.push(quote! {
-						|| <#seq_alg as #crate_path::BinarySequenceAlgorithm<#ty>>::DIRECT_NEEDS_MEASURE
+						|| <#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::DIRECT_NEEDS_MEASURE
 					});
 					direct_variant_needs_measure.push(quote! {
-						|| <#seq_alg as #crate_path::BinarySequenceAlgorithm<#ty>>::DIRECT_NEEDS_MEASURE
+						|| <#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::DIRECT_NEEDS_MEASURE
 					});
 					direct_measure_decls.push(quote! {
 						let mut #m_ident = #crate_path::__private::DirectColumnMeasure::default();
 					});
 					direct_pat_fields.push(quote! { #f_ident: #f_bind });
 					direct_measure_steps.push(quote! {
-						if <#seq_alg as #crate_path::BinarySequenceAlgorithm<#ty>>::DIRECT_NEEDS_MEASURE {
-							<#seq_alg as #crate_path::BinarySequenceAlgorithm<#ty>>::direct_measure_one(
+						if <#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::DIRECT_NEEDS_MEASURE {
+							<#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::direct_measure_one(
 								#f_bind,
 								&mut #m_ident,
 							)?;
@@ -2632,7 +2564,7 @@ fn expand_enum_columnar(
 					});
 					direct_len_decls.push(quote! {
 						let #dlen_ident = if __bin_counts[#v_idx] > 0 {
-							let __bin_l = <#seq_alg as #crate_path::BinarySequenceAlgorithm<#ty>>::direct_measured_len(
+							let __bin_l = <#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::direct_measured_len(
 								__bin_counts[#v_idx],
 								&#m_ident,
 							)?;
@@ -2655,7 +2587,7 @@ fn expand_enum_columnar(
 										actual: __bin_rem,
 									})?;
 							__bin_spare = __bin_rest;
-							<#seq_alg as #crate_path::BinarySequenceAlgorithm<#ty>>::direct_init_writer(
+							<#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::direct_init_writer(
 								__bin_col_dst,
 								__bin_counts[#v_idx],
 								&#m_ident,
@@ -2665,7 +2597,7 @@ fn expand_enum_columnar(
 						};
 					});
 					direct_write_steps.push(quote! {
-						<#seq_alg as #crate_path::BinarySequenceAlgorithm<#ty>>::direct_write_one(
+						<#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::direct_write_one(
 							&mut #w_ident,
 							#f_bind,
 						)?;
@@ -2675,7 +2607,7 @@ fn expand_enum_columnar(
 					});
 
 					field_ser.push(quote! {
-						<#seq_alg as #crate_path::BinarySequenceAlgorithm<#ty>>::serialize_column(
+						<#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::serialize_column(
 							__bin_iter.clone().filter_map(|__bin_item| match __bin_item {
 								#pat => ::std::option::Option::Some(__bin_val),
 								_ => ::std::option::Option::None,
@@ -2685,7 +2617,7 @@ fn expand_enum_columnar(
 						)?;
 					});
 					field_bucket_ser.push(quote! {
-						<#seq_alg as #crate_path::BinarySequenceAlgorithm<#ty>>::serialize_column(
+						<#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::serialize_column(
 							__bin_bucket.iter().filter_map(|__bin_item| match *__bin_item {
 								#pat => ::std::option::Option::Some(__bin_val),
 								_ => ::std::option::Option::None,
@@ -2696,7 +2628,7 @@ fn expand_enum_columnar(
 					});
 					field_bucket_hint.push(quote! {
 						__bin_payload_hint = __bin_payload_hint.saturating_add(
-							<#seq_alg as #crate_path::BinarySequenceAlgorithm<#ty>>::column_size_hint(
+							<#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::column_size_hint(
 								__bin_bucket.iter().filter_map(|__bin_item| match *__bin_item {
 									#pat => ::std::option::Option::Some(__bin_val),
 									_ => ::std::option::Option::None,
@@ -2707,12 +2639,12 @@ fn expand_enum_columnar(
 					});
 					field_min_payload.push(quote! {
 						__bin_min_payload = __bin_min_payload.saturating_add(
-							<#seq_alg as #crate_path::BinarySequenceAlgorithm<#ty>>::min_column_bytes(__bin_vcount)
+							<#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::min_column_bytes(__bin_vcount)
 								.unwrap_or(usize::MAX),
 						);
 					});
 					field_len.push(quote! {
-						let __bin_flen = <#seq_alg as #crate_path::BinarySequenceAlgorithm<#ty>>::column_serialized_len(
+						let __bin_flen = <#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::column_serialized_len(
 							__bin_iter.clone().filter_map(|__bin_item| match __bin_item {
 								#pat => ::std::option::Option::Some(__bin_val),
 								_ => ::std::option::Option::None,
@@ -2724,7 +2656,7 @@ fn expand_enum_columnar(
 							.ok_or(#crate_path::BinError::LengthOverflow(__bin_flen as u64))?;
 					});
 					field_len_at.push(quote! {
-						let __bin_len = <#seq_alg as #crate_path::BinarySequenceAlgorithm<#ty>>::column_serialized_len_at(
+						let __bin_len = <#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::column_serialized_len_at(
 							bytes, __bin_cursor, __bin_vcount,
 						)?;
 						__bin_cursor = __bin_cursor
@@ -2733,7 +2665,7 @@ fn expand_enum_columnar(
 					});
 					field_deser.push(quote! {
 						let mut #col_iter = if __bin_counts[#v_idx] > 0 {
-							<#seq_alg as #crate_path::BinarySequenceAlgorithm<#ty>>::deserialize_column(
+							<#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::deserialize_column(
 								reader, __bin_counts[#v_idx],
 							)?
 						} else {
@@ -2743,7 +2675,7 @@ fn expand_enum_columnar(
 					});
 					field_deser_par.push(quote! {
 						let mut #col_iter = if __bin_counts[#v_idx] > 0 {
-							<#seq_alg as #crate_path::BinarySequenceAlgorithm<#ty>>::deserialize_column_par(
+							<#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::deserialize_column_par(
 								reader, __bin_counts[#v_idx],
 							)?
 						} else {
@@ -2758,10 +2690,10 @@ fn expand_enum_columnar(
 						})?
 					});
 					field_elem_decode.push(quote! {
-						let #elem_var = <#seq_alg as #crate_path::BinarySequenceAlgorithm<#ty>>::deserialize_column_element(
+						let #elem_var = <#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::deserialize_column_element(
 							bytes, __bin_cursor, __bin_vcount, __bin_target_rank,
 						)?;
-						let __bin_len = <#seq_alg as #crate_path::BinarySequenceAlgorithm<#ty>>::column_serialized_len_at(
+						let __bin_len = <#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::column_serialized_len_at(
 							bytes, __bin_cursor, __bin_vcount,
 						)?;
 						__bin_cursor = __bin_cursor
@@ -2781,7 +2713,7 @@ fn expand_enum_columnar(
 					.collect();
 
 				direct_measure_ifs.push(quote! {
-					if false #(#direct_variant_needs_measure)* {
+					if const { false #(#direct_variant_needs_measure)* } {
 						if let #type_ident::#variant_ident { #(#direct_pat_fields,)* } = __bin_item {
 							#(#direct_measure_steps)*
 						}
@@ -2884,22 +2816,22 @@ fn expand_enum_columnar(
 					let w_ident = format_ident!("__bin_w_v{v_idx}_f{f_idx}");
 
 					direct_field_checks.push(quote! {
-						&& <#seq_alg as #crate_path::BinarySequenceAlgorithm<#ty>>::SUPPORTS_DIRECT_ENCODE
-						&& <#seq_alg as #crate_path::BinarySequenceAlgorithm<#ty>>::DIRECT_BYTE_ALIGNED
+						&& <#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::SUPPORTS_DIRECT_ENCODE
+						&& <#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::DIRECT_BYTE_ALIGNED
 					});
 					direct_needs_measure_checks.push(quote! {
-						|| <#seq_alg as #crate_path::BinarySequenceAlgorithm<#ty>>::DIRECT_NEEDS_MEASURE
+						|| <#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::DIRECT_NEEDS_MEASURE
 					});
 					direct_variant_needs_measure.push(quote! {
-						|| <#seq_alg as #crate_path::BinarySequenceAlgorithm<#ty>>::DIRECT_NEEDS_MEASURE
+						|| <#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::DIRECT_NEEDS_MEASURE
 					});
 					direct_measure_decls.push(quote! {
 						let mut #m_ident = #crate_path::__private::DirectColumnMeasure::default();
 					});
 					direct_pat_fields.push(quote! { #f_bind });
 					direct_measure_steps.push(quote! {
-						if <#seq_alg as #crate_path::BinarySequenceAlgorithm<#ty>>::DIRECT_NEEDS_MEASURE {
-							<#seq_alg as #crate_path::BinarySequenceAlgorithm<#ty>>::direct_measure_one(
+						if <#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::DIRECT_NEEDS_MEASURE {
+							<#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::direct_measure_one(
 								#f_bind,
 								&mut #m_ident,
 							)?;
@@ -2907,7 +2839,7 @@ fn expand_enum_columnar(
 					});
 					direct_len_decls.push(quote! {
 						let #dlen_ident = if __bin_counts[#v_idx] > 0 {
-							let __bin_l = <#seq_alg as #crate_path::BinarySequenceAlgorithm<#ty>>::direct_measured_len(
+							let __bin_l = <#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::direct_measured_len(
 								__bin_counts[#v_idx],
 								&#m_ident,
 							)?;
@@ -2930,7 +2862,7 @@ fn expand_enum_columnar(
 										actual: __bin_rem,
 									})?;
 							__bin_spare = __bin_rest;
-							<#seq_alg as #crate_path::BinarySequenceAlgorithm<#ty>>::direct_init_writer(
+							<#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::direct_init_writer(
 								__bin_col_dst,
 								__bin_counts[#v_idx],
 								&#m_ident,
@@ -2940,7 +2872,7 @@ fn expand_enum_columnar(
 						};
 					});
 					direct_write_steps.push(quote! {
-						<#seq_alg as #crate_path::BinarySequenceAlgorithm<#ty>>::direct_write_one(
+						<#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::direct_write_one(
 							&mut #w_ident,
 							#f_bind,
 						)?;
@@ -2950,7 +2882,7 @@ fn expand_enum_columnar(
 					});
 
 					field_ser.push(quote! {
-						<#seq_alg as #crate_path::BinarySequenceAlgorithm<#ty>>::serialize_column(
+						<#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::serialize_column(
 							__bin_iter.clone().filter_map(|__bin_item| match __bin_item {
 								#pat => ::std::option::Option::Some(__bin_val),
 								_ => ::std::option::Option::None,
@@ -2960,7 +2892,7 @@ fn expand_enum_columnar(
 						)?;
 					});
 					field_bucket_ser.push(quote! {
-						<#seq_alg as #crate_path::BinarySequenceAlgorithm<#ty>>::serialize_column(
+						<#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::serialize_column(
 							__bin_bucket.iter().filter_map(|__bin_item| match *__bin_item {
 								#pat => ::std::option::Option::Some(__bin_val),
 								_ => ::std::option::Option::None,
@@ -2971,7 +2903,7 @@ fn expand_enum_columnar(
 					});
 					field_bucket_hint.push(quote! {
 						__bin_payload_hint = __bin_payload_hint.saturating_add(
-							<#seq_alg as #crate_path::BinarySequenceAlgorithm<#ty>>::column_size_hint(
+							<#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::column_size_hint(
 								__bin_bucket.iter().filter_map(|__bin_item| match *__bin_item {
 									#pat => ::std::option::Option::Some(__bin_val),
 									_ => ::std::option::Option::None,
@@ -2982,12 +2914,12 @@ fn expand_enum_columnar(
 					});
 					field_min_payload.push(quote! {
 						__bin_min_payload = __bin_min_payload.saturating_add(
-							<#seq_alg as #crate_path::BinarySequenceAlgorithm<#ty>>::min_column_bytes(__bin_vcount)
+							<#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::min_column_bytes(__bin_vcount)
 								.unwrap_or(usize::MAX),
 						);
 					});
 					field_len.push(quote! {
-						let __bin_flen = <#seq_alg as #crate_path::BinarySequenceAlgorithm<#ty>>::column_serialized_len(
+						let __bin_flen = <#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::column_serialized_len(
 							__bin_iter.clone().filter_map(|__bin_item| match __bin_item {
 								#pat => ::std::option::Option::Some(__bin_val),
 								_ => ::std::option::Option::None,
@@ -2999,7 +2931,7 @@ fn expand_enum_columnar(
 							.ok_or(#crate_path::BinError::LengthOverflow(__bin_flen as u64))?;
 					});
 					field_len_at.push(quote! {
-						let __bin_len = <#seq_alg as #crate_path::BinarySequenceAlgorithm<#ty>>::column_serialized_len_at(
+						let __bin_len = <#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::column_serialized_len_at(
 							bytes, __bin_cursor, __bin_vcount,
 						)?;
 						__bin_cursor = __bin_cursor
@@ -3008,7 +2940,7 @@ fn expand_enum_columnar(
 					});
 					field_deser.push(quote! {
 						let mut #col_iter = if __bin_counts[#v_idx] > 0 {
-							<#seq_alg as #crate_path::BinarySequenceAlgorithm<#ty>>::deserialize_column(
+							<#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::deserialize_column(
 								reader, __bin_counts[#v_idx],
 							)?
 						} else {
@@ -3018,7 +2950,7 @@ fn expand_enum_columnar(
 					});
 					field_deser_par.push(quote! {
 						let mut #col_iter = if __bin_counts[#v_idx] > 0 {
-							<#seq_alg as #crate_path::BinarySequenceAlgorithm<#ty>>::deserialize_column_par(
+							<#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::deserialize_column_par(
 								reader, __bin_counts[#v_idx],
 							)?
 						} else {
@@ -3033,10 +2965,10 @@ fn expand_enum_columnar(
 						})?
 					});
 					field_elem_decode.push(quote! {
-						let #elem_var = <#seq_alg as #crate_path::BinarySequenceAlgorithm<#ty>>::deserialize_column_element(
+						let #elem_var = <#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::deserialize_column_element(
 							bytes, __bin_cursor, __bin_vcount, __bin_target_rank,
 						)?;
-						let __bin_len = <#seq_alg as #crate_path::BinarySequenceAlgorithm<#ty>>::column_serialized_len_at(
+						let __bin_len = <#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::column_serialized_len_at(
 							bytes, __bin_cursor, __bin_vcount,
 						)?;
 						__bin_cursor = __bin_cursor
@@ -3047,7 +2979,7 @@ fn expand_enum_columnar(
 				}
 
 				direct_measure_ifs.push(quote! {
-					if false #(#direct_variant_needs_measure)* {
+					if const { false #(#direct_variant_needs_measure)* } {
 						if let #type_ident::#variant_ident(#(#direct_pat_fields,)*) = __bin_item {
 							#(#direct_measure_steps)*
 						}
@@ -3212,7 +3144,7 @@ fn expand_enum_columnar(
 					quote! { <#ty as #crate_path::BinSerialize>::SequenceAlgorithm };
 				single_terms.push(quote! {
 					__bin_min = __bin_min.checked_add(
-						<#seq_alg as #crate_path::BinarySequenceAlgorithm<#ty>>::min_column_bytes(count)?,
+						<#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::min_column_bytes(count)?,
 					)?;
 				});
 			}
@@ -3250,8 +3182,7 @@ fn expand_enum_columnar(
 	let direct_pass1 = if variant_count == 1 {
 		quote! {
 			__bin_counts[0] = __bin_count;
-			let __bin_needs_measure = false #(#direct_needs_measure_checks)*;
-			if __bin_needs_measure {
+			if const { false #(#direct_needs_measure_checks)* } {
 				for __bin_item in __bin_iter.clone() {
 					#(#direct_measure_ifs)*
 				}
@@ -3319,8 +3250,7 @@ fn expand_enum_columnar(
 			};
 			let pass2 = make_direct_pass2(is_refs);
 			quote! {
-				let __bin_all_direct = true #(#direct_field_checks)*;
-				if __bin_all_direct {
+				if const { true #(#direct_field_checks)* } {
 					let mut __bin_counts = [0usize; #variant_count];
 					#(#direct_measure_decls)*
 					#direct_pass1
@@ -3792,7 +3722,7 @@ pub(crate) fn expand_field_accessors_impl(
 					let seq_alg = quote! { <#preceding_ty as #crate_path::BinSerialize>::SequenceAlgorithm };
 					quote! {
 						if #preceding_fixed {
-							let __bin_len = <#seq_alg as #crate_path::BinarySequenceAlgorithm<#preceding_ty>>::column_serialized_len_at(
+							let __bin_len = <#seq_alg as #crate_path::__private::SequenceColumnExt<#preceding_ty>>::column_serialized_len_at(
 								bytes, cursor, count,
 							)?;
 							cursor = cursor
@@ -3812,7 +3742,7 @@ pub(crate) fn expand_field_accessors_impl(
 					let seq_alg = quote! { <#preceding_ty as #crate_path::BinSerialize>::SequenceAlgorithm };
 					quote! {
 						if #preceding_fixed {
-							let __bin_len = <#seq_alg as #crate_path::BinarySequenceAlgorithm<#preceding_ty>>::column_serialized_len_at(
+							let __bin_len = <#seq_alg as #crate_path::__private::SequenceColumnExt<#preceding_ty>>::column_serialized_len_at(
 								bytes, cursor, count,
 							)?;
 							cursor = cursor
@@ -3833,7 +3763,7 @@ pub(crate) fn expand_field_accessors_impl(
 					let seq_alg = quote! { <#preceding_ty as #crate_path::BinSerialize>::SequenceAlgorithm };
 					quote! {
 						if !#preceding_fixed {
-							let __bin_len = <#seq_alg as #crate_path::BinarySequenceAlgorithm<#preceding_ty>>::column_serialized_len_at(
+							let __bin_len = <#seq_alg as #crate_path::__private::SequenceColumnExt<#preceding_ty>>::column_serialized_len_at(
 								bytes, cursor, count,
 							)?;
 							cursor = cursor
@@ -3875,7 +3805,7 @@ pub(crate) fn expand_field_accessors_impl(
 					}
 					let mut reader = #crate_path::BinReader::new(bytes);
 					reader.skip(cursor)?;
-					<#target_seq_alg as #crate_path::BinarySequenceAlgorithm<#ty>>::deserialize_column(
+					<#target_seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::deserialize_column(
 						&mut reader,
 						count,
 					)
