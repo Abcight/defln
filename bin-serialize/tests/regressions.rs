@@ -1044,6 +1044,9 @@ fn failing_appends_and_zero_width_fast_paths_preserve_errors() {
 	check(vec![Reject]);
 	check(vec![Some(Reject)]);
 	check(vec![Some(Reject); 8]);
+	let mut sparse = vec![None; 16];
+	sparse[15] = Some(Reject);
+	check(sparse);
 	check(vec![Ok::<_, u8>(Reject)]);
 	check(vec![(Some(Reject), Box::new(1u8))]);
 	let mut buf = vec![90];
@@ -1051,6 +1054,19 @@ fn failing_appends_and_zero_width_fast_paths_preserve_errors() {
 	assert!(event.get_field(0, &mut buf).is_err());
 	assert_eq!(buf, [90]);
 	check(event);
+}
+
+#[test]
+fn zero_width_options_preserve_every_bitmap_and_partial_tail() {
+	for mask in 0..=u8::MAX {
+		let mut values: Vec<_> = (0..8)
+			.map(|bit| (mask & (1 << bit) != 0).then_some(()))
+			.collect();
+		values.extend([Some(()), None, Some(())]);
+		let bytes = to_bytes(&values).unwrap();
+		assert_eq!(bytes, [11, mask, 0b101]);
+		assert_eq!(from_bytes::<Vec<Option<()>>>(&bytes), Ok(values));
+	}
 }
 
 #[test]

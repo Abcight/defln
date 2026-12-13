@@ -3035,7 +3035,13 @@ fn serialize_option_slice_single_pass<T: BinSerialize>(
 			| (u8::from(chunk[6].is_some()) << 6)
 			| (u8::from(chunk[7].is_some()) << 7);
 		buffer[bitmap_start + byte_idx] = mask;
-		if mask != 0 {
+		if item_width == 0 {
+			// A fixed-size walk lets the compiler erase no-op writes for ()
+			// while still running fallible encoders for custom zero-width types.
+			for inner in chunk.iter().flatten() {
+				write_direct_one_to_vec::<T>(inner, 0, buffer)?;
+			}
+		} else if mask != 0 {
 			let ones = mask.count_ones() as usize;
 			let needed = ones
 				.checked_mul(item_width)

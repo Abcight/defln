@@ -398,6 +398,18 @@ bench_wire_trap!(
 	sparse_option_u64s(16_384)
 );
 
+#[divan::bench(args = [0, 1, 4, 8])]
+fn encode_zero_width_options_4096(bencher: Bencher, present_per_byte: usize) {
+	let values: Vec<_> = (0..4096)
+		.map(|i| (i % 8 < present_per_byte).then_some(()))
+		.collect();
+	let mut buf = to_bytes(&values).expect("encode");
+	bencher.bench_local(|| {
+		black_box(&values).serialize_into(&mut buf).expect("encode");
+		black_box(&buf);
+	});
+}
+
 // ---------------------------------------------------------------------------
 // 4a. Hidden FIXED_WIDTH = None traps (forgot #[bin_serialize(fixed)] & tuples)
 // ---------------------------------------------------------------------------
