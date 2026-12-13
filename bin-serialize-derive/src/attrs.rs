@@ -84,12 +84,92 @@ fn field_skip_attr(field: &syn::Field, attr_name: &str) -> syn::Result<bool> {
 	Ok(skip)
 }
 
+pub(crate) struct SerializeFieldOptions {
+	pub(crate) skip: bool,
+	pub(crate) no_accessor: bool,
+	pub(crate) accessor: Option<syn::Ident>,
+}
+
 pub(crate) fn field_skip_reflect(field: &syn::Field) -> syn::Result<bool> {
 	field_skip_attr(field, "bin_reflect")
 }
 
+pub(crate) fn serialize_field_options(
+	field: &syn::Field,
+) -> syn::Result<SerializeFieldOptions> {
+	let expected_msg =
+		r#"expected #[bin_serialize(skip | no_accessor | accessor = "...")]"#;
+	let mut options = SerializeFieldOptions {
+		skip: false,
+		no_accessor: false,
+		accessor: None,
+	};
+	for attr in &field.attrs {
+		if !attr.path().is_ident("bin_serialize") {
+			continue;
+		}
+		let Meta::List(list) = &attr.meta else {
+			return Err(syn::Error::new_spanned(attr, expected_msg));
+		};
+		let mut found_in_attr = false;
+		list.parse_nested_meta(|meta| {
+			if meta.path.is_ident("skip") {
+				if meta.input.peek(syn::Token![=])
+					|| meta.input.peek(syn::token::Paren)
+				{
+					return Err(meta.error("expected #[bin_serialize(skip)]"));
+				}
+				options.skip = true;
+				found_in_attr = true;
+				Ok(())
+			} else if meta.path.is_ident("no_accessor") {
+				if meta.input.peek(syn::Token![=])
+					|| meta.input.peek(syn::token::Paren)
+				{
+					return Err(meta.error("expected #[bin_serialize(no_accessor)]"));
+				}
+				options.no_accessor = true;
+				found_in_attr = true;
+				Ok(())
+			} else if meta.path.is_ident("accessor") {
+				let value = meta.value()?;
+				let lit: syn::LitStr = value.parse()?;
+				let ident =
+					syn::parse_str::<syn::Ident>(&lit.value()).map_err(|_| {
+						syn::Error::new(
+							lit.span(),
+							"expected valid Rust identifier for #[bin_serialize(accessor = \"...\")]",
+						)
+					})?;
+				let ident = syn::Ident::new(&ident.to_string(), lit.span());
+				if options.accessor.replace(ident).is_some() {
+					return Err(
+						meta.error("duplicate #[bin_serialize(accessor = ...)]")
+					);
+				}
+				found_in_attr = true;
+				Ok(())
+			} else {
+				Err(meta.error("unsupported bin_serialize attribute"))
+			}
+		})?;
+		if !found_in_attr {
+			return Err(syn::Error::new_spanned(attr, expected_msg));
+		}
+	}
+	if options.no_accessor
+		&& let Some(ref ident) = options.accessor
+	{
+		return Err(syn::Error::new(
+			ident.span(),
+			"#[bin_serialize(no_accessor)] and #[bin_serialize(accessor = \"...\")] cannot both be specified",
+		));
+	}
+	Ok(options)
+}
+
 pub(crate) fn field_skip_serialize(field: &syn::Field) -> syn::Result<bool> {
-	field_skip_attr(field, "bin_serialize")
+	Ok(serialize_field_options(field)?.skip)
 }
 
 pub(crate) fn active_serialize_field_count(fields: &Fields) -> syn::Result<usize> {

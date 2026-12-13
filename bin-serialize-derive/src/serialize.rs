@@ -5,7 +5,7 @@ use syn::{Data, DeriveInput, Fields, Path, Type};
 
 use crate::attrs::{
 	SerializeTypeOptions, active_serialize_field_count, field_skip_serialize,
-	reject_enum_field_attrs, serialize_type_options,
+	reject_enum_field_attrs, serialize_field_options, serialize_type_options,
 };
 use crate::bounds::{
 	add_accessor_bounds, add_serialize_bounds, fixed_accessor_method_where,
@@ -1211,10 +1211,18 @@ fn expand_reordered_struct_columnar(
 	let all_direct_refs = make_all_direct(false, true);
 	let fallback_slice = make_fixed_direct_and_var(false);
 	let fallback_refs = make_fixed_direct_and_var(true);
+	let has_zero_wire_width_terms = active.iter().map(|f| {
+		let ty = &f.ty;
+		quote! {
+			<<#ty as #crate_path::BinSerialize>::SequenceAlgorithm as #crate_path::__private::SequenceColumnExt<#ty>>::IS_ZERO_WIRE_WIDTH
+		}
+	});
 
 	quote! {
 		#[allow(unused_variables, unused_mut)]
 		impl #impl_generics #crate_path::__private::ColumnarSequence for #type_ident #ty_generics #where_clause {
+			const HAS_ZERO_WIRE_WIDTH: bool = true #(&& #has_zero_wire_width_terms)*;
+
 			#[inline]
 			fn min_column_bytes(count: usize) -> ::std::option::Option<usize> {
 				let mut __bin_min = 0usize;
@@ -1999,7 +2007,17 @@ fn expand_enum_columnar(
 		.variants
 		.iter()
 		.all(|v| matches!(v.fields, Fields::Unit));
-	let has_zero_wire_width = variant_count == 1 && all_unit;
+	let has_zero_wire_width_expr = if variant_count == 1 {
+		let single_field_terms = data.variants[0].fields.iter().map(|f| {
+			let ty = &f.ty;
+			quote! {
+				<<#ty as #crate_path::BinSerialize>::SequenceAlgorithm as #crate_path::__private::SequenceColumnExt<#ty>>::IS_ZERO_WIRE_WIDTH
+			}
+		});
+		quote! { true #(&& #single_field_terms)* }
+	} else {
+		quote! { false }
+	};
 
 	// Build tag classification match arms: `&Self -> usize` (dense variant index).
 	let tag_index_arms: Vec<_> = data
@@ -2792,7 +2810,7 @@ fn expand_enum_columnar(
 	quote! {
 		#[allow(unused_variables, unused_mut, unreachable_patterns, unreachable_code)]
 		impl #impl_generics #crate_path::__private::ColumnarSequence for #type_ident #ty_generics #where_clause {
-			const HAS_ZERO_WIRE_WIDTH: bool = #has_zero_wire_width;
+			const HAS_ZERO_WIRE_WIDTH: bool = #has_zero_wire_width_expr;
 
 			#[inline]
 			fn min_column_bytes(count: usize) -> ::std::option::Option<usize> {
@@ -3068,16 +3086,86 @@ pub(crate) fn expand_field_accessors_impl(
 
 	let crate_path = &options.crate_path;
 	let ident = &input.ident;
+	let mut field_options = Vec::with_capacity(fields.named.len());
+	for field in &fields.named {
+		field_options.push(serialize_field_options(field)?);
+	}
+
+	let col_is_zero_wire_width_terms: Vec<_> = fields
+		.named
+		.iter()
+		.enumerate()
+		.filter(|(i, _)| active_flags[*i])
+		.map(|(_, field)| {
+			let fty = &field.ty;
+			quote! {
+				<<#fty as #crate_path::BinSerialize>::SequenceAlgorithm as #crate_path::__private::SequenceColumnExt<#fty>>::IS_ZERO_WIRE_WIDTH
+			}
+		})
+		.collect();
+	let col_min_bytes_checks: Vec<_> = fields
+		.named
+		.iter()
+		.enumerate()
+		.filter(|(i, _)| active_flags[*i])
+		.map(|(_, field)| {
+			let fty = &field.ty;
+			quote! {
+				__bin_min = __bin_min
+					.checked_add(
+						<<#fty as #crate_path::BinSerialize>::SequenceAlgorithm as #crate_path::__private::SequenceColumnExt<#fty>>::min_column_bytes(count)
+							.ok_or(#crate_path::BinError::LengthOverflow(count as u64))?,
+					)
+					.ok_or(#crate_path::BinError::LengthOverflow(count as u64))?;
+			}
+		})
+		.collect();
+
+	let mut seen_methods: std::collections::BTreeMap<
+		String,
+		(proc_macro2::Span, String),
+	> = std::collections::BTreeMap::new();
 	let mut accessors = Vec::new();
 	for (index, field) in fields.named.iter().enumerate() {
-		if !active_flags[index] {
+		if !active_flags[index] || field_options[index].no_accessor {
 			continue;
 		}
 		let vis = effective_accessor_vis(&input.vis, &field.vis);
 		let name = field.ident.as_ref().expect("named field");
 		let raw_name = name.to_string();
-		let clean_name = raw_name.strip_prefix("r#").unwrap_or(&raw_name);
-		let method = format_ident!("deserialize_{clean_name}", span = name.span());
+		let clean_field_name = raw_name.strip_prefix("r#").unwrap_or(&raw_name);
+		let (accessor_suffix, accessor_span) =
+			if let Some(ref custom) = field_options[index].accessor {
+				let s = custom.to_string();
+				let stripped = s.strip_prefix("r#").unwrap_or(&s).to_owned();
+				(stripped, custom.span())
+			} else {
+				(clean_field_name.to_owned(), name.span())
+			};
+		let method =
+			format_ident!("deserialize_{accessor_suffix}", span = accessor_span);
+		let mut check_collision = |method_name: String,
+		                           span: proc_macro2::Span|
+		 -> syn::Result<()> {
+			if let Some((first_span, first_field)) = seen_methods.get(&method_name) {
+				let mut err = syn::Error::new(
+					span,
+					format!(
+						"generated accessor `{method_name}` for field `{clean_field_name}` collides with generated accessor for field `{first_field}`; use #[bin_serialize(accessor = \"...\")] or #[bin_serialize(no_accessor)] to resolve"
+					),
+				);
+				err.combine(syn::Error::new(
+					*first_span,
+					format!(
+						"first `{method_name}` accessor generated here for field `{first_field}`"
+					),
+				));
+				return Err(err);
+			}
+			seen_methods.insert(method_name, (span, clean_field_name.to_owned()));
+			Ok(())
+		};
+		check_collision(method.to_string(), accessor_span)?;
 		let ty = &field.ty;
 
 		if options.fixed {
@@ -3159,8 +3247,11 @@ pub(crate) fn expand_field_accessors_impl(
 						}
 					}
 				});
-			let col_method =
-				format_ident!("deserialize_column_{clean_name}", span = name.span());
+			let col_method = format_ident!(
+				"deserialize_column_{accessor_suffix}",
+				span = accessor_span
+			);
+			check_collision(col_method.to_string(), accessor_span)?;
 			let col_fixed_preceding = fields
 				.named
 				.iter()
@@ -3247,6 +3338,26 @@ pub(crate) fn expand_field_accessors_impl(
 					if count == 0 {
 						return ::std::result::Result::Ok(::std::vec::Vec::new());
 					}
+					if const { true #(&& #col_is_zero_wire_width_terms)* } {
+						#crate_path::__private::ensure_collection_len::<Self>(
+							count,
+							0,
+							::std::option::Option::Some(0),
+							0,
+						)?;
+					} else {
+						let mut __bin_min = 0usize;
+						#(#col_min_bytes_checks)*
+						let __bin_rem = bytes.len().saturating_sub(prefix_len);
+						if __bin_min > __bin_rem {
+							return ::std::result::Result::Err(
+								#crate_path::BinError::UnexpectedEof {
+									needed: __bin_min,
+									remaining: __bin_rem,
+								},
+							);
+						}
+					}
 					let mut cursor = prefix_len;
 					if #target_fixed {
 						#(#col_fixed_preceding)*
@@ -3263,6 +3374,10 @@ pub(crate) fn expand_field_accessors_impl(
 				}
 			});
 		}
+	}
+
+	if accessors.is_empty() {
+		return Ok(quote! {});
 	}
 
 	let accessor_generics = if options.fixed && options.custom_bounds.is_none() {

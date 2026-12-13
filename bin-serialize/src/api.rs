@@ -207,9 +207,13 @@ pub(crate) fn sequence_value_offset<T: BinSerialize>(
 		Ok(offset)
 	} else {
 		let mut offset = values_offset;
-		for _ in 0..index {
+		let max_zero = crate::format::max_zero_width_len::<T::DeserTarget>(0);
+		for i in 0..index {
 			let next = advance_by_value::<T>(bytes, offset)?;
 			if next == offset {
+				if (index - i) > max_zero {
+					return Err(crate::format::zero_width_len_exceeded());
+				}
 				break;
 			}
 			offset = next;
@@ -379,6 +383,7 @@ pub trait SequenceColumnExt<T: BinSerialize>: sealed::Sealed {
 	const SUPPORTS_DIRECT_ENCODE: bool = false;
 	const DIRECT_NEEDS_MEASURE: bool = false;
 	const DIRECT_BYTE_ALIGNED: bool = false;
+	const IS_ZERO_WIRE_WIDTH: bool = false;
 
 	fn open_cursor<'a>(
 		reader: &mut BinReader<'a>,
@@ -403,8 +408,28 @@ pub trait SequenceColumnExt<T: BinSerialize>: sealed::Sealed {
 		I: Iterator<Item = &'a T> + Clone,
 	{
 		let _ = count;
-		for value in values {
-			value.serialize(buffer)?;
+		if const { T::FIXED_WIDTH.is_none() } {
+			let start = buffer.len();
+			let max_zero = crate::format::max_zero_width_len::<T::DeserTarget>(0);
+			let mut zero_items = 0usize;
+			for value in values {
+				let before = buffer.len();
+				if let Err(err) = value.serialize(buffer) {
+					buffer.truncate(start);
+					return Err(err);
+				}
+				if buffer.len() == before {
+					zero_items += 1;
+					if zero_items > max_zero {
+						buffer.truncate(start);
+						return Err(crate::format::zero_width_len_exceeded());
+					}
+				}
+			}
+		} else {
+			for value in values {
+				value.serialize(buffer)?;
+			}
 		}
 		Ok(())
 	}
@@ -416,11 +441,28 @@ pub trait SequenceColumnExt<T: BinSerialize>: sealed::Sealed {
 	{
 		let _ = count;
 		let mut total = 0usize;
-		for value in values {
-			let len = value.serialized_len()?;
-			total = total
-				.checked_add(len)
-				.ok_or(BinError::LengthOverflow(len as u64))?;
+		if const { T::FIXED_WIDTH.is_none() } {
+			let max_zero = crate::format::max_zero_width_len::<T::DeserTarget>(0);
+			let mut zero_items = 0usize;
+			for value in values {
+				let len = value.serialized_len()?;
+				if len == 0 {
+					zero_items += 1;
+					if zero_items > max_zero {
+						return Err(crate::format::zero_width_len_exceeded());
+					}
+				}
+				total = total
+					.checked_add(len)
+					.ok_or(BinError::LengthOverflow(len as u64))?;
+			}
+		} else {
+			for value in values {
+				let len = value.serialized_len()?;
+				total = total
+					.checked_add(len)
+					.ok_or(BinError::LengthOverflow(len as u64))?;
+			}
 		}
 		Ok(total)
 	}
@@ -454,6 +496,49 @@ pub trait SequenceColumnExt<T: BinSerialize>: sealed::Sealed {
 		index: usize,
 	) -> BinResult<T::DeserTarget> {
 		deserialize_column_element_scanning::<T>(bytes, offset, count, index)
+	}
+
+	fn deserialize_column_range(
+		bytes: &[u8],
+		offset: usize,
+		count: usize,
+		start: usize,
+		len: usize,
+	) -> BinResult<Vec<T::DeserTarget>> {
+		let end = start
+			.checked_add(len)
+			.ok_or(BinError::LengthOverflow(len as u64))?;
+		if end > count {
+			return Err(BinError::IndexOutOfBounds {
+				index: end.saturating_sub(1),
+				len: count,
+			});
+		}
+		ensure_len_at(bytes, offset, 0)?;
+		if len == 0 {
+			return Ok(Vec::new());
+		}
+		let mut reader = BinReader::new(&bytes[offset..]);
+		let mut cursor = Self::open_cursor_par(&mut reader, count)?;
+		if start > 0 {
+			let (_, right) = cursor.split_at(start, count)?;
+			cursor = right;
+		}
+		let remaining_count = count - start;
+		if len < remaining_count {
+			let (left, _) = cursor.split_at(len, remaining_count)?;
+			cursor = left;
+		}
+		cursor.prepare()?;
+		let mut out = Vec::with_capacity(len);
+		for _ in 0..len {
+			let item = cursor.next_item()?;
+			if out.len() == out.capacity() {
+				return Err(BinError::LengthOverflow(len as u64));
+			}
+			out.push(item);
+		}
+		Ok(out)
 	}
 
 	#[inline]
@@ -557,12 +642,18 @@ pub trait BinarySequenceAlgorithm<T: BinSerialize>:
 {
 	#[inline]
 	fn serialize(values: &[T], buffer: &mut Vec<u8>) -> BinResult<()> {
+		if Self::IS_ZERO_WIRE_WIDTH {
+			ensure_collection_len::<T::DeserTarget>(values.len(), 0, Some(0), 0)?;
+		}
 		write_len(buffer, values.len())?;
 		Self::serialize_column(values.iter(), values.len(), buffer)
 	}
 
 	#[inline]
 	fn serialized_len(values: &[T]) -> BinResult<usize> {
+		if Self::IS_ZERO_WIRE_WIDTH {
+			ensure_collection_len::<T::DeserTarget>(values.len(), 0, Some(0), 0)?;
+		}
 		let prefix = serialized_len_prefix(values.len())?;
 		let col_len = Self::column_serialized_len(values.iter(), values.len())?;
 		prefix
@@ -573,6 +664,9 @@ pub trait BinarySequenceAlgorithm<T: BinSerialize>:
 	#[inline]
 	fn serialized_len_at(bytes: &[u8], offset: usize) -> BinResult<usize> {
 		let (count, prefix_len) = read_len_at_with_prefix_len(bytes, offset)?;
+		if Self::IS_ZERO_WIRE_WIDTH {
+			ensure_collection_len::<T::DeserTarget>(count, 0, Some(0), 0)?;
+		}
 		let col_offset = offset
 			.checked_add(prefix_len)
 			.ok_or(BinError::LengthOverflow(prefix_len as u64))?;
@@ -585,12 +679,18 @@ pub trait BinarySequenceAlgorithm<T: BinSerialize>:
 	#[inline]
 	fn deserialize(reader: &mut BinReader<'_>) -> BinResult<Vec<T::DeserTarget>> {
 		let count = read_len(reader)?;
+		if Self::IS_ZERO_WIRE_WIDTH {
+			ensure_collection_len::<T::DeserTarget>(count, 0, Some(0), 0)?;
+		}
 		Self::deserialize_column(reader, count)
 	}
 
 	#[inline]
 	fn deserialize_par(reader: &mut BinReader<'_>) -> BinResult<Vec<T::DeserTarget>> {
 		let count = read_len(reader)?;
+		if Self::IS_ZERO_WIRE_WIDTH {
+			ensure_collection_len::<T::DeserTarget>(count, 0, Some(0), 0)?;
+		}
 		Self::deserialize_column_par(reader, count)
 	}
 
@@ -601,6 +701,9 @@ pub trait BinarySequenceAlgorithm<T: BinSerialize>:
 		index: usize,
 	) -> BinResult<T::DeserTarget> {
 		let (count, prefix_len) = read_len_at_with_prefix_len(bytes, offset)?;
+		if Self::IS_ZERO_WIRE_WIDTH {
+			ensure_collection_len::<T::DeserTarget>(count, 0, Some(0), 0)?;
+		}
 		let col_offset = offset
 			.checked_add(prefix_len)
 			.ok_or(BinError::LengthOverflow(prefix_len as u64))?;
@@ -1096,9 +1199,26 @@ pub(crate) fn column_serialized_len_at_scanning<T: BinSerialize>(
 	if count == 0 {
 		return Ok(0);
 	}
-	let last_offset = sequence_value_offset::<T>(bytes, offset, count - 1)?;
-	let end = advance_by_value::<T>(bytes, last_offset)?;
-	Ok(end - offset)
+	if let Some(width) = T::FIXED_WIDTH {
+		let total = count
+			.checked_mul(width)
+			.ok_or(BinError::LengthOverflow(count as u64))?;
+		ensure_len_at(bytes, offset, total)?;
+		return Ok(total);
+	}
+	let mut cursor = offset;
+	let max_zero = crate::format::max_zero_width_len::<T::DeserTarget>(0);
+	for i in 0..count {
+		let next = advance_by_value::<T>(bytes, cursor)?;
+		if next == cursor {
+			if (count - i) > max_zero {
+				return Err(crate::format::zero_width_len_exceeded());
+			}
+			break;
+		}
+		cursor = next;
+	}
+	Ok(cursor - offset)
 }
 
 fn deserialize_column_scanning_with<T: BinSerialize>(
@@ -1115,8 +1235,23 @@ fn deserialize_column_scanning_with<T: BinSerialize>(
 	let mut items = Vec::with_capacity(crate::format::bounded_capacity_for::<
 		T::DeserTarget,
 	>(count, reader.remaining()));
-	for _ in 0..count {
-		items.push(decode(reader)?);
+	if const { T::FIXED_WIDTH.is_none() } {
+		let max_zero = crate::format::max_zero_width_len::<T::DeserTarget>(0);
+		let mut zero_items = 0usize;
+		for _ in 0..count {
+			let before = reader.position();
+			items.push(decode(reader)?);
+			if reader.position() == before {
+				zero_items += 1;
+				if zero_items > max_zero {
+					return Err(crate::format::zero_width_len_exceeded());
+				}
+			}
+		}
+	} else {
+		for _ in 0..count {
+			items.push(decode(reader)?);
+		}
 	}
 	Ok(items)
 }
@@ -1155,6 +1290,38 @@ pub(crate) fn deserialize_column_element_scanning<T: BinSerialize>(
 	ensure_len_at(bytes, value_offset, 0)?;
 	let mut reader = BinReader::new(&bytes[value_offset..]);
 	T::deserialize(&mut reader)
+}
+
+pub(crate) fn deserialize_column_range_scanning<T: BinSerialize>(
+	bytes: &[u8],
+	offset: usize,
+	count: usize,
+	start: usize,
+	len: usize,
+) -> BinResult<Vec<T::DeserTarget>> {
+	let end = start
+		.checked_add(len)
+		.ok_or(BinError::LengthOverflow(len as u64))?;
+	if end > count {
+		return Err(BinError::IndexOutOfBounds {
+			index: end.saturating_sub(1),
+			len: count,
+		});
+	}
+	ensure_len_at(bytes, offset, 0)?;
+	ensure_collection_len::<T::DeserTarget>(
+		count,
+		bytes.len() - offset,
+		T::FIXED_WIDTH,
+		0,
+	)?;
+	if len == 0 {
+		return Ok(Vec::new());
+	}
+	let start_offset = sequence_value_offset::<T>(bytes, offset, start)?;
+	ensure_len_at(bytes, start_offset, 0)?;
+	let mut reader = BinReader::new(&bytes[start_offset..]);
+	deserialize_column_scanning::<T>(&mut reader, len)
 }
 
 pub(crate) fn split_flat_vec<T>(
@@ -1365,10 +1532,41 @@ impl<T> BinDeserializePromise<T> {
 	}
 
 	/// Blocks until the background task finishes and returns its result.
+	///
+	/// When called from inside a Rayon thread pool, this drives pending pool
+	/// tasks via `rayon::yield_now` instead of blocking the worker thread,
+	/// avoiding deadlocks in single-worker or saturated pools.
 	pub fn wait(self) -> BinResult<T> {
 		let Some(receiver) = self.receiver else {
 			return Err(BinError::PromiseCanceled);
 		};
+		if rayon::current_thread_index().is_some() {
+			let mut idle_spins = 0u32;
+			loop {
+				match receiver.try_recv() {
+					Ok(value) => return value,
+					Err(mpsc::TryRecvError::Disconnected) => {
+						return Err(BinError::PromiseCanceled);
+					}
+					Err(mpsc::TryRecvError::Empty) => match rayon::yield_now() {
+						Some(rayon::Yield::Executed) => {
+							idle_spins = 0;
+						}
+						Some(rayon::Yield::Idle) => {
+							if idle_spins < 16 {
+								idle_spins += 1;
+								std::thread::yield_now();
+							} else {
+								std::thread::sleep(std::time::Duration::from_micros(
+									50,
+								));
+							}
+						}
+						None => break,
+					},
+				}
+			}
+		}
 		match receiver.recv() {
 			Ok(value) => value,
 			Err(_) => Err(BinError::PromiseCanceled),
@@ -1376,7 +1574,12 @@ impl<T> BinDeserializePromise<T> {
 	}
 }
 
-/// Spawns deserialization of `&bytes[range]` onto the global Rayon thread pool.
+/// Spawns deserialization of `&bytes[range]` onto the current Rayon thread pool
+/// (or the global pool when called outside Rayon).
+///
+/// [`BinDeserializePromise::wait`] yields back into the current Rayon pool when
+/// called from a worker thread so spawning and waiting inside a single-worker or
+/// saturated pool does not deadlock.
 ///
 /// Invalid ranges (`range.start > range.end` or `range.end > bytes.len()`) do
 /// not panic; instead, the returned [`BinDeserializePromise`] immediately

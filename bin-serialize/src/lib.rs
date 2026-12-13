@@ -178,7 +178,12 @@
 //!   (stripping any `r#` raw-identifier prefix). Accessor visibility is capped
 //!   to the narrower of the struct and field visibility. Fixed fields are read
 //!   in O(1) without scanning variable fields; variable fields scan only the
-//!   preceding variable fields.
+//!   preceding variable fields. Note that field and column accessors perform
+//!   **partial projection**—they validate only the target field/column and any
+//!   preceding fields needed to locate it, not trailing fields or trailing
+//!   bytes. Use `#[bin_serialize(accessor = "...")]` or
+//!   `#[bin_serialize(no_accessor)]` to resolve colliding generated accessor
+//!   names.
 //!
 //! ## Enums (`#[derive(BinSerialize)]`)
 //!
@@ -193,6 +198,13 @@
 //! - Variant tags start at `0` and increment by `1` from the previous variant,
 //!   honoring explicit `u32` literal discriminants (e.g. `V2 = 10`). Duplicate
 //!   or out-of-range tags are rejected at compile time.
+//! - **Schema evolution hazard for enum sequences**: explicit discriminants
+//!   stabilize *single* enum values. Adding variants
+//!   across `1 -> 2`, `2 -> 3`, `256 -> 257`, or `65_536 -> 65_537` changes the
+//!   tag-column encoding of `Vec<Enum>` (including `Vec<VersionedEnum>`). For
+//!   persistent batches, wrap the **entire batch** in an outer versioned enum
+//!   (e.g. `enum Batch { V1(Vec<RowV1>), V2(Vec<RowV2>) }`) and preserve each
+//!   historical decoder.
 //!
 //! # Derive Attributes & Bounds
 //!
@@ -264,6 +276,10 @@ pub use api::{
 };
 pub use bin_serialize_derive::{BinFormat, BinReflect, BinSerialize, BinVersioned};
 pub use error::{BinError, BinReflectError, BinResult};
+pub use format::{
+	MAX_ZERO_WIDTH_BYTES, MAX_ZERO_WIDTH_ELEMENTS, check_zero_width_collection_len,
+	max_zero_width_collection_len,
+};
 pub use reader::BinReader;
 
 #[doc(hidden)]
@@ -275,7 +291,8 @@ pub mod __private {
 		append_reserved_vec, assert_send, decode_column_cursor_par,
 	};
 	pub use crate::format::{
-		ensure_len_at, read_len_at_with_prefix_len, serialized_len_prefix, write_len,
+		ensure_collection_len, ensure_len_at, read_len_at_with_prefix_len,
+		serialized_len_prefix, write_len,
 	};
 
 	pub mod par {

@@ -3,8 +3,10 @@ use crate::reader::BinReader;
 
 pub(crate) const MAX_QUIC_LEN: u64 = 0x3fff_ffff_ffff_ffff;
 const MAX_PREALLOC_BYTES: usize = 1024 * 1024;
-const MAX_ZERO_WIDTH_ELEMENTS: usize = 1024 * 1024;
-const MAX_ZERO_WIDTH_BYTES: usize = 16 * 1024 * 1024;
+/// Default maximum element count for zero-wire-width collections (such as `Vec<()>`).
+pub const MAX_ZERO_WIDTH_ELEMENTS: usize = 1024 * 1024;
+/// Default maximum decoded memory budget (in bytes) for zero-wire-width collections.
+pub const MAX_ZERO_WIDTH_BYTES: usize = 16 * 1024 * 1024;
 
 #[inline]
 pub(crate) fn bounded_capacity_for<T>(len: usize, remaining_bytes: usize) -> usize {
@@ -32,9 +34,24 @@ pub(crate) const fn max_zero_width_len<T>(extra_bytes_per_elem: usize) -> usize 
 	}
 }
 
+/// Returns the maximum element count accepted by default when encoding or
+/// decoding a zero-wire-width `Vec<T>` (capped by [`MAX_ZERO_WIDTH_ELEMENTS`]
+/// and [`MAX_ZERO_WIDTH_BYTES`]).
+#[inline]
+pub const fn max_zero_width_collection_len<T>() -> usize {
+	max_zero_width_len::<T>(0)
+}
+
+/// Checks whether a zero-wire-width collection of `len` elements of `T` fits
+/// within [`max_zero_width_collection_len`].
+#[inline]
+pub fn check_zero_width_collection_len<T>(len: usize) -> BinResult<()> {
+	ensure_collection_len::<T>(len, 0, Some(0), 0)
+}
+
 #[cold]
 #[inline(never)]
-fn zero_width_len_exceeded() -> BinError {
+pub(crate) fn zero_width_len_exceeded() -> BinError {
 	BinError::InvalidValue {
 		type_name: "collection",
 		detail: "zero-width collection length exceeds limit",
@@ -43,6 +60,10 @@ fn zero_width_len_exceeded() -> BinError {
 
 /// Validates a collection element count against remaining input bytes and the
 /// zero-wire-width allocation/iteration cap without adding per-element work.
+///
+/// For unknown-width types (`fixed_width == None`), per-element decoding and
+/// scanning loops track actual zero-byte elements against `max_zero_width_len`
+/// so validity never depends on unrelated trailing bytes.
 #[inline]
 pub fn ensure_collection_len<T>(
 	len: usize,
@@ -64,12 +85,7 @@ pub fn ensure_collection_len<T>(
 				return Err(unexpected_eof_at(needed, remaining_bytes));
 			}
 		}
-		None => {
-			let max_zero = max_zero_width_len::<T>(extra_bytes_per_elem);
-			if len > remaining_bytes.saturating_add(max_zero) {
-				return Err(zero_width_len_exceeded());
-			}
-		}
+		None => {}
 	}
 	Ok(())
 }

@@ -48,6 +48,7 @@ where
 	T: BinSerialize,
 {
 	type Cursor<'a> = VecDequeCursor<T::DeserTarget>;
+	const IS_ZERO_WIRE_WIDTH: bool = matches!(T::FIXED_WIDTH, Some(0));
 
 	#[inline]
 	fn open_cursor<'a>(
@@ -76,6 +77,18 @@ where
 	) -> BinResult<Vec<T::DeserTarget>> {
 		crate::api::deserialize_column_scanning_par::<T>(reader, count)
 	}
+
+	fn deserialize_column_range(
+		bytes: &[u8],
+		offset: usize,
+		count: usize,
+		start: usize,
+		len: usize,
+	) -> BinResult<Vec<T::DeserTarget>> {
+		crate::api::deserialize_column_range_scanning::<T>(
+			bytes, offset, count, start, len,
+		)
+	}
 }
 
 impl<T> SequenceInternalExt<T> for ScanningSequenceAlgorithm
@@ -90,6 +103,10 @@ where
 	T: BinSerialize,
 {
 	fn serialize(values: &[T], buffer: &mut Vec<u8>) -> BinResult<()> {
+		if <Self as SequenceColumnExt<T>>::IS_ZERO_WIRE_WIDTH {
+			ensure_collection_len::<T::DeserTarget>(values.len(), 0, Some(0), 0)?;
+		}
+		let start = buffer.len();
 		let prefix = serialized_len_prefix(values.len())?;
 		let payload_estimate = if let Some(width) = T::FIXED_WIDTH {
 			values.len().saturating_mul(width)
@@ -107,9 +124,13 @@ where
 				count += 1;
 				index += step;
 			}
-			let avg = sampled_bytes / count.max(1);
-			let with_headroom = avg.saturating_add(avg / 8).max(1);
-			values.len().saturating_mul(with_headroom)
+			if sampled_bytes == 0 {
+				0
+			} else {
+				let avg = sampled_bytes / count.max(1);
+				let with_headroom = avg.saturating_add(avg / 8).max(1);
+				values.len().saturating_mul(with_headroom)
+			}
 		} else {
 			values.len().saturating_mul(
 				const {
@@ -121,10 +142,15 @@ where
 		buffer.reserve(prefix.saturating_add(payload_estimate));
 		write_len(buffer, values.len())?;
 
-		for value in values {
-			value.serialize(buffer)?;
+		let res = <Self as SequenceColumnExt<T>>::serialize_column(
+			values.iter(),
+			values.len(),
+			buffer,
+		);
+		if res.is_err() {
+			buffer.truncate(start);
 		}
-		Ok(())
+		res
 	}
 }
 
@@ -191,7 +217,6 @@ fn deserialize_fixed_column_with<T: BinSerialize>(
 		.ok_or(BinError::LengthOverflow(count as u64))?;
 	let bytes = reader.read_exact(payload_len)?;
 	if width == 0 {
-		ensure_collection_len::<T::DeserTarget>(count, 0, Some(0), 0)?;
 		let mut items =
 			Vec::with_capacity(bounded_capacity_for::<T::DeserTarget>(count, 0));
 		for _ in 0..count {
@@ -292,6 +317,7 @@ where
 	const SUPPORTS_DIRECT_ENCODE: bool = true;
 	const DIRECT_NEEDS_MEASURE: bool = false;
 	const DIRECT_BYTE_ALIGNED: bool = true;
+	const IS_ZERO_WIRE_WIDTH: bool = matches!(T::FIXED_WIDTH, Some(0));
 
 	#[inline]
 	fn open_cursor<'a>(
@@ -303,9 +329,6 @@ where
 			.checked_mul(width)
 			.ok_or(BinError::LengthOverflow(count as u64))?;
 		let bytes = reader.read_exact(payload_len)?;
-		if width == 0 {
-			ensure_collection_len::<T::DeserTarget>(count, 0, Some(0), 0)?;
-		}
 		Ok(FixedCursor {
 			bytes,
 			use_par: false,
@@ -419,12 +442,6 @@ where
 	) -> BinResult<usize> {
 		let width = require_fixed_width::<T>();
 		ensure_len_at(bytes, offset, 0)?;
-		ensure_collection_len::<T::DeserTarget>(
-			count,
-			bytes.len() - offset,
-			Some(width),
-			0,
-		)?;
 		let payload_len = count
 			.checked_mul(width)
 			.ok_or(BinError::LengthOverflow(count as u64))?;
@@ -461,12 +478,10 @@ where
 			return Err(BinError::IndexOutOfBounds { index, len: count });
 		}
 		ensure_len_at(bytes, offset, 0)?;
-		ensure_collection_len::<T::DeserTarget>(
-			count,
-			bytes.len() - offset,
-			Some(width),
-			0,
-		)?;
+		let payload_len = count
+			.checked_mul(width)
+			.ok_or(BinError::LengthOverflow(count as u64))?;
+		ensure_len_at(bytes, offset, payload_len)?;
 		let distance = index
 			.checked_mul(width)
 			.ok_or(BinError::LengthOverflow(index as u64))?;
@@ -529,6 +544,9 @@ where
 	T: BinSerialize,
 {
 	fn serialize(values: &[T], buffer: &mut Vec<u8>) -> BinResult<()> {
+		if require_fixed_width::<T>() == 0 {
+			ensure_collection_len::<T::DeserTarget>(values.len(), 0, Some(0), 0)?;
+		}
 		let total_len = Self::serialized_len(values)?;
 		buffer.reserve(total_len);
 		write_len(buffer, values.len())?;
@@ -537,6 +555,20 @@ where
 			values.len(),
 			buffer,
 		)
+	}
+
+	fn serialized_len(values: &[T]) -> BinResult<usize> {
+		if require_fixed_width::<T>() == 0 {
+			ensure_collection_len::<T::DeserTarget>(values.len(), 0, Some(0), 0)?;
+		}
+		let prefix = serialized_len_prefix(values.len())?;
+		let col_len = <Self as SequenceColumnExt<T>>::column_serialized_len(
+			values.iter(),
+			values.len(),
+		)?;
+		prefix
+			.checked_add(col_len)
+			.ok_or(BinError::LengthOverflow(col_len as u64))
 	}
 }
 
@@ -662,6 +694,7 @@ impl<T: LePrimitive> SequenceColumnExt<T> for PrimitiveSequenceAlgorithm {
 	const SUPPORTS_DIRECT_ENCODE: bool = true;
 	const DIRECT_NEEDS_MEASURE: bool = false;
 	const DIRECT_BYTE_ALIGNED: bool = true;
+	const IS_ZERO_WIRE_WIDTH: bool = matches!(T::FIXED_WIDTH, Some(0));
 
 	#[inline]
 	fn open_cursor<'a>(
@@ -2502,7 +2535,8 @@ where
 	type Cursor<'a> =
 		OptionCursor<'a, <T::SequenceAlgorithm as SequenceColumnExt<T>>::Cursor<'a>>;
 	const SUPPORTS_DIRECT_ENCODE: bool =
-		<T::SequenceAlgorithm as SequenceColumnExt<T>>::DIRECT_BYTE_ALIGNED
+		<T::SequenceAlgorithm as SequenceColumnExt<T>>::SUPPORTS_DIRECT_ENCODE
+			&& <T::SequenceAlgorithm as SequenceColumnExt<T>>::DIRECT_BYTE_ALIGNED
 			&& !<T::SequenceAlgorithm as SequenceInternalExt<T>>::DIRECT_IS_OPTION
 			&& <T::SequenceAlgorithm as SequenceInternalExt<T>>::DIRECT_SLOTS <= 2;
 	const DIRECT_NEEDS_MEASURE: bool = true;
@@ -3701,6 +3735,14 @@ impl<C: ColumnCursor> ColumnCursor for VecCursor<'_, C> {
 	}
 }
 
+#[inline]
+fn ensure_vec_inner_zero_width<T: BinSerialize>(total_elems: usize) -> BinResult<()> {
+	if <T::SequenceAlgorithm as SequenceColumnExt<T>>::IS_ZERO_WIRE_WIDTH {
+		ensure_collection_len::<T::DeserTarget>(total_elems, 0, Some(0), 0)?;
+	}
+	Ok(())
+}
+
 #[allow(private_interfaces)]
 impl<T> SequenceColumnExt<Vec<T>> for ColumnarVecAlgorithm
 where
@@ -3709,10 +3751,12 @@ where
 	type Cursor<'a> =
 		VecCursor<'a, <T::SequenceAlgorithm as SequenceColumnExt<T>>::Cursor<'a>>;
 	const SUPPORTS_DIRECT_ENCODE: bool =
-		<T::SequenceAlgorithm as SequenceColumnExt<T>>::DIRECT_BYTE_ALIGNED
+		<T::SequenceAlgorithm as SequenceColumnExt<T>>::SUPPORTS_DIRECT_ENCODE
+			&& <T::SequenceAlgorithm as SequenceColumnExt<T>>::DIRECT_BYTE_ALIGNED
 			&& <T::SequenceAlgorithm as SequenceInternalExt<T>>::DIRECT_SLOTS == 1;
 	const DIRECT_NEEDS_MEASURE: bool = true;
-	const DIRECT_BYTE_ALIGNED: bool = true;
+	const DIRECT_BYTE_ALIGNED: bool =
+		<Self as SequenceColumnExt<Vec<T>>>::SUPPORTS_DIRECT_ENCODE;
 
 	#[inline]
 	fn open_cursor<'a>(
@@ -3729,6 +3773,7 @@ where
 		}
 		let (lengths_bytes, total_elems) = scan_vec_lengths(reader, count)?;
 		let inner = if total_elems > 0 {
+			ensure_vec_inner_zero_width::<T>(total_elems)?;
 			Some(Box::new(
 				<T::SequenceAlgorithm as SequenceColumnExt<T>>::open_cursor(
 					reader,
@@ -3761,6 +3806,7 @@ where
 		}
 		let (lengths_bytes, total_elems) = scan_vec_lengths(reader, count)?;
 		let inner = if total_elems > 0 {
+			ensure_vec_inner_zero_width::<T>(total_elems)?;
 			Some(Box::new(
 				<T::SequenceAlgorithm as SequenceColumnExt<T>>::open_cursor_par(
 					reader,
@@ -3804,6 +3850,7 @@ where
 		count: usize,
 		measure: &DirectColumnMeasure,
 	) -> BinResult<usize> {
+		ensure_vec_inner_zero_width::<T>(measure.total_bytes_or_elems)?;
 		let prefixes_len = count
 			.checked_add(measure.extra_prefix_bytes)
 			.ok_or(BinError::LengthOverflow(count as u64))?;
@@ -3903,6 +3950,15 @@ where
 		if count == 0 {
 			return Ok(());
 		}
+		if <T::SequenceAlgorithm as SequenceColumnExt<T>>::IS_ZERO_WIRE_WIDTH {
+			let mut total = 0usize;
+			for v in values.clone() {
+				total = total
+					.checked_add(v.len())
+					.ok_or(BinError::LengthOverflow(v.len() as u64))?;
+			}
+			ensure_vec_inner_zero_width::<T>(total)?;
+		}
 		let total_elems =
 			write_quic_lengths(values.clone().map(Vec::len), count, buffer)?;
 		if total_elems > 0 {
@@ -3925,6 +3981,7 @@ where
 		}
 		let (prefixes_len, total_elems) =
 			sum_quic_lengths(values.clone().map(Vec::len))?;
+		ensure_vec_inner_zero_width::<T>(total_elems)?;
 		let payload_len = if total_elems > 0 {
 			<T::SequenceAlgorithm as SequenceInternalExt<T>>::column_serialized_len_flattened_slices(
 				values.map(Vec::as_slice),
@@ -3949,6 +4006,7 @@ where
 		}
 		let (payload_offset, total_elems, _) =
 			scan_vec_lengths_at(bytes, offset, count, None)?;
+		ensure_vec_inner_zero_width::<T>(total_elems)?;
 		let payload_len = if total_elems > 0 {
 			<T::SequenceAlgorithm as SequenceColumnExt<T>>::column_serialized_len_at(
 				bytes,
@@ -4023,20 +4081,17 @@ where
 		let (elem_start, elem_len) =
 			target.ok_or(BinError::IndexOutOfBounds { index, len: count })?;
 		if elem_len == 0 {
+			ensure_vec_inner_zero_width::<T>(total_elems)?;
 			return Ok(Vec::new());
 		}
-		let mut out = Vec::with_capacity(elem_len);
-		for i in elem_start..elem_start + elem_len {
-			out.push(
-				<T::SequenceAlgorithm as SequenceColumnExt<T>>::deserialize_column_element(
-					bytes,
-					payload_offset,
-					total_elems,
-					i,
-				)?,
-			);
-		}
-		Ok(out)
+		ensure_vec_inner_zero_width::<T>(total_elems)?;
+		<T::SequenceAlgorithm as SequenceColumnExt<T>>::deserialize_column_range(
+			bytes,
+			payload_offset,
+			total_elems,
+			elem_start,
+			elem_len,
+		)
 	}
 }
 
@@ -4052,6 +4107,7 @@ fn deserialize_vec_column_with<T: BinSerialize>(
 	if total_elems == 0 {
 		return Ok((0..count).map(|_| Vec::new()).collect());
 	}
+	ensure_vec_inner_zero_width::<T>(total_elems)?;
 	if use_par {
 		<T::SequenceAlgorithm as SequenceInternalExt<T>>::deserialize_flattened_slices_par(
 			reader,
@@ -4088,6 +4144,17 @@ where
 		if total_elems == 0 {
 			return Ok(());
 		}
+		if <T::SequenceAlgorithm as SequenceColumnExt<T>>::IS_ZERO_WIRE_WIDTH {
+			let mut total = 0usize;
+			for slice in slices.clone() {
+				for v in slice {
+					total = total
+						.checked_add(v.len())
+						.ok_or(BinError::LengthOverflow(v.len() as u64))?;
+				}
+			}
+			ensure_vec_inner_zero_width::<T>(total)?;
+		}
 		let inner_total = write_quic_lengths(
 			slices.clone().flat_map(|s| s.iter().map(Vec::len)),
 			total_elems,
@@ -4116,6 +4183,7 @@ where
 		}
 		let (prefixes_len, inner_total) =
 			sum_quic_lengths(slices.clone().flat_map(|s| s.iter().map(Vec::len)))?;
+		ensure_vec_inner_zero_width::<T>(inner_total)?;
 		let payload_len = if inner_total > 0 {
 			<T::SequenceAlgorithm as SequenceInternalExt<T>>::column_serialized_len_flattened_slices(
 				slices.flat_map(|slice| slice.iter().map(Vec::as_slice)),
@@ -4135,6 +4203,7 @@ where
 	T: BinSerialize,
 {
 	fn serialize(values: &[Vec<T>], buffer: &mut Vec<u8>) -> BinResult<()> {
+		let start = buffer.len();
 		let prefix = serialized_len_prefix(values.len())?;
 		let min_needed = prefix.saturating_add(values.len());
 		if buffer.capacity() - buffer.len() < min_needed {
@@ -4145,11 +4214,15 @@ where
 			buffer.reserve(prefix.saturating_add(hint));
 		}
 		write_len(buffer, values.len())?;
-		<Self as SequenceColumnExt<Vec<T>>>::serialize_column(
+		let res = <Self as SequenceColumnExt<Vec<T>>>::serialize_column(
 			values.iter(),
 			values.len(),
 			buffer,
-		)
+		);
+		if res.is_err() {
+			buffer.truncate(start);
+		}
+		res
 	}
 }
 
@@ -4160,16 +4233,23 @@ pub struct ColumnarSequenceAlgorithm;
 impl sealed::Sealed for ColumnarSequenceAlgorithm {}
 
 #[inline(always)]
-fn ensure_columnar_len<T: ColumnarSequence>(
+fn ensure_columnar_min_bytes<T: ColumnarSequence>(
 	count: usize,
 	remaining: usize,
 ) -> BinResult<()> {
-	let fixed_width = if T::HAS_ZERO_WIRE_WIDTH {
-		Some(0)
-	} else {
-		None
-	};
-	ensure_collection_len::<T::DeserTarget>(count, remaining, fixed_width, 0)
+	if count == 0 || T::HAS_ZERO_WIRE_WIDTH {
+		return Ok(());
+	}
+	match T::min_column_bytes(count) {
+		None => Err(BinError::LengthOverflow(count as u64)),
+		Some(0) => Ok(()),
+		Some(needed) => {
+			if needed > remaining {
+				return Err(BinError::UnexpectedEof { needed, remaining });
+			}
+			Ok(())
+		}
+	}
 }
 
 impl<T> SequenceColumnExt<T> for ColumnarSequenceAlgorithm
@@ -4177,6 +4257,7 @@ where
 	T: ColumnarSequence,
 {
 	type Cursor<'a> = VecDequeCursor<T::DeserTarget>;
+	const IS_ZERO_WIRE_WIDTH: bool = T::HAS_ZERO_WIRE_WIDTH;
 
 	#[inline]
 	fn open_cursor<'a>(
@@ -4235,7 +4316,7 @@ where
 		count: usize,
 	) -> BinResult<usize> {
 		ensure_len_at(bytes, offset, 0)?;
-		ensure_columnar_len::<T>(count, bytes.len() - offset)?;
+		ensure_columnar_min_bytes::<T>(count, bytes.len() - offset)?;
 		if count == 0 {
 			return Ok(0);
 		}
@@ -4247,7 +4328,7 @@ where
 		reader: &mut BinReader<'_>,
 		count: usize,
 	) -> BinResult<Vec<T::DeserTarget>> {
-		ensure_columnar_len::<T>(count, reader.remaining())?;
+		ensure_columnar_min_bytes::<T>(count, reader.remaining())?;
 		if count == 0 {
 			return Ok(Vec::new());
 		}
@@ -4259,7 +4340,7 @@ where
 		reader: &mut BinReader<'_>,
 		count: usize,
 	) -> BinResult<Vec<T::DeserTarget>> {
-		ensure_columnar_len::<T>(count, reader.remaining())?;
+		ensure_columnar_min_bytes::<T>(count, reader.remaining())?;
 		if count == 0 {
 			return Ok(Vec::new());
 		}
@@ -4291,7 +4372,7 @@ where
 			return Err(BinError::IndexOutOfBounds { index, len: count });
 		}
 		ensure_len_at(bytes, offset, 0)?;
-		ensure_columnar_len::<T>(count, bytes.len() - offset)?;
+		ensure_columnar_min_bytes::<T>(count, bytes.len() - offset)?;
 		T::deserialize_column_element(bytes, offset, count, index)
 	}
 }
@@ -4326,11 +4407,17 @@ where
 {
 	#[inline]
 	fn serialize(values: &[T], buffer: &mut Vec<u8>) -> BinResult<()> {
+		if T::HAS_ZERO_WIRE_WIDTH {
+			ensure_collection_len::<T::DeserTarget>(values.len(), 0, Some(0), 0)?;
+		}
 		T::serialize_slice_with_len(values, buffer)
 	}
 
 	#[inline]
 	fn serialized_len(values: &[T]) -> BinResult<usize> {
+		if T::HAS_ZERO_WIRE_WIDTH {
+			ensure_collection_len::<T::DeserTarget>(values.len(), 0, Some(0), 0)?;
+		}
 		let col_len = if values.is_empty() {
 			0
 		} else {
@@ -4652,6 +4739,7 @@ where
 	const SUPPORTS_DIRECT_ENCODE: bool = true;
 	const DIRECT_NEEDS_MEASURE: bool = false;
 	const DIRECT_BYTE_ALIGNED: bool = T::VARIANT_COUNT != 2;
+	const IS_ZERO_WIRE_WIDTH: bool = T::VARIANT_COUNT == 1;
 
 	#[inline]
 	fn open_cursor<'a>(
@@ -4659,10 +4747,7 @@ where
 		count: usize,
 	) -> BinResult<Self::Cursor<'a>> {
 		let bytes = match const { unit_enum_variant_count::<T>() } {
-			1 => {
-				ensure_collection_len::<T>(count, 0, Some(0), 0)?;
-				&[]
-			}
+			1 => &[],
 			2 => reader.read_exact(count.div_ceil(8))?,
 			3..=256 => {
 				let b = reader.read_exact(count)?;
@@ -4824,10 +4909,7 @@ where
 			return Ok(0);
 		}
 		match unit_enum_variant_count::<T>() {
-			1 => {
-				ensure_collection_len::<T>(count, bytes.len() - offset, Some(0), 0)?;
-				Ok(0)
-			}
+			1 => Ok(0),
 			2 => {
 				let byte_len = count.div_ceil(8);
 				ensure_len_at(bytes, offset, byte_len)?;
@@ -4847,10 +4929,7 @@ where
 			return Ok(Vec::new());
 		}
 		match unit_enum_variant_count::<T>() {
-			1 => {
-				ensure_collection_len::<T>(count, reader.remaining(), Some(0), 0)?;
-				Ok((0..count).map(|_| T::from_dense_tag_or_first(0)).collect())
-			}
+			1 => Ok((0..count).map(|_| T::from_dense_tag_or_first(0)).collect()),
 			2 => {
 				let bytes = reader.read_exact(count.div_ceil(8))?;
 				let mut out = Vec::with_capacity(count);
@@ -4877,7 +4956,6 @@ where
 		let tag = match unit_enum_variant_count::<T>() {
 			1 => {
 				ensure_len_at(bytes, offset, 0)?;
-				ensure_collection_len::<T>(count, bytes.len() - offset, Some(0), 0)?;
 				0u32
 			}
 			2 => {

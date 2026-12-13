@@ -57,7 +57,7 @@ fn rejects_invalid_field_serialize_attributes() {
 				x: u32,
 			}
 		},
-		"expected #[bin_serialize(skip)]",
+		"expected #[bin_serialize(skip | no_accessor | accessor = \"...\")]",
 	);
 	assert_serialize_err(
 		parse_quote! {
@@ -66,7 +66,7 @@ fn rejects_invalid_field_serialize_attributes() {
 				x: u32,
 			}
 		},
-		"expected #[bin_serialize(skip)]",
+		"expected #[bin_serialize(skip | no_accessor | accessor = \"...\")]",
 	);
 	assert_serialize_err(
 		parse_quote! {
@@ -632,5 +632,88 @@ fn custom_empty_bound_suppresses_auto_bounds() {
 			.expect("reflect bounds")
 			.where_clause
 			.is_none()
+	);
+}
+
+#[test]
+fn detects_accessor_name_collisions_and_supports_rename_or_suppress() {
+	let colliding: DeriveInput = parse_quote! {
+		struct Record {
+			x: u8,
+			column_x: u32,
+		}
+	};
+	let err = expand_bin_serialize(&colliding)
+		.expect_err("expected accessor collision error");
+	let messages: Vec<String> = err.into_iter().map(|e| e.to_string()).collect();
+	assert_eq!(
+		messages.len(),
+		2,
+		"expected diagnostic pointing to both fields"
+	);
+	assert!(messages[0].contains("deserialize_column_x"));
+	assert!(messages[0].contains("column_x"));
+	assert!(messages[0].contains("`x`"));
+	assert!(messages[1].contains("deserialize_column_x"));
+	assert!(messages[1].contains("`x`"));
+
+	let renamed: DeriveInput = parse_quote! {
+		struct RecordRenamed {
+			x: u8,
+			#[bin_serialize(accessor = "col_x_field")]
+			column_x: u32,
+		}
+	};
+	let tokens = expand_bin_serialize(&renamed)
+		.expect("renamed accessor should expand")
+		.to_string();
+	assert!(tokens.contains("fn deserialize_col_x_field"));
+	assert!(tokens.contains("fn deserialize_column_col_x_field"));
+
+	let suppressed: DeriveInput = parse_quote! {
+		struct RecordSuppressed {
+			x: u8,
+			#[bin_serialize(no_accessor)]
+			column_x: u32,
+		}
+	};
+	let tokens = expand_bin_serialize(&suppressed)
+		.expect("suppressed accessor should expand")
+		.to_string();
+	assert!(tokens.contains("fn deserialize_x"));
+	assert!(tokens.contains("fn deserialize_column_x"));
+	assert!(!tokens.contains("fn deserialize_column_column_x"));
+
+	let all_suppressed: DeriveInput = parse_quote! {
+		struct NoAccessors {
+			#[bin_serialize(no_accessor)]
+			x: u8,
+		}
+	};
+	let opts = serialize_type_options(&all_suppressed).expect("options");
+	let acc =
+		expand_field_accessors_impl(&all_suppressed, &opts, false).expect("expand");
+	assert!(
+		acc.is_empty(),
+		"all-suppressed struct should omit empty impl"
+	);
+
+	assert_serialize_err(
+		parse_quote! {
+			struct Conflict {
+				#[bin_serialize(no_accessor, accessor = "alt")]
+				x: u8,
+			}
+		},
+		"cannot both be specified",
+	);
+	assert_serialize_err(
+		parse_quote! {
+			struct BadIdent {
+				#[bin_serialize(accessor = "not an ident")]
+				x: u8,
+			}
+		},
+		"expected valid Rust identifier",
 	);
 }

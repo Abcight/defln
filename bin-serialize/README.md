@@ -9,19 +9,35 @@ and parallel deserialization.
 
 ## Features
 
-- **Deterministic, compact wire format** — little-endian primitives, canonical
-  QUIC varint length prefixes (RFC 9000 §16), bit-packed `[bool; N]` arrays,
-  and columnar encoding for `Vec<String>` / `[String]`.
-- **Direct field accessors** — generates `Type::deserialize_<field>(&bytes)`
-  accessors that read fixed fields in O(1) without decoding the rest of the
-  payload.
+- **Compact wire format (deterministic for ordered types)** — little-endian
+  primitives, canonical QUIC varint length prefixes (RFC 9000 §16), bit-packed
+  `[bool; N]` arrays, and columnar encoding for `Vec<String>`, `[String]`, and
+  derived struct/enum sequences. Note that `HashMap` / `HashSet` serialize in
+  their hasher's iteration order; use `BTreeMap` / `BTreeSet` when byte-for-byte
+  determinism is required.
+- **Direct field & column projection accessors** — generates
+  `Type::deserialize_<field>(&bytes)` and `Type::deserialize_column_<field>(&bytes)`
+  accessors that read fixed fields/columns directly without decoding unrelated
+  fields. These perform partial projection (validating only the requested
+  field/column and any preceding fields needed to locate it), not full-message
+  validation.
 - **Fixed-width fast paths** — `#[bin_serialize(fixed)]` enforces compile-time
   fixed widths in declaration order.
 - **Opt-in parallel decoding** — `#[bin_serialize(par)]` decodes struct fields
-  in parallel via Rayon.
+  and large columnar batches in parallel via Rayon; `spawn_deserialize_range` /
+  `BinDeserializePromise::wait` are worker-aware and safe to call from inside a
+  Rayon pool.
 - **Reflection & schema migrations** — `#[derive(BinReflect)]` (or
   `#[derive(BinFormat)]` for both) exposes field/variant inspection and
-  serialized field updates.
+  serialized field updates, and `#[derive(BinVersioned)]` chains `From`
+  migrations. For persistent `Vec<T>` batches, wrap the **entire batch** in an
+  outer versioned enum (e.g. `enum Batch { V1(Vec<RowV1>), V2(Vec<RowV2>) }`)
+  because adding variants to an enum changes the dense tag-column layout of
+  `Vec<Enum>`.
+- **100% safe Rust** — `#![forbid(unsafe_code)]` across both crates, with
+  explicit zero-width collection limits (`MAX_ZERO_WIDTH_ELEMENTS`,
+  `MAX_ZERO_WIDTH_BYTES`, `max_zero_width_collection_len`) enforced symmetrically
+  at encode and decode time.
 
 ## Quick Start
 
@@ -41,7 +57,7 @@ let packet = Packet {
     flags: [true, false, true, false],
 };
 
-let bytes = packet.to_bytes();
+let bytes = packet.to_bytes().unwrap();
 assert_eq!(from_bytes::<Packet>(&bytes), Ok(packet));
 
 // Fixed-width fields are placed upfront, so generated accessors read them
@@ -50,7 +66,7 @@ assert_eq!(Packet::deserialize_flags(&bytes), Ok([true, false, true, false]));
 
 // Decode a single value from the start of a concatenated stream.
 let mut stream = bytes.clone();
-99u32.serialize(&mut stream);
+99u32.serialize(&mut stream).unwrap();
 let (_, used) = from_bytes_prefix::<Packet>(&stream).unwrap();
 assert_eq!(from_bytes::<u32>(&stream[used..]), Ok(99));
 ```
@@ -63,8 +79,10 @@ For full wire-format details and trait docs, build the crate documentation with
 | Attribute | Target | Effect |
 | --- | --- | --- |
 | `#[bin_serialize(fixed)]` | Struct | Require fixed-width fields, preserve declaration order |
-| `#[bin_serialize(par)]` | Struct | Decode active fields in parallel |
+| `#[bin_serialize(par)]` | Struct | Decode active fields and large columns in parallel |
 | `#[bin_serialize(skip)]` | Struct field | Omit from wire format; restore via `Default::default()` |
+| `#[bin_serialize(no_accessor)]` | Struct field | Suppress generated `deserialize_*` accessors for this field |
+| `#[bin_serialize(accessor = "name")]` | Struct field | Rename generated `deserialize_<name>` / `deserialize_column_<name>` |
 | `#[bin_serialize(debug_print)]` | Struct / Enum | Print per-field deserialization timing diagnostics |
 | `#[bin_reflect(skip)]` | Struct field | Omit from `BinReflect` metadata and field access |
 | `#[bin_versioned(latest = T)]` | Enum | Chain sequential `From` upgrades from older variants into `T` |
