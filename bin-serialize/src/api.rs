@@ -376,6 +376,29 @@ pub(crate) mod sealed {
 	}
 }
 
+/// Lazy wire-slice cursor decoding one column element at a time.
+#[doc(hidden)]
+pub trait ColumnCursor {
+	type Item;
+
+	fn next_item(&mut self) -> BinResult<Self::Item>;
+}
+
+#[doc(hidden)]
+pub struct IntoIterCursor<T>(pub std::vec::IntoIter<T>);
+
+impl<T> ColumnCursor for IntoIterCursor<T> {
+	type Item = T;
+
+	#[inline(always)]
+	fn next_item(&mut self) -> BinResult<T> {
+		self.0.next().ok_or(BinError::UnexpectedEof {
+			needed: 1,
+			remaining: 0,
+		})
+	}
+}
+
 /// Sealed extension trait providing columnar and direct-scatter operations
 /// invoked by `#[derive(BinSerialize)]` generated code.
 ///
@@ -383,9 +406,15 @@ pub(crate) mod sealed {
 #[doc(hidden)]
 #[allow(private_bounds)]
 pub trait SequenceColumnExt<T: BinSerialize>: sealed::Sealed {
+	type Cursor<'a>: ColumnCursor<Item = T::DeserTarget>;
 	const SUPPORTS_DIRECT_ENCODE: bool = false;
 	const DIRECT_NEEDS_MEASURE: bool = false;
 	const DIRECT_BYTE_ALIGNED: bool = false;
+
+	fn open_cursor<'a>(
+		reader: &mut BinReader<'a>,
+		count: usize,
+	) -> BinResult<Self::Cursor<'a>>;
 
 	fn serialize_column<'a, I>(
 		values: I,

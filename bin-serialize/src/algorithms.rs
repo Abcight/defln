@@ -1,8 +1,9 @@
 use crate::api::{
-	BinSerialize, BinaryArrayAlgorithm, BinarySequenceAlgorithm, ColumnarSequence,
-	DirectColumnMeasure, DirectColumnWriter, SequenceColumnExt, UninitRegion,
-	UninitSliceWriter, UnitEnumColumn, advance_by_value, append_uninit_vec,
-	decode_region_via_deserialize, encode_region_via_serialize,
+	BinSerialize, BinaryArrayAlgorithm, BinarySequenceAlgorithm, ColumnCursor,
+	ColumnarSequence, DirectColumnMeasure, DirectColumnWriter, IntoIterCursor,
+	SequenceColumnExt, UninitRegion, UninitSliceWriter, UnitEnumColumn,
+	advance_by_value, append_uninit_vec, decode_region_via_deserialize,
+	encode_region_via_serialize,
 	sealed::{self, SequenceInternalExt},
 };
 use crate::error::{BinError, BinResult};
@@ -67,6 +68,19 @@ impl<T> SequenceColumnExt<T> for ScanningSequenceAlgorithm
 where
 	T: BinSerialize,
 {
+	type Cursor<'a> = IntoIterCursor<T::DeserTarget>;
+
+	#[inline]
+	fn open_cursor<'a>(
+		reader: &mut BinReader<'a>,
+		count: usize,
+	) -> BinResult<Self::Cursor<'a>> {
+		Ok(IntoIterCursor(
+			<Self as SequenceColumnExt<T>>::deserialize_column(reader, count)?
+				.into_iter(),
+		))
+	}
+
 	fn deserialize_column_par(
 		reader: &mut BinReader<'_>,
 		count: usize,
@@ -232,13 +246,60 @@ fn decode_fixed_column_into_with<T: BinSerialize>(
 	Ok(())
 }
 
+#[doc(hidden)]
+pub struct FixedCursor<'a, T> {
+	bytes: &'a [u8],
+	_marker: std::marker::PhantomData<fn() -> T>,
+}
+
+impl<T: BinSerialize> ColumnCursor for FixedCursor<'_, T> {
+	type Item = T::DeserTarget;
+
+	#[inline(always)]
+	fn next_item(&mut self) -> BinResult<T::DeserTarget> {
+		let width = require_fixed_width::<T>();
+		if width == 0 {
+			return T::decode_region(&[]);
+		}
+		let Some((head, tail)) = self.bytes.split_at_checked(width) else {
+			return Err(BinError::UnexpectedEof {
+				needed: width,
+				remaining: self.bytes.len(),
+			});
+		};
+		self.bytes = tail;
+		T::decode_region(head)
+	}
+}
+
+#[allow(private_interfaces)]
 impl<T> SequenceColumnExt<T> for FixedSequenceAlgorithm
 where
 	T: BinSerialize,
 {
+	type Cursor<'a> = FixedCursor<'a, T>;
 	const SUPPORTS_DIRECT_ENCODE: bool = true;
 	const DIRECT_NEEDS_MEASURE: bool = false;
 	const DIRECT_BYTE_ALIGNED: bool = true;
+
+	#[inline]
+	fn open_cursor<'a>(
+		reader: &mut BinReader<'a>,
+		count: usize,
+	) -> BinResult<Self::Cursor<'a>> {
+		let width = require_fixed_width::<T>();
+		let payload_len = count
+			.checked_mul(width)
+			.ok_or(BinError::LengthOverflow(count as u64))?;
+		let bytes = reader.read_exact(payload_len)?;
+		if width == 0 {
+			ensure_collection_len::<T::DeserTarget>(count, 0, Some(0), 0)?;
+		}
+		Ok(FixedCursor {
+			bytes,
+			_marker: std::marker::PhantomData,
+		})
+	}
 
 	#[inline]
 	fn direct_measured_len(
@@ -554,11 +615,50 @@ macro_rules! impl_le_primitive {
 
 impl_le_primitive!(u8, u16, u32, u64, u128, i8, i16, i32, i64, i128, f32, f64);
 
-#[allow(private_bounds)]
+#[doc(hidden)]
+pub struct PrimitiveCursor<'a, T> {
+	bytes: &'a [u8],
+	_marker: std::marker::PhantomData<fn() -> T>,
+}
+
+impl<T: LePrimitive> ColumnCursor for PrimitiveCursor<'_, T> {
+	type Item = T;
+
+	#[inline(always)]
+	fn next_item(&mut self) -> BinResult<T> {
+		let width = mem::size_of::<T>();
+		let Some((head, tail)) = self.bytes.split_at_checked(width) else {
+			return Err(BinError::UnexpectedEof {
+				needed: width,
+				remaining: self.bytes.len(),
+			});
+		};
+		self.bytes = tail;
+		Ok(T::from_le_slice(head))
+	}
+}
+
+#[allow(private_bounds, private_interfaces)]
 impl<T: LePrimitive> SequenceColumnExt<T> for PrimitiveSequenceAlgorithm {
+	type Cursor<'a> = PrimitiveCursor<'a, T>;
 	const SUPPORTS_DIRECT_ENCODE: bool = true;
 	const DIRECT_NEEDS_MEASURE: bool = false;
 	const DIRECT_BYTE_ALIGNED: bool = true;
+
+	#[inline]
+	fn open_cursor<'a>(
+		reader: &mut BinReader<'a>,
+		count: usize,
+	) -> BinResult<Self::Cursor<'a>> {
+		let byte_len = count
+			.checked_mul(mem::size_of::<T>())
+			.ok_or(BinError::LengthOverflow(count as u64))?;
+		let bytes = reader.read_exact(byte_len)?;
+		Ok(PrimitiveCursor {
+			bytes,
+			_marker: std::marker::PhantomData,
+		})
+	}
 
 	#[inline]
 	fn direct_measured_len(
@@ -846,10 +946,46 @@ pub struct StringCollectionAlgorithm;
 
 impl sealed::Sealed for StringCollectionAlgorithm {}
 
+#[doc(hidden)]
+pub struct StringCursor<'a> {
+	lengths: BinReader<'a>,
+	all_1byte: bool,
+	rest: &'a str,
+}
+
+impl ColumnCursor for StringCursor<'_> {
+	type Item = String;
+
+	#[inline(always)]
+	fn next_item(&mut self) -> BinResult<String> {
+		let len = if self.all_1byte {
+			usize::from(self.lengths.read_u8()?)
+		} else {
+			read_len(&mut self.lengths)?
+		};
+		take_utf8_str(&mut self.rest, len)
+	}
+}
+
+#[allow(private_interfaces)]
 impl SequenceColumnExt<String> for StringCollectionAlgorithm {
+	type Cursor<'a> = StringCursor<'a>;
 	const SUPPORTS_DIRECT_ENCODE: bool = true;
 	const DIRECT_NEEDS_MEASURE: bool = true;
 	const DIRECT_BYTE_ALIGNED: bool = true;
+
+	#[inline]
+	fn open_cursor<'a>(
+		reader: &mut BinReader<'a>,
+		count: usize,
+	) -> BinResult<Self::Cursor<'a>> {
+		let (lengths_bytes, rest) = scan_string_payload(reader, count)?;
+		Ok(StringCursor {
+			all_1byte: lengths_bytes.len() == count,
+			lengths: BinReader::new(lengths_bytes),
+			rest,
+		})
+	}
 
 	#[inline(always)]
 	fn direct_measure_one(
@@ -1950,10 +2086,67 @@ pub struct PackedBoolSequenceAlgorithm;
 
 impl sealed::Sealed for PackedBoolSequenceAlgorithm {}
 
+#[doc(hidden)]
+pub struct BitmapCursor<'a> {
+	bytes: &'a [u8],
+	cur: u8,
+	bits_left: u8,
+}
+
+impl<'a> BitmapCursor<'a> {
+	#[inline]
+	fn new(bytes: &'a [u8]) -> Self {
+		Self {
+			bytes,
+			cur: 0,
+			bits_left: 0,
+		}
+	}
+
+	#[inline(always)]
+	fn next_bit(&mut self) -> BinResult<bool> {
+		if self.bits_left == 0 {
+			let Some((&b, tail)) = self.bytes.split_first() else {
+				return Err(BinError::UnexpectedEof {
+					needed: 1,
+					remaining: 0,
+				});
+			};
+			self.bytes = tail;
+			self.cur = b;
+			self.bits_left = 8;
+		}
+		let bit = (self.cur & 1) != 0;
+		self.cur >>= 1;
+		self.bits_left -= 1;
+		Ok(bit)
+	}
+}
+
+impl ColumnCursor for BitmapCursor<'_> {
+	type Item = bool;
+
+	#[inline(always)]
+	fn next_item(&mut self) -> BinResult<bool> {
+		self.next_bit()
+	}
+}
+
+#[allow(private_interfaces)]
 impl SequenceColumnExt<bool> for PackedBoolSequenceAlgorithm {
+	type Cursor<'a> = BitmapCursor<'a>;
 	const SUPPORTS_DIRECT_ENCODE: bool = true;
 	const DIRECT_NEEDS_MEASURE: bool = false;
 	const DIRECT_BYTE_ALIGNED: bool = false;
+
+	#[inline]
+	fn open_cursor<'a>(
+		reader: &mut BinReader<'a>,
+		count: usize,
+	) -> BinResult<Self::Cursor<'a>> {
+		let bytes = reader.read_exact(count.div_ceil(8))?;
+		Ok(BitmapCursor::new(bytes))
+	}
 
 	#[inline]
 	fn direct_measured_len(
@@ -2123,16 +2316,61 @@ pub struct ColumnarOptionAlgorithm;
 
 impl sealed::Sealed for ColumnarOptionAlgorithm {}
 
+#[doc(hidden)]
+pub struct OptionCursor<'a, C> {
+	bitmap: BitmapCursor<'a>,
+	inner: Option<C>,
+}
+
+impl<C: ColumnCursor> ColumnCursor for OptionCursor<'_, C> {
+	type Item = Option<C::Item>;
+
+	#[inline(always)]
+	fn next_item(&mut self) -> BinResult<Option<C::Item>> {
+		if self.bitmap.next_bit()? {
+			let inner = self.inner.as_mut().ok_or(BinError::UnexpectedEof {
+				needed: 1,
+				remaining: 0,
+			})?;
+			Ok(Some(inner.next_item()?))
+		} else {
+			Ok(None)
+		}
+	}
+}
+
+#[allow(private_interfaces)]
 impl<T> SequenceColumnExt<Option<T>> for ColumnarOptionAlgorithm
 where
 	T: BinSerialize,
 {
+	type Cursor<'a> =
+		OptionCursor<'a, <T::SequenceAlgorithm as SequenceColumnExt<T>>::Cursor<'a>>;
 	const SUPPORTS_DIRECT_ENCODE: bool =
 		<T::SequenceAlgorithm as SequenceColumnExt<T>>::DIRECT_BYTE_ALIGNED
 			&& !<T::SequenceAlgorithm as SequenceInternalExt<T>>::DIRECT_IS_OPTION
 			&& <T::SequenceAlgorithm as SequenceInternalExt<T>>::DIRECT_SLOTS <= 2;
 	const DIRECT_NEEDS_MEASURE: bool = true;
 	const DIRECT_BYTE_ALIGNED: bool = false;
+
+	#[inline]
+	fn open_cursor<'a>(
+		reader: &mut BinReader<'a>,
+		count: usize,
+	) -> BinResult<Self::Cursor<'a>> {
+		let (bitmap, some_count) = read_option_bitmap::<T>(reader, count)?;
+		let inner = if some_count > 0 {
+			Some(<T::SequenceAlgorithm as SequenceColumnExt<T>>::open_cursor(
+				reader, some_count,
+			)?)
+		} else {
+			None
+		};
+		Ok(OptionCursor {
+			bitmap: BitmapCursor::new(bitmap),
+			inner,
+		})
+	}
 
 	#[inline(always)]
 	fn direct_measure_one(
@@ -2728,11 +2966,83 @@ pub struct ColumnarResultAlgorithm;
 
 impl sealed::Sealed for ColumnarResultAlgorithm {}
 
+#[doc(hidden)]
+pub struct ResultCursor<'a, OkC, ErrC> {
+	bitmap: BitmapCursor<'a>,
+	ok: Option<OkC>,
+	err: Option<ErrC>,
+}
+
+impl<OkC: ColumnCursor, ErrC: ColumnCursor> ColumnCursor
+	for ResultCursor<'_, OkC, ErrC>
+{
+	type Item = Result<OkC::Item, ErrC::Item>;
+
+	#[inline(always)]
+	fn next_item(&mut self) -> BinResult<Result<OkC::Item, ErrC::Item>> {
+		if self.bitmap.next_bit()? {
+			let err = self.err.as_mut().ok_or(BinError::UnexpectedEof {
+				needed: 1,
+				remaining: 0,
+			})?;
+			Ok(Err(err.next_item()?))
+		} else {
+			let ok = self.ok.as_mut().ok_or(BinError::UnexpectedEof {
+				needed: 1,
+				remaining: 0,
+			})?;
+			Ok(Ok(ok.next_item()?))
+		}
+	}
+}
+
+#[allow(private_interfaces)]
 impl<T, E> SequenceColumnExt<Result<T, E>> for ColumnarResultAlgorithm
 where
 	T: BinSerialize,
 	E: BinSerialize,
 {
+	type Cursor<'a> = ResultCursor<
+		'a,
+		<T::SequenceAlgorithm as SequenceColumnExt<T>>::Cursor<'a>,
+		<E::SequenceAlgorithm as SequenceColumnExt<E>>::Cursor<'a>,
+	>;
+
+	#[inline]
+	fn open_cursor<'a>(
+		reader: &mut BinReader<'a>,
+		count: usize,
+	) -> BinResult<Self::Cursor<'a>> {
+		let bitmap = reader.read_exact(count.div_ceil(8))?;
+		if count == 0 {
+			return Ok(ResultCursor {
+				bitmap: BitmapCursor::new(bitmap),
+				ok: None,
+				err: None,
+			});
+		}
+		let err_count = count_bitmap_ones(bitmap, count);
+		let ok_count = count - err_count;
+		let ok = if ok_count > 0 {
+			Some(<T::SequenceAlgorithm as SequenceColumnExt<T>>::open_cursor(
+				reader, ok_count,
+			)?)
+		} else {
+			None
+		};
+		let err = if err_count > 0 {
+			Some(<E::SequenceAlgorithm as SequenceColumnExt<E>>::open_cursor(
+				reader, err_count,
+			)?)
+		} else {
+			None
+		};
+		Ok(ResultCursor {
+			bitmap: BitmapCursor::new(bitmap),
+			ok,
+			err,
+		})
+	}
 	fn serialize_column<'a, I>(
 		values: I,
 		count: usize,
@@ -3099,15 +3409,84 @@ fn scan_vec_lengths_at(
 
 impl sealed::Sealed for ColumnarVecAlgorithm {}
 
+#[doc(hidden)]
+pub struct VecCursor<'a, C> {
+	lengths: BinReader<'a>,
+	all_1byte: bool,
+	inner: Option<Box<C>>,
+}
+
+impl<C: ColumnCursor> ColumnCursor for VecCursor<'_, C> {
+	type Item = Vec<C::Item>;
+
+	#[inline]
+	fn next_item(&mut self) -> BinResult<Vec<C::Item>> {
+		let len = if self.all_1byte {
+			usize::from(self.lengths.read_u8()?)
+		} else {
+			read_len(&mut self.lengths)?
+		};
+		if len == 0 {
+			return Ok(Vec::new());
+		}
+		let inner = self.inner.as_mut().ok_or(BinError::UnexpectedEof {
+			needed: 1,
+			remaining: 0,
+		})?;
+		let mut out = Vec::with_capacity(len);
+		for _ in 0..len {
+			let item = inner.next_item()?;
+			if out.len() == out.capacity() {
+				return Err(BinError::LengthOverflow(len as u64));
+			}
+			out.push(item);
+		}
+		Ok(out)
+	}
+}
+
+#[allow(private_interfaces)]
 impl<T> SequenceColumnExt<Vec<T>> for ColumnarVecAlgorithm
 where
 	T: BinSerialize,
 {
+	type Cursor<'a> =
+		VecCursor<'a, <T::SequenceAlgorithm as SequenceColumnExt<T>>::Cursor<'a>>;
 	const SUPPORTS_DIRECT_ENCODE: bool =
 		<T::SequenceAlgorithm as SequenceColumnExt<T>>::DIRECT_BYTE_ALIGNED
 			&& <T::SequenceAlgorithm as SequenceInternalExt<T>>::DIRECT_SLOTS == 1;
 	const DIRECT_NEEDS_MEASURE: bool = true;
 	const DIRECT_BYTE_ALIGNED: bool = true;
+
+	#[inline]
+	fn open_cursor<'a>(
+		reader: &mut BinReader<'a>,
+		count: usize,
+	) -> BinResult<Self::Cursor<'a>> {
+		if count == 0 {
+			return Ok(VecCursor {
+				lengths: BinReader::new(&[]),
+				all_1byte: true,
+				inner: None,
+			});
+		}
+		let (lengths_bytes, total_elems) = scan_vec_lengths(reader, count)?;
+		let inner = if total_elems > 0 {
+			Some(Box::new(
+				<T::SequenceAlgorithm as SequenceColumnExt<T>>::open_cursor(
+					reader,
+					total_elems,
+				)?,
+			))
+		} else {
+			None
+		};
+		Ok(VecCursor {
+			all_1byte: lengths_bytes.len() == count,
+			lengths: BinReader::new(lengths_bytes),
+			inner,
+		})
+	}
 
 	#[inline(always)]
 	fn direct_measure_one(
@@ -3797,6 +4176,18 @@ impl<T> SequenceColumnExt<T> for ColumnarSequenceAlgorithm
 where
 	T: ColumnarSequence,
 {
+	type Cursor<'a> = IntoIterCursor<T::DeserTarget>;
+
+	#[inline]
+	fn open_cursor<'a>(
+		reader: &mut BinReader<'a>,
+		count: usize,
+	) -> BinResult<Self::Cursor<'a>> {
+		Ok(IntoIterCursor(
+			<Self as SequenceColumnExt<T>>::deserialize_column(reader, count)?
+				.into_iter(),
+		))
+	}
 	fn serialize_column<'a, I>(
 		values: I,
 		count: usize,
@@ -4173,13 +4564,124 @@ fn read_enum_tag_at<Tag: EnumTagInt>(
 	Ok(Tag::from_le_slice(&bytes[pos..pos + width]).to_u32())
 }
 
+#[doc(hidden)]
+pub struct UnitEnumCursor<'a, T> {
+	bytes: &'a [u8],
+	cur: u8,
+	bits_left: u8,
+	_marker: std::marker::PhantomData<fn() -> T>,
+}
+
+impl<T: UnitEnumColumn> ColumnCursor for UnitEnumCursor<'_, T> {
+	type Item = T;
+
+	#[inline(always)]
+	fn next_item(&mut self) -> BinResult<T> {
+		match const { unit_enum_variant_count::<T>() } {
+			1 => Ok(T::from_dense_tag_or_first(0)),
+			2 => {
+				if self.bits_left == 0 {
+					let Some((&b, tail)) = self.bytes.split_first() else {
+						return Err(BinError::UnexpectedEof {
+							needed: 1,
+							remaining: 0,
+						});
+					};
+					self.bytes = tail;
+					self.cur = b;
+					self.bits_left = 8;
+				}
+				let bit = (self.cur & 1) != 0;
+				self.cur >>= 1;
+				self.bits_left -= 1;
+				Ok(T::from_dense_tag_or_first(usize::from(bit)))
+			}
+			3..=256 => {
+				let Some((&b, tail)) = self.bytes.split_first() else {
+					return Err(BinError::UnexpectedEof {
+						needed: 1,
+						remaining: 0,
+					});
+				};
+				self.bytes = tail;
+				Ok(T::from_dense_tag_or_first(usize::from(b)))
+			}
+			257..=65_536 => {
+				let Some((h, tail)) = self.bytes.split_at_checked(2) else {
+					return Err(BinError::UnexpectedEof {
+						needed: 2,
+						remaining: self.bytes.len(),
+					});
+				};
+				self.bytes = tail;
+				Ok(T::from_dense_tag_or_first(usize::from(u16::from_le_slice(
+					h,
+				))))
+			}
+			_ => {
+				let Some((h, tail)) = self.bytes.split_at_checked(4) else {
+					return Err(BinError::UnexpectedEof {
+						needed: 4,
+						remaining: self.bytes.len(),
+					});
+				};
+				self.bytes = tail;
+				Ok(T::from_dense_tag_or_first(u32::from_le_slice(h) as usize))
+			}
+		}
+	}
+}
+
+#[allow(private_interfaces)]
 impl<T> SequenceColumnExt<T> for UnitEnumSequenceAlgorithm
 where
 	T: UnitEnumColumn,
 {
+	type Cursor<'a> = UnitEnumCursor<'a, T>;
 	const SUPPORTS_DIRECT_ENCODE: bool = true;
 	const DIRECT_NEEDS_MEASURE: bool = false;
 	const DIRECT_BYTE_ALIGNED: bool = T::VARIANT_COUNT != 2;
+
+	#[inline]
+	fn open_cursor<'a>(
+		reader: &mut BinReader<'a>,
+		count: usize,
+	) -> BinResult<Self::Cursor<'a>> {
+		let bytes = match const { unit_enum_variant_count::<T>() } {
+			1 => {
+				ensure_collection_len::<T>(count, 0, Some(0), 0)?;
+				&[]
+			}
+			2 => reader.read_exact(count.div_ceil(8))?,
+			3..=256 => {
+				let b = reader.read_exact(count)?;
+				validate_enum_tags::<T, u8>(b)?;
+				b
+			}
+			257..=65_536 => {
+				let byte_len = count
+					.checked_mul(2)
+					.ok_or(BinError::LengthOverflow(count as u64))?;
+				let b = reader.read_exact(byte_len)?;
+				validate_enum_tags::<T, u16>(b)?;
+				b
+			}
+			_ => {
+				let byte_len = count
+					.checked_mul(4)
+					.ok_or(BinError::LengthOverflow(count as u64))?;
+				let b = reader.read_exact(byte_len)?;
+				validate_enum_tags::<T, u32>(b)?;
+				b
+			}
+		};
+		Ok(UnitEnumCursor {
+			bytes,
+			cur: 0,
+			bits_left: 0,
+			_marker: std::marker::PhantomData,
+		})
+	}
 
 	#[inline]
 	fn direct_measured_len(

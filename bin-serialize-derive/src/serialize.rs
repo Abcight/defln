@@ -617,6 +617,11 @@ fn expand_reordered_struct_columnar(
 	let mut var_len_at = Vec::new();
 	let mut fixed_deser = Vec::new();
 	let mut var_deser = Vec::new();
+	let mut cursor_decls = Vec::new();
+	let mut cursor_open_fixed = Vec::new();
+	let mut cursor_open_var = Vec::new();
+	let mut cursor_unwraps = Vec::new();
+	let mut cursor_inits = Vec::new();
 	let mut fixed_deser_par_seq = Vec::new();
 	let mut var_deser_par_seq = Vec::new();
 	let mut drop_loops = Vec::new();
@@ -684,7 +689,29 @@ fn expand_reordered_struct_columnar(
 		let seq_alg =
 			quote! { <#ty as #crate_path::BinSerialize>::SequenceAlgorithm };
 		let elem_slot = format_ident!("__bin_elem_{}", field.index);
+		let cursor_slot = format_ident!("__bin_cur_{}", field.index);
 		let m_ident = format_ident!("__bin_m_{}", field.index);
+		cursor_decls.push(quote! {
+			let mut #cursor_slot: ::std::option::Option<
+				<#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::Cursor<'_>,
+			> = ::std::option::Option::None;
+		});
+		let open_step = quote! {
+			#cursor_slot = ::std::option::Option::Some(
+				<#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::open_cursor(
+					reader,
+					count,
+				)?,
+			);
+		};
+		cursor_open_fixed.push(quote! { if #fixed { #open_step } });
+		cursor_open_var.push(quote! { if !#fixed { #open_step } });
+		cursor_unwraps.push(quote! {
+			let mut #cursor_slot = #cursor_slot.ok_or(#crate_path::BinError::InvalidValue {
+				type_name: ::std::any::type_name::<Self>(),
+				detail: "missing column cursor",
+			})?;
+		});
 		let len_ident = format_ident!("__bin_dlen_{}", field.index);
 		let w_ident = format_ident!("__bin_w_{}", field.index);
 
@@ -990,18 +1017,25 @@ fn expand_reordered_struct_columnar(
 		if field.skipped {
 			elem_inits
 				.push(field.init(quote! { ::std::default::Default::default() }));
+			cursor_inits
+				.push(field.init(quote! { ::std::default::Default::default() }));
 		} else {
 			let elem_slot = format_ident!("__bin_elem_{}", field.index);
+			let cursor_slot = format_ident!("__bin_cur_{}", field.index);
 			elem_inits.push(field.init(quote! {
 				#elem_slot.ok_or(#crate_path::BinError::InvalidValue {
 					type_name: ::std::any::type_name::<Self>(),
 					detail: "missing decoded column element field",
 				})?
 			}));
+			cursor_inits.push(field.init(quote! {
+				#crate_path::__private::ColumnCursor::next_item(&mut #cursor_slot)?
+			}));
 		}
 	}
 
 	let build_elem = construct_self(kind, &elem_inits);
+	let build_from_cursors = construct_self(kind, &cursor_inits);
 
 	let reserve_block = quote! {
 		let __bin_min_hint =
@@ -1272,11 +1306,21 @@ fn expand_reordered_struct_columnar(
 				count: usize,
 			) -> #crate_path::BinResult<::std::vec::Vec<Self>> {
 				#min_bytes_check
-				#guard_init
-				#(#fixed_deser)*
-				#(#var_deser)*
-				#(#skip_inits)*
-				::std::result::Result::Ok(unsafe { __bin_guard.into_vec() })
+				#(#cursor_decls)*
+				#(#cursor_open_fixed)*
+				#(#cursor_open_var)*
+				#(#cursor_unwraps)*
+				let mut __bin_out = ::std::vec::Vec::with_capacity(count);
+				for _ in 0..count {
+					let __bin_val = #build_from_cursors;
+					if __bin_out.len() == __bin_out.capacity() {
+						return ::std::result::Result::Err(
+							#crate_path::BinError::LengthOverflow(count as u64),
+						);
+					}
+					__bin_out.push(__bin_val);
+				}
+				::std::result::Result::Ok(__bin_out)
 			}
 
 			fn deserialize_column_par(

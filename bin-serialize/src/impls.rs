@@ -6,10 +6,10 @@ use crate::algorithms::{
 	decode_owned_utf8, validate_utf8,
 };
 use crate::api::{
-	BinSerialize, BinaryArrayAlgorithm, BinarySequenceAlgorithm, ColumnInitGuard,
-	ColumnarSequence, DirectColumnMeasure, F32_SIZE, F64_SIZE, I8_SIZE, I16_SIZE,
-	I32_SIZE, I64_SIZE, I128_SIZE, SequenceColumnExt, U8_SIZE, U16_SIZE, U32_SIZE,
-	U64_SIZE, U128_SIZE, advance_by_value, append_uninit_vec,
+	BinSerialize, BinaryArrayAlgorithm, BinarySequenceAlgorithm, ColumnCursor,
+	ColumnInitGuard, ColumnarSequence, DirectColumnMeasure, F32_SIZE, F64_SIZE,
+	I8_SIZE, I16_SIZE, I32_SIZE, I64_SIZE, I128_SIZE, SequenceColumnExt, U8_SIZE,
+	U16_SIZE, U32_SIZE, U64_SIZE, U128_SIZE, advance_by_value, append_uninit_vec,
 	sealed::SequenceInternalExt, serialized_len_of_sequence,
 };
 use crate::error::{BinError, BinResult};
@@ -2100,6 +2100,20 @@ macro_rules! impl_tuple {
 						needed: min_bytes,
 						remaining: reader.remaining(),
 					});
+				}
+				if !use_par {
+					$(
+						let mut $name = <$name::SequenceAlgorithm as SequenceColumnExt<$name>>::open_cursor(reader, count)?;
+					)+
+					let mut out = Vec::with_capacity(count);
+					for _ in 0..count {
+						let item = ($($name.next_item()?,)+);
+						if out.len() == out.capacity() {
+							return Err(BinError::LengthOverflow(count as u64));
+						}
+						out.push(item);
+					}
+					return Ok(out);
 				}
 				let guard = ColumnInitGuard::<<Self as BinSerialize>::DeserTarget, $arity, _>::new(
 					count,
