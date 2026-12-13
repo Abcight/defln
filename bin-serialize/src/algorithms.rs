@@ -1,9 +1,9 @@
 use crate::api::{
 	BinSerialize, BinaryArrayAlgorithm, BinarySequenceAlgorithm, ColumnCursor,
-	ColumnarSequence, DirectColumnMeasure, DirectColumnWriter, SequenceColumnExt,
-	UninitRegion, UninitSliceWriter, UnitEnumColumn, VecDequeCursor,
-	advance_by_value, append_uninit_vec, decode_column_cursor_par,
-	decode_region_via_deserialize, encode_region_via_serialize,
+	ColumnarSequence, DirectColumnMeasure, DirectColumnWriter, OutputRegion,
+	SequenceColumnExt, SliceWriter, UnitEnumColumn, VecDequeCursor, advance_by_value,
+	append_reserved_vec, decode_column_cursor_par, decode_region_via_deserialize,
+	encode_region_via_serialize,
 	sealed::{self, SequenceInternalExt},
 };
 use crate::error::{BinError, BinResult};
@@ -13,7 +13,7 @@ use crate::format::{
 };
 use crate::reader::BinReader;
 
-use std::mem::{self, MaybeUninit};
+use std::mem;
 
 #[inline(always)]
 const fn require_fixed_width<T: BinSerialize>() -> usize {
@@ -25,36 +25,15 @@ const fn require_fixed_width<T: BinSerialize>() -> usize {
 	}
 }
 
-struct ArrayInitGuard<T, const N: usize> {
-	data: [MaybeUninit<T>; N],
-	initialized: usize,
-}
-
-impl<T, const N: usize> Drop for ArrayInitGuard<T, N> {
-	fn drop(&mut self) {
-		for item in &mut self.data[..self.initialized] {
-			// SAFETY: Elements `0..self.initialized` were initialized via `write`.
-			unsafe { item.assume_init_drop() };
-		}
-	}
-}
-
 #[inline]
 fn try_init_array<T, E, const N: usize>(
 	mut init: impl FnMut(usize) -> Result<T, E>,
 ) -> Result<[T; N], E> {
-	let mut guard = ArrayInitGuard {
-		data: [const { MaybeUninit::uninit() }; N],
-		initialized: 0,
-	};
-	for index in 0..N {
-		guard.data[index].write(init(index)?);
-		guard.initialized = index + 1;
+	let mut arr = [const { None }; N];
+	for (index, slot) in arr.iter_mut().enumerate() {
+		*slot = Some(init(index)?);
 	}
-	let manually = mem::ManuallyDrop::new(guard);
-	// SAFETY: All `N` elements have been initialized above and `ManuallyDrop`
-	// suppresses `ArrayInitGuard::drop`.
-	Ok(unsafe { std::ptr::read(manually.data.as_ptr().cast::<[T; N]>()) })
+	Ok(arr.map(Option::unwrap))
 }
 
 /// The general sequence algorithm for variable-width elements.
@@ -161,7 +140,7 @@ impl sealed::Sealed for FixedSequenceAlgorithm {}
 
 #[inline]
 fn write_fixed_regions<'a, T: BinSerialize + 'a>(
-	writer: &mut UninitSliceWriter<'_>,
+	writer: &mut SliceWriter<'_>,
 	values: impl Iterator<Item = &'a T>,
 	width: usize,
 ) -> BinResult<()> {
@@ -356,7 +335,7 @@ where
 
 	#[inline]
 	fn direct_init_writer<'a>(
-		dst: UninitRegion<'a>,
+		dst: OutputRegion<'a>,
 		_count: usize,
 		_measure: &DirectColumnMeasure,
 	) -> BinResult<DirectColumnWriter<'a>> {
@@ -508,7 +487,7 @@ where
 
 	#[inline]
 	fn direct_write_slice(
-		writer: &mut UninitSliceWriter<'_>,
+		writer: &mut SliceWriter<'_>,
 		values: &[T],
 	) -> BinResult<()> {
 		write_fixed_regions(writer, values.iter(), require_fixed_width::<T>())
@@ -572,9 +551,9 @@ pub struct PrimitiveSequenceAlgorithm;
 impl sealed::Sealed for PrimitiveSequenceAlgorithm {}
 
 trait LePrimitive: BinSerialize<DeserTarget = Self> + Copy {
-	fn write_le_direct(self, writer: &mut UninitSliceWriter<'_>) -> BinResult<()>;
+	fn write_le_direct(self, writer: &mut SliceWriter<'_>) -> BinResult<()>;
 	fn write_le_iter(
-		writer: &mut UninitSliceWriter<'_>,
+		writer: &mut SliceWriter<'_>,
 		count: usize,
 		values: impl Iterator<Item = Self>,
 	) -> BinResult<()>;
@@ -583,7 +562,7 @@ trait LePrimitive: BinSerialize<DeserTarget = Self> + Copy {
 	#[inline]
 	fn append_slice_le(values: &[Self], buffer: &mut Vec<u8>) {
 		let byte_len = values.len() * mem::size_of::<Self>();
-		let _ = append_uninit_vec(buffer, byte_len, |region| {
+		let _ = append_reserved_vec(buffer, byte_len, |region| {
 			let mut w = region.into_writer();
 			Self::write_le_iter(&mut w, values.len(), values.iter().copied())?;
 			w.finish()
@@ -604,14 +583,14 @@ macro_rules! impl_le_primitive {
 				#[inline(always)]
 				fn write_le_direct(
 					self,
-					writer: &mut UninitSliceWriter<'_>,
+					writer: &mut SliceWriter<'_>,
 				) -> BinResult<()> {
 					writer.write_fixed(self.to_le_bytes())
 				}
 
 				#[inline(always)]
 				fn write_le_iter(
-					writer: &mut UninitSliceWriter<'_>,
+					writer: &mut SliceWriter<'_>,
 					count: usize,
 					values: impl Iterator<Item = Self>,
 				) -> BinResult<()> {
@@ -711,7 +690,7 @@ impl<T: LePrimitive> SequenceColumnExt<T> for PrimitiveSequenceAlgorithm {
 
 	#[inline]
 	fn direct_init_writer<'a>(
-		dst: UninitRegion<'a>,
+		dst: OutputRegion<'a>,
 		_count: usize,
 		_measure: &DirectColumnMeasure,
 	) -> BinResult<DirectColumnWriter<'a>> {
@@ -752,7 +731,7 @@ impl<T: LePrimitive> SequenceColumnExt<T> for PrimitiveSequenceAlgorithm {
 		let byte_len = count
 			.checked_mul(mem::size_of::<T>())
 			.ok_or(BinError::LengthOverflow(count as u64))?;
-		append_uninit_vec(buffer, byte_len, |region| {
+		append_reserved_vec(buffer, byte_len, |region| {
 			let mut w = region.into_writer();
 			T::write_le_iter(&mut w, count, values.copied())?;
 			w.finish()
@@ -823,7 +802,7 @@ impl<T: LePrimitive> SequenceInternalExt<T> for PrimitiveSequenceAlgorithm {
 
 	#[inline]
 	fn direct_write_slice(
-		writer: &mut UninitSliceWriter<'_>,
+		writer: &mut SliceWriter<'_>,
 		values: &[T],
 	) -> BinResult<()> {
 		T::write_le_iter(writer, values.len(), values.iter().copied())
@@ -1120,7 +1099,7 @@ impl SequenceColumnExt<String> for StringCollectionAlgorithm {
 
 	#[inline]
 	fn direct_init_writer<'a>(
-		dst: UninitRegion<'a>,
+		dst: OutputRegion<'a>,
 		count: usize,
 		measure: &DirectColumnMeasure,
 	) -> BinResult<DirectColumnWriter<'a>> {
@@ -1131,7 +1110,7 @@ impl SequenceColumnExt<String> for StringCollectionAlgorithm {
 		Ok(DirectColumnWriter {
 			w0: len_dst.into_writer(),
 			w1: data_dst.into_writer(),
-			w2: UninitSliceWriter::empty(),
+			w2: SliceWriter::empty(),
 			all_1byte: measure.len_or <= 0x3f,
 		})
 	}
@@ -1550,7 +1529,7 @@ where
 	if payload_len == 0 {
 		return Ok(());
 	}
-	append_uninit_vec(buffer, payload_len, |region| {
+	append_reserved_vec(buffer, payload_len, |region| {
 		let (len_dst, data_dst) = region.split(metrics.prefixes_len)?;
 		let mut len_w = len_dst.into_writer();
 		let mut data_w = data_dst.into_writer();
@@ -2307,7 +2286,7 @@ impl SequenceColumnExt<bool> for PackedBoolSequenceAlgorithm {
 
 	#[inline]
 	fn direct_init_writer<'a>(
-		dst: UninitRegion<'a>,
+		dst: OutputRegion<'a>,
 		_count: usize,
 		_measure: &DirectColumnMeasure,
 	) -> BinResult<DirectColumnWriter<'a>> {
@@ -2610,7 +2589,7 @@ where
 
 	#[inline]
 	fn direct_init_writer<'a>(
-		dst: UninitRegion<'a>,
+		dst: OutputRegion<'a>,
 		count: usize,
 		measure: &DirectColumnMeasure,
 	) -> BinResult<DirectColumnWriter<'a>> {
@@ -2645,9 +2624,9 @@ where
 		I: Iterator<Item = &'a Option<T>> + Clone,
 	{
 		let mut inner_writer = DirectColumnWriter {
-			w0: mem::replace(&mut writer.w1, UninitSliceWriter::empty()),
-			w1: mem::replace(&mut writer.w2, UninitSliceWriter::empty()),
-			w2: UninitSliceWriter::empty(),
+			w0: mem::replace(&mut writer.w1, SliceWriter::empty()),
+			w1: mem::replace(&mut writer.w2, SliceWriter::empty()),
+			w2: SliceWriter::empty(),
 			all_1byte: writer.all_1byte,
 		};
 		if tile_len == 64 {
@@ -2949,7 +2928,7 @@ fn write_direct_one_to_vec<T: BinSerialize>(
 	item_width: usize,
 	buffer: &mut Vec<u8>,
 ) -> BinResult<()> {
-	append_uninit_vec(buffer, item_width, |region| {
+	append_reserved_vec(buffer, item_width, |region| {
 		let mut w = DirectColumnWriter::single(region);
 		<T::SequenceAlgorithm as SequenceColumnExt<T>>::direct_write_one(
 			&mut w, value,
@@ -2989,7 +2968,7 @@ fn serialize_option_slice_single_pass<T: BinSerialize>(
 			let needed = ones
 				.checked_mul(item_width)
 				.ok_or(BinError::LengthOverflow(ones as u64))?;
-			append_uninit_vec(buffer, needed, |region| {
+			append_reserved_vec(buffer, needed, |region| {
 				let mut w = DirectColumnWriter::single(region);
 				let mut m = mask;
 				while m != 0 {
@@ -3033,7 +3012,8 @@ fn read_option_bitmap<'a, T: BinSerialize>(
 		&& let Some(min_bytes) =
 			<T::SequenceAlgorithm as SequenceColumnExt<T>>::min_column_bytes(
 				some_count,
-			) && min_bytes > reader.remaining()
+			)
+		&& min_bytes > reader.remaining()
 	{
 		return Err(BinError::UnexpectedEof {
 			needed: min_bytes,
@@ -3842,7 +3822,7 @@ where
 
 	#[inline]
 	fn direct_init_writer<'a>(
-		dst: UninitRegion<'a>,
+		dst: OutputRegion<'a>,
 		count: usize,
 		measure: &DirectColumnMeasure,
 	) -> BinResult<DirectColumnWriter<'a>> {
@@ -3853,7 +3833,7 @@ where
 		Ok(DirectColumnWriter {
 			w0: len_dst.into_writer(),
 			w1: data_dst.into_writer(),
-			w2: UninitSliceWriter::empty(),
+			w2: SliceWriter::empty(),
 			all_1byte: measure.len_or <= 0x3f,
 		})
 	}
@@ -4515,7 +4495,7 @@ fn write_enum_tags<'a, T: UnitEnumColumn + 'a, Tag: EnumTagInt>(
 	let byte_len = count
 		.checked_mul(mem::size_of::<Tag>())
 		.ok_or(BinError::LengthOverflow(count as u64))?;
-	append_uninit_vec(buffer, byte_len, |region| {
+	append_reserved_vec(buffer, byte_len, |region| {
 		let mut w = region.into_writer();
 		Tag::write_le_iter(
 			&mut w,
@@ -4723,7 +4703,7 @@ where
 
 	#[inline]
 	fn direct_init_writer<'a>(
-		dst: UninitRegion<'a>,
+		dst: OutputRegion<'a>,
 		_count: usize,
 		_measure: &DirectColumnMeasure,
 	) -> BinResult<DirectColumnWriter<'a>> {
@@ -4925,7 +4905,7 @@ where
 
 	#[inline]
 	fn direct_write_slice(
-		writer: &mut UninitSliceWriter<'_>,
+		writer: &mut SliceWriter<'_>,
 		values: &[T],
 	) -> BinResult<()> {
 		match unit_enum_byte_aligned_tag_width::<T>()? {

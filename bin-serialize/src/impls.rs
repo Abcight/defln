@@ -9,7 +9,7 @@ use crate::api::{
 	BinSerialize, BinaryArrayAlgorithm, BinarySequenceAlgorithm, ColumnCursor,
 	ColumnarSequence, DirectColumnMeasure, F32_SIZE, F64_SIZE, I8_SIZE, I16_SIZE,
 	I32_SIZE, I64_SIZE, I128_SIZE, SequenceColumnExt, U8_SIZE, U16_SIZE, U32_SIZE,
-	U64_SIZE, U128_SIZE, advance_by_value, append_uninit_vec,
+	U64_SIZE, U128_SIZE, advance_by_value, append_reserved_vec,
 	sealed::SequenceInternalExt, serialized_len_of_sequence,
 };
 use crate::error::{BinError, BinResult};
@@ -2031,7 +2031,7 @@ macro_rules! impl_tuple {
 						buffer.reserve(reserve_len);
 						write_len(buffer, count)?;
 					}
-					append_uninit_vec(buffer, total, |mut region| {
+					append_reserved_vec(buffer, total, |mut region| {
 						$(
 							let len_col = <$name::SequenceAlgorithm as SequenceColumnExt<$name>>::direct_measured_len(count, &$name)?;
 							let col_dst = region.take_prefix(len_col)?;

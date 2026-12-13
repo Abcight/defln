@@ -1146,7 +1146,7 @@ fn expand_reordered_struct_columnar(
 					let mut __bin_total = 0usize;
 					#(#measured_len_decls)*
 					#reserve_and_prefix
-					#crate_path::__private::append_uninit_vec(
+					#crate_path::__private::append_reserved_vec(
 						buffer,
 						__bin_total,
 						|mut __bin_region| {
@@ -1184,7 +1184,7 @@ fn expand_reordered_struct_columnar(
 				let mut __bin_fixed_total = 0usize;
 				#(#fixed_only_len_decls)*
 				if __bin_fixed_total > 0 {
-					#crate_path::__private::append_uninit_vec(
+					#crate_path::__private::append_reserved_vec(
 						buffer,
 						__bin_fixed_total,
 						|mut __bin_region| {
@@ -2743,7 +2743,7 @@ fn expand_enum_columnar(
 					let mut __bin_total: usize = __bin_tag_len;
 					#(#direct_len_decls)*
 					#reserve_and_prefix
-					#crate_path::__private::append_uninit_vec(
+					#crate_path::__private::append_reserved_vec(
 						buffer,
 						__bin_total,
 						|mut __bin_region| {

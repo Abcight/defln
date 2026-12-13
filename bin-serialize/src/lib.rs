@@ -239,7 +239,7 @@
 //! - `simd-utf8`: uses `simdutf8` for SIMD-accelerated UTF-8 validation during
 //!   string deserialization.
 
-#![deny(unsafe_op_in_unsafe_fn)]
+#![forbid(unsafe_code)]
 
 mod algorithms;
 mod api;
@@ -271,8 +271,8 @@ pub mod __private {
 	pub use crate::algorithms::{count_bitmap_ones, read_bit_at, write_bitmask_iter};
 	pub use crate::api::{
 		ColumnCursor, ColumnarSequence, DirectColumnMeasure, DirectColumnWriter,
-		SequenceColumnExt, UninitRegion, UninitSliceWriter, UnitEnumColumn,
-		VecDequeCursor, append_uninit_vec, assert_send, decode_column_cursor_par,
+		OutputRegion, SequenceColumnExt, SliceWriter, UnitEnumColumn, VecDequeCursor,
+		append_reserved_vec, assert_send, decode_column_cursor_par,
 	};
 	pub use crate::format::{
 		ensure_len_at, read_len_at_with_prefix_len, serialized_len_prefix, write_len,

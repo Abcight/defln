@@ -4,9 +4,7 @@ use crate::format::{
 	serialized_len_prefix, write_len,
 };
 use crate::reader::BinReader;
-use std::cell::Cell;
 use std::collections::VecDeque;
-use std::mem::MaybeUninit;
 #[cfg(feature = "parallel")]
 use std::ops::Range;
 #[cfg(feature = "parallel")]
@@ -315,7 +313,7 @@ pub(crate) mod sealed {
 
 		#[inline]
 		fn direct_write_slice(
-			_writer: &mut UninitSliceWriter<'_>,
+			_writer: &mut SliceWriter<'_>,
 			_values: &[T],
 		) -> BinResult<()> {
 			const {
@@ -501,7 +499,7 @@ pub trait SequenceColumnExt<T: BinSerialize>: sealed::Sealed {
 
 	#[inline]
 	fn direct_init_writer<'a>(
-		_dst: UninitRegion<'a>,
+		_dst: OutputRegion<'a>,
 		_count: usize,
 		_measure: &DirectColumnMeasure,
 	) -> BinResult<DirectColumnWriter<'a>> {
@@ -686,15 +684,13 @@ pub struct DirectColumnMeasure {
 	pub extra_prefix_bytes: usize,
 }
 
-/// Safe, disjoint slice of uninitialized output bytes tracked by
-/// [`append_uninit_vec`].
+/// Safe, disjoint slice of output bytes reserved by [`append_reserved_vec`].
 #[doc(hidden)]
-pub struct UninitRegion<'a> {
-	dst: &'a mut [MaybeUninit<u8>],
-	written: &'a Cell<usize>,
+pub struct OutputRegion<'a> {
+	dst: &'a mut [u8],
 }
 
-impl<'a> UninitRegion<'a> {
+impl<'a> OutputRegion<'a> {
 	#[inline]
 	pub fn split(self, len: usize) -> BinResult<(Self, Self)> {
 		let actual = self.dst.len();
@@ -704,16 +700,7 @@ impl<'a> UninitRegion<'a> {
 				actual,
 			},
 		)?;
-		Ok((
-			Self {
-				dst: left,
-				written: self.written,
-			},
-			Self {
-				dst: right,
-				written: self.written,
-			},
-		))
+		Ok((Self { dst: left }, Self { dst: right }))
 	}
 
 	#[inline]
@@ -727,82 +714,57 @@ impl<'a> UninitRegion<'a> {
 					actual,
 				})?;
 		self.dst = right;
-		Ok(Self {
-			dst: left,
-			written: self.written,
-		})
+		Ok(Self { dst: left })
 	}
 
 	#[inline]
-	pub fn into_writer(self) -> UninitSliceWriter<'a> {
-		UninitSliceWriter {
+	pub fn into_writer(self) -> SliceWriter<'a> {
+		SliceWriter {
 			dst: self.dst,
 			pos: 0,
-			written: Some(self.written),
 		}
 	}
 }
 
-/// Reserves `len` uninitialized bytes at the end of `buffer`, invokes `write`
-/// with a tracked [`UninitRegion`], and advances `buffer`'s length only after
-/// verifying every single byte was initialized through [`UninitSliceWriter`].
+/// Extends `buffer` by `len` bytes, invokes `write` with a splittable
+/// [`OutputRegion`], and truncates `buffer` back to its previous length on
+/// error.
 #[doc(hidden)]
 #[inline]
-pub fn append_uninit_vec(
+pub fn append_reserved_vec(
 	buffer: &mut Vec<u8>,
 	len: usize,
-	write: impl FnOnce(UninitRegion<'_>) -> BinResult<()>,
+	write: impl FnOnce(OutputRegion<'_>) -> BinResult<()>,
 ) -> BinResult<()> {
 	if len == 0 {
-		return write(UninitRegion {
-			dst: &mut [],
-			written: &Cell::new(0),
-		});
+		return write(OutputRegion { dst: &mut [] });
 	}
-	buffer.reserve(len);
 	let start = buffer.len();
-	let spare = buffer.spare_capacity_mut();
-	let actual = spare.len();
-	let dst = spare.get_mut(..len).ok_or(BinError::InvalidRegionLength {
-		expected: len,
-		actual,
-	})?;
-	let written = Cell::new(0usize);
-	write(UninitRegion {
-		dst,
-		written: &written,
-	})?;
-	if written.get() != len {
-		return Err(BinError::InvalidRegionLength {
-			expected: len,
-			actual: written.get(),
-		});
+	let end = start
+		.checked_add(len)
+		.ok_or(BinError::LengthOverflow(len as u64))?;
+	buffer.resize(end, 0);
+	let result = write(OutputRegion {
+		dst: &mut buffer[start..end],
+	});
+	if result.is_err() {
+		buffer.truncate(start);
 	}
-	// SAFETY: `UninitRegion` only hands out disjoint sub-slices of `dst` and
-	// `UninitSliceWriter::finish` consumes itself, crediting `dst.len()` to
-	// `written` only after every byte in that sub-slice was initialized.
-	// Thus `written.get() == len` proves all `len` bytes in `start..start+len`
-	// are initialized.
-	unsafe {
-		buffer.set_len(start + len);
-	}
-	Ok(())
+	result
 }
 
 #[doc(hidden)]
-pub struct UninitSliceWriter<'a> {
-	dst: &'a mut [MaybeUninit<u8>],
+pub struct SliceWriter<'a> {
+	dst: &'a mut [u8],
 	pos: usize,
-	written: Option<&'a Cell<usize>>,
 }
 
-impl<'a> UninitSliceWriter<'a> {
+impl<'a> SliceWriter<'a> {
 	#[inline]
 	pub fn empty() -> Self {
 		Self {
 			dst: &mut [],
 			pos: 0,
-			written: None,
 		}
 	}
 
@@ -830,7 +792,7 @@ impl<'a> UninitSliceWriter<'a> {
 				actual: pos.saturating_add(1),
 			});
 		};
-		slot.write(byte);
+		*slot = byte;
 		self.pos = pos + 1;
 		Ok(())
 	}
@@ -838,7 +800,7 @@ impl<'a> UninitSliceWriter<'a> {
 	#[inline(always)]
 	pub fn write_fixed<const N: usize>(&mut self, bytes: [u8; N]) -> BinResult<()> {
 		let (pos, end) = self.reserve_span(N)?;
-		self.dst[pos..end].copy_from_slice(&bytes.map(MaybeUninit::new));
+		self.dst[pos..end].copy_from_slice(&bytes);
 		self.pos = end;
 		Ok(())
 	}
@@ -850,30 +812,22 @@ impl<'a> UninitSliceWriter<'a> {
 			return Ok(());
 		}
 		let (pos, end) = self.reserve_span(len)?;
-		// SAFETY: `end <= self.dst.len()` checked above; `src` is a shared borrow
-		// disjoint from `self.dst`.
-		unsafe {
-			std::ptr::copy_nonoverlapping(
-				src.as_ptr(),
-				self.dst.as_mut_ptr().add(pos).cast::<u8>(),
-				len,
-			);
-		}
+		self.dst[pos..end].copy_from_slice(src);
 		self.pos = end;
 		Ok(())
 	}
 
 	#[inline(always)]
-	fn copy_head_tail<const N: usize>(src: &[u8], dst: &mut [MaybeUninit<u8>]) {
+	fn copy_head_tail<const N: usize>(src: &[u8], dst: &mut [u8]) {
 		if let (Some(sh), Some(dh)) =
 			(src.first_chunk::<N>(), dst.first_chunk_mut::<N>())
 		{
-			*dh = sh.map(MaybeUninit::new);
+			*dh = *sh;
 		}
 		if let (Some(st), Some(dt)) =
 			(src.last_chunk::<N>(), dst.last_chunk_mut::<N>())
 		{
-			*dt = st.map(MaybeUninit::new);
+			*dt = *st;
 		}
 	}
 
@@ -886,12 +840,12 @@ impl<'a> UninitSliceWriter<'a> {
 			let (sc, _) = src.as_chunks::<16>();
 			let (dc, _) = dst.as_chunks_mut::<16>();
 			for (sa, da) in sc.iter().zip(dc.iter_mut()) {
-				*da = sa.map(MaybeUninit::new);
+				*da = *sa;
 			}
 			if let (Some(st), Some(dt)) =
 				(src.last_chunk::<16>(), dst.last_chunk_mut::<16>())
 			{
-				*dt = st.map(MaybeUninit::new);
+				*dt = *st;
 			}
 		} else if len >= 8 {
 			Self::copy_head_tail::<8>(src, dst);
@@ -900,7 +854,7 @@ impl<'a> UninitSliceWriter<'a> {
 		} else if len >= 2 {
 			Self::copy_head_tail::<2>(src, dst);
 		} else if let (Some(&b), Some(slot)) = (src.first(), dst.first_mut()) {
-			slot.write(b);
+			*slot = b;
 		}
 		self.pos = end;
 		Ok(())
@@ -973,7 +927,7 @@ impl<'a> UninitSliceWriter<'a> {
 		let (pos, end) = self.reserve_span(byte_len)?;
 		let mut written = 0usize;
 		for (slot, value) in self.dst[pos..end].chunks_exact_mut(N).zip(values) {
-			slot.copy_from_slice(&to_bytes(value).map(MaybeUninit::new));
+			slot.copy_from_slice(&to_bytes(value));
 			written += N;
 		}
 		if written != byte_len {
@@ -994,18 +948,15 @@ impl<'a> UninitSliceWriter<'a> {
 				actual: self.pos,
 			});
 		}
-		if let Some(written) = self.written {
-			written.set(written.get() + self.pos);
-		}
 		Ok(())
 	}
 }
 
 #[doc(hidden)]
 pub struct DirectColumnWriter<'a> {
-	pub w0: UninitSliceWriter<'a>,
-	pub w1: UninitSliceWriter<'a>,
-	pub w2: UninitSliceWriter<'a>,
+	pub w0: SliceWriter<'a>,
+	pub w1: SliceWriter<'a>,
+	pub w2: SliceWriter<'a>,
 	pub all_1byte: bool,
 }
 
@@ -1013,19 +964,19 @@ impl<'a> DirectColumnWriter<'a> {
 	#[inline]
 	pub fn empty() -> Self {
 		Self {
-			w0: UninitSliceWriter::empty(),
-			w1: UninitSliceWriter::empty(),
-			w2: UninitSliceWriter::empty(),
+			w0: SliceWriter::empty(),
+			w1: SliceWriter::empty(),
+			w2: SliceWriter::empty(),
 			all_1byte: true,
 		}
 	}
 
 	#[inline]
-	pub fn single(region: UninitRegion<'a>) -> Self {
+	pub fn single(region: OutputRegion<'a>) -> Self {
 		Self {
 			w0: region.into_writer(),
-			w1: UninitSliceWriter::empty(),
-			w2: UninitSliceWriter::empty(),
+			w1: SliceWriter::empty(),
+			w2: SliceWriter::empty(),
 			all_1byte: true,
 		}
 	}
