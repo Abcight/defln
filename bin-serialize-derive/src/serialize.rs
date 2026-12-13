@@ -588,7 +588,36 @@ fn expand_reordered_struct_columnar(
 		};
 	}
 
-	let total_slots = fields.len();
+	let has_skipped = fields.iter().any(|f| f.skipped);
+	let type_param_names: std::collections::HashSet<String> = generics
+		.type_params()
+		.map(|p| p.ident.to_string())
+		.collect();
+	let mentions_type_param = |ty: &syn::Type| -> bool {
+		if type_param_names.is_empty() {
+			return false;
+		}
+		fn scan(
+			stream: proc_macro2::TokenStream,
+			names: &std::collections::HashSet<String>,
+		) -> bool {
+			for tree in stream {
+				match tree {
+					proc_macro2::TokenTree::Ident(id)
+						if names.contains(&id.to_string()) =>
+					{
+						return true;
+					}
+					proc_macro2::TokenTree::Group(g) if scan(g.stream(), names) => {
+						return true;
+					}
+					_ => {}
+				}
+			}
+			false
+		}
+		scan(quote::ToTokens::to_token_stream(ty), &type_param_names)
+	};
 	let mut min_bytes_terms = Vec::new();
 	let mut all_hints = Vec::new();
 	let mut all_direct_checks = Vec::new();
@@ -615,82 +644,41 @@ fn expand_reordered_struct_columnar(
 	let mut var_len = Vec::new();
 	let mut fixed_len_at = Vec::new();
 	let mut var_len_at = Vec::new();
-	let mut fixed_deser = Vec::new();
-	let mut var_deser = Vec::new();
 	let mut cursor_decls = Vec::new();
 	let mut cursor_open_fixed = Vec::new();
 	let mut cursor_open_var = Vec::new();
+	let mut cursor_open_seq_par_fixed = Vec::new();
+	let mut cursor_open_seq_par_var = Vec::new();
 	let mut cursor_unwraps = Vec::new();
 	let mut cursor_inits = Vec::new();
-	let mut fixed_deser_par_seq = Vec::new();
-	let mut var_deser_par_seq = Vec::new();
-	let mut drop_loops = Vec::new();
-	let mut skip_inits = Vec::new();
+	let mut cursor_idents = Vec::new();
 	let mut elem_slots = Vec::new();
 	let mut elem_fixed = Vec::new();
 	let mut elem_var = Vec::new();
 	let mut elem_inits = Vec::new();
 
-	// Parallel column-decode pieces (used when `#[bin_serialize(par)]` & active >= 2).
+	// Parallel row-chunk pieces (used when `#[bin_serialize(par)]` & active >= 2).
 	let mut par_send_checks = Vec::new();
-	let mut par_scan_decls = Vec::new();
-	let mut par_scan_fixed = Vec::new();
-	let mut par_scan_var = Vec::new();
-	let mut par_res_decls = Vec::new();
-	let mut par_needs_scope_checks = Vec::new();
-	let mut par_spawn_earlier = Vec::new();
-	let mut par_inline_all = Vec::new();
-	let mut par_take = Vec::new();
-	let mut par_last = quote! {};
-	let last_active_idx = active.len() - 1;
+	let mut par_cursor_decls = Vec::new();
+	let mut par_cursor_open_fixed = Vec::new();
+	let mut par_cursor_open_var = Vec::new();
+	let mut par_split_steps = Vec::new();
+	let mut par_left_idents = Vec::new();
+	let mut par_right_idents = Vec::new();
+	let mut par_active_nexts = Vec::new();
+	let mut par_active_val_idents = Vec::new();
+	let mut par_build_inits = Vec::new();
 
-	for field in fields {
+	for field in &active {
 		let ty = field.ty;
-		let slot_idx = field.index;
-		let drop_place = field.access(quote! { (*__bin_ptr.add(__bin_i)) });
-		drop_loops.push(quote! {
-			if const { ::std::mem::needs_drop::<#ty>() } {
-				let __bin_written =
-					__bin_counts[#slot_idx].load(::std::sync::atomic::Ordering::Acquire);
-				for __bin_i in 0..__bin_written {
-					unsafe {
-						::std::ptr::drop_in_place(::std::ptr::addr_of_mut!(#drop_place));
-					}
-				}
-			}
-		});
-		if field.skipped {
-			let skip_place =
-				field.access(quote! { (*__bin_ptr.as_ptr().add(__bin_idx)) });
-			skip_inits.push(quote! {
-				{
-					let mut __bin_tracker = __bin_guard.tracker(#slot_idx);
-					for __bin_idx in 0..count {
-						unsafe {
-							::std::ptr::addr_of_mut!(#skip_place)
-								.write(::std::default::Default::default());
-						}
-						if const { ::std::mem::needs_drop::<#ty>() } {
-							__bin_tracker.mark_written(__bin_idx);
-						}
-					}
-				}
-			});
-		}
-	}
-
-	for (active_idx, field) in active.iter().enumerate() {
-		let ty = field.ty;
-		let slot_idx = field.index;
 		let fixed = field_is_fixed(crate_path, ty);
 		let access_item = field.access(quote! { __bin_item });
-		let write_place =
-			field.access(quote! { (*__bin_ptr.as_ptr().add(__bin_idx)) });
 		let seq_alg =
 			quote! { <#ty as #crate_path::BinSerialize>::SequenceAlgorithm };
 		let elem_slot = format_ident!("__bin_elem_{}", field.index);
 		let cursor_slot = format_ident!("__bin_cur_{}", field.index);
 		let m_ident = format_ident!("__bin_m_{}", field.index);
+		cursor_idents.push(cursor_slot.clone());
 		cursor_decls.push(quote! {
 			let mut #cursor_slot: ::std::option::Option<
 				<#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::Cursor<'_>,
@@ -704,8 +692,21 @@ fn expand_reordered_struct_columnar(
 				)?,
 			);
 		};
+		let open_seq_par_step = quote! {
+			#cursor_slot = ::std::option::Option::Some({
+				let mut __bin_c =
+					<#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::open_cursor_par(
+						reader,
+						count,
+					)?;
+				#crate_path::__private::ColumnCursor::prepare(&mut __bin_c)?;
+				__bin_c
+			});
+		};
 		cursor_open_fixed.push(quote! { if #fixed { #open_step } });
 		cursor_open_var.push(quote! { if !#fixed { #open_step } });
+		cursor_open_seq_par_fixed.push(quote! { if #fixed { #open_seq_par_step } });
+		cursor_open_seq_par_var.push(quote! { if !#fixed { #open_seq_par_step } });
 		cursor_unwraps.push(quote! {
 			let mut #cursor_slot = #cursor_slot.ok_or(#crate_path::BinError::InvalidValue {
 				type_name: ::std::any::type_name::<Self>(),
@@ -868,27 +869,6 @@ fn expand_reordered_struct_columnar(
 				.checked_add(__bin_len)
 				.ok_or(#crate_path::BinError::LengthOverflow(__bin_len as u64))?;
 		};
-		let make_deser_step = |decode_method: proc_macro2::TokenStream| {
-			quote! {
-				{
-					let mut __bin_tracker = __bin_guard.tracker(#slot_idx);
-					<#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::#decode_method(
-						reader,
-						count,
-						|__bin_idx, __bin_val| {
-							unsafe {
-								::std::ptr::addr_of_mut!(#write_place).write(__bin_val);
-							}
-							if const { ::std::mem::needs_drop::<#ty>() } {
-								__bin_tracker.mark_written(__bin_idx);
-							}
-						},
-					)?;
-				}
-			}
-		};
-		let deser_step = make_deser_step(quote! { decode_column_into });
-		let deser_par_seq_step = make_deser_step(quote! { decode_column_par_into });
 		let elem_step = quote! {
 			#elem_slot = ::std::option::Option::Some(
 				<#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::deserialize_column_element(
@@ -915,11 +895,6 @@ fn expand_reordered_struct_columnar(
 		fixed_len_at.push(quote! { if #fixed { #len_at_step } });
 		var_len_at.push(quote! { if !#fixed { #len_at_step } });
 
-		fixed_deser.push(quote! { if #fixed { #deser_step } });
-		var_deser.push(quote! { if !#fixed { #deser_step } });
-		fixed_deser_par_seq.push(quote! { if #fixed { #deser_par_seq_step } });
-		var_deser_par_seq.push(quote! { if !#fixed { #deser_par_seq_step } });
-
 		elem_slots.push(quote! {
 			let mut #elem_slot: ::std::option::Option<#ty> = ::std::option::Option::None;
 		});
@@ -930,86 +905,57 @@ fn expand_reordered_struct_columnar(
 			par_send_checks.push(quote! {
 				#crate_path::__private::assert_send::<#ty>();
 			});
-			let start = format_ident!("__bin_col_{active_idx}_start");
-			let end = format_ident!("__bin_col_{active_idx}_end");
-			let res = format_ident!("__bin_col_{active_idx}_res");
-			par_scan_decls.push(quote! {
-				let mut #start = 0usize;
-				let mut #end = 0usize;
-			});
-			let scan_step = quote! {
-				#start = __bin_cursor;
-				let __bin_len = <#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::column_serialized_len_at(
-					__bin_bytes,
-					__bin_cursor,
-					count,
-				)?;
-				__bin_cursor = __bin_cursor
-					.checked_add(__bin_len)
-					.ok_or(#crate_path::BinError::LengthOverflow(__bin_len as u64))?;
-				#end = __bin_cursor;
-			};
-			par_scan_fixed.push(quote! { if #fixed { #scan_step } });
-			par_scan_var.push(quote! { if !#fixed { #scan_step } });
-			par_res_decls.push(quote! {
-				let mut #res: ::std::option::Option<#crate_path::BinResult<()>> =
-					::std::option::Option::None;
-			});
-			let decode_col_with_tracker = quote! {
-				(|| -> #crate_path::BinResult<()> {
-					let mut __bin_col_reader =
-						#crate_path::BinReader::new(&__bin_bytes[#start..#end]);
-					<#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::decode_column_par_into(
-						&mut __bin_col_reader,
-						count,
-						|__bin_idx, __bin_val| {
-							unsafe {
-								::std::ptr::addr_of_mut!(#write_place).write(__bin_val);
-							}
-							if const { ::std::mem::needs_drop::<#ty>() } {
-								__bin_tracker.mark_written(__bin_idx);
-							}
-						},
-					)?;
-					if !__bin_col_reader.is_empty() {
-						return ::std::result::Result::Err(#crate_path::BinError::TrailingBytes(
-							__bin_col_reader.remaining(),
-						));
-					}
-					::std::result::Result::Ok(())
-				})()
-			};
-			par_inline_all.push(quote! {
-				{
-					let mut __bin_tracker = __bin_guard.tracker(#slot_idx);
-					#res = ::std::option::Option::Some(#decode_col_with_tracker);
-				}
-			});
-			if active_idx < last_active_idx {
-				par_needs_scope_checks.push(quote! { || (#end - #start > 256) });
-				par_spawn_earlier.push(quote! {
-					if #end - #start <= 256 {
-						let mut __bin_tracker = #crate_path::__private::ColumnTracker::new(&__bin_counts[#slot_idx]);
-						#res = ::std::option::Option::Some(#decode_col_with_tracker);
-					} else {
-						let __bin_slot = &mut #res;
-						let mut __bin_tracker = #crate_path::__private::ColumnTracker::new(&__bin_counts[#slot_idx]);
-						scope.spawn(move |_| {
-							*__bin_slot = ::std::option::Option::Some(#decode_col_with_tracker);
-						});
-					}
+			let open_par_step = if mentions_type_param(ty) {
+				par_cursor_decls.push(quote! {
+					let mut #cursor_slot: ::std::option::Option<
+						#crate_path::__private::VecDequeCursor<#ty>,
+					> = ::std::option::Option::None;
 				});
+				quote! {
+					#cursor_slot = ::std::option::Option::Some(
+						#crate_path::__private::VecDequeCursor(
+							<#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::deserialize_column_par(
+								reader,
+								count,
+							)?
+							.into(),
+						),
+					);
+				}
 			} else {
-				par_last = quote! {
-					{
-						let mut __bin_tracker = #crate_path::__private::ColumnTracker::new(&__bin_counts[#slot_idx]);
-						#res = ::std::option::Option::Some(#decode_col_with_tracker);
-					}
-				};
-			}
-			par_take.push(quote! {
-				#res.ok_or(#crate_path::BinError::PromiseCanceled)??;
+				par_cursor_decls.push(quote! {
+					let mut #cursor_slot: ::std::option::Option<
+						<#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::Cursor<'_>,
+					> = ::std::option::Option::None;
+				});
+				quote! {
+					#cursor_slot = ::std::option::Option::Some(
+						<#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::open_cursor_par(
+							reader,
+							count,
+						)?,
+					);
+				}
+			};
+			par_cursor_open_fixed.push(quote! { if #fixed { #open_par_step } });
+			par_cursor_open_var.push(quote! { if !#fixed { #open_par_step } });
+			let left_ident = format_ident!("__bin_l_{}", field.index);
+			let right_ident = format_ident!("__bin_r_{}", field.index);
+			par_split_steps.push(quote! {
+				let (#left_ident, #right_ident) =
+					#crate_path::__private::ColumnCursor::split_at(
+						#cursor_slot,
+						__bin_mid,
+						__bin_total,
+					)?;
 			});
+			par_left_idents.push(left_ident);
+			par_right_idents.push(right_ident);
+			par_active_nexts.push(quote! {
+				#crate_path::__private::ColumnCursor::next_item(&mut #cursor_slot)?
+			});
+			let val_ident = format_ident!("__bin_v_{}", field.index);
+			par_active_val_idents.push(val_ident);
 		}
 	}
 
@@ -1019,9 +965,12 @@ fn expand_reordered_struct_columnar(
 				.push(field.init(quote! { ::std::default::Default::default() }));
 			cursor_inits
 				.push(field.init(quote! { ::std::default::Default::default() }));
+			par_build_inits
+				.push(field.init(quote! { ::std::default::Default::default() }));
 		} else {
 			let elem_slot = format_ident!("__bin_elem_{}", field.index);
 			let cursor_slot = format_ident!("__bin_cur_{}", field.index);
+			let val_ident = format_ident!("__bin_v_{}", field.index);
 			elem_inits.push(field.init(quote! {
 				#elem_slot.ok_or(#crate_path::BinError::InvalidValue {
 					type_name: ::std::any::type_name::<Self>(),
@@ -1031,11 +980,13 @@ fn expand_reordered_struct_columnar(
 			cursor_inits.push(field.init(quote! {
 				#crate_path::__private::ColumnCursor::next_item(&mut #cursor_slot)?
 			}));
+			par_build_inits.push(field.init(quote! { #val_ident }));
 		}
 	}
 
 	let build_elem = construct_self(kind, &elem_inits);
 	let build_from_cursors = construct_self(kind, &cursor_inits);
+	let build_from_par_vals = construct_self(kind, &par_build_inits);
 
 	let reserve_block = quote! {
 		let __bin_min_hint =
@@ -1060,51 +1011,103 @@ fn expand_reordered_struct_columnar(
 		}
 	};
 
-	let guard_init = quote! {
-		let __bin_guard = #crate_path::__private::ColumnInitGuard::<Self, #total_slots, _>::new(
-			count,
-			|__bin_ptr, __bin_counts| {
-				#(#drop_loops)*
-			},
-		);
-		let __bin_ptr = __bin_guard.base_ptr();
-	};
-
 	let deser_par_body = if parallel_struct_enabled {
-		quote! {
-			#(#par_send_checks)*
-			#min_bytes_check
-			let __bin_bytes = reader.bytes();
-			let __bin_base = reader.position();
-			let mut __bin_cursor = __bin_base;
-			#(#par_scan_decls)*
-			#(#par_scan_fixed)*
-			#(#par_scan_var)*
-			#guard_init
-			#(#par_res_decls)*
-			let __bin_needs_scope = false #(#par_needs_scope_checks)*;
-			if __bin_needs_scope {
-				let __bin_counts = __bin_guard.counts();
-				#crate_path::__private::par::scope(|scope| {
-					#(#par_spawn_earlier)*
-					#par_last
-				});
-			} else {
-				#(#par_inline_all)*
+		let split_fn = quote! {
+			|(#(#cursor_idents,)*), __bin_mid, __bin_total| {
+				#(#par_split_steps)*
+				::std::result::Result::Ok((
+					(#(#par_left_idents,)*),
+					(#(#par_right_idents,)*),
+				))
 			}
-			reader.skip(__bin_cursor - __bin_base)?;
-			#(#par_take)*
-			#(#skip_inits)*
-			::std::result::Result::Ok(unsafe { __bin_guard.into_vec() })
+		};
+		if !has_skipped {
+			quote! {
+				#(#par_send_checks)*
+				#min_bytes_check
+				let __bin_start_pos = reader.position();
+				#(#par_cursor_decls)*
+				#(#par_cursor_open_fixed)*
+				#(#par_cursor_open_var)*
+				let __bin_wire_bytes = reader.position() - __bin_start_pos;
+				#(#cursor_unwraps)*
+				#crate_path::__private::decode_column_cursor_par(
+					(#(#cursor_idents,)*),
+					count,
+					__bin_wire_bytes,
+					#split_fn,
+					|(#(mut #cursor_idents,)*), __bin_n| {
+						#(#crate_path::__private::ColumnCursor::prepare(&mut #cursor_idents)?;)*
+						let mut __bin_out = ::std::vec::Vec::with_capacity(__bin_n);
+						for _ in 0..__bin_n {
+							let __bin_val = #build_from_cursors;
+							if __bin_out.len() == __bin_out.capacity() {
+								return ::std::result::Result::Err(
+									#crate_path::BinError::LengthOverflow(__bin_n as u64),
+								);
+							}
+							__bin_out.push(__bin_val);
+						}
+						::std::result::Result::Ok(__bin_out)
+					},
+				)
+			}
+		} else {
+			quote! {
+				#(#par_send_checks)*
+				#min_bytes_check
+				let __bin_start_pos = reader.position();
+				#(#par_cursor_decls)*
+				#(#par_cursor_open_fixed)*
+				#(#par_cursor_open_var)*
+				let __bin_wire_bytes = reader.position() - __bin_start_pos;
+				#(#cursor_unwraps)*
+				let __bin_rows = #crate_path::__private::decode_column_cursor_par(
+					(#(#cursor_idents,)*),
+					count,
+					__bin_wire_bytes,
+					#split_fn,
+					|(#(mut #cursor_idents,)*), __bin_n| {
+						#(#crate_path::__private::ColumnCursor::prepare(&mut #cursor_idents)?;)*
+						let mut __bin_out = ::std::vec::Vec::with_capacity(__bin_n);
+						for _ in 0..__bin_n {
+							let __bin_row = (#(#par_active_nexts,)*);
+							if __bin_out.len() == __bin_out.capacity() {
+								return ::std::result::Result::Err(
+									#crate_path::BinError::LengthOverflow(__bin_n as u64),
+								);
+							}
+							__bin_out.push(__bin_row);
+						}
+						::std::result::Result::Ok(__bin_out)
+					},
+				)?;
+				::std::result::Result::Ok(
+					__bin_rows
+						.into_iter()
+						.map(|(#(#par_active_val_idents,)*)| #build_from_par_vals)
+						.collect(),
+				)
+			}
 		}
 	} else {
 		quote! {
 			#min_bytes_check
-			#guard_init
-			#(#fixed_deser_par_seq)*
-			#(#var_deser_par_seq)*
-			#(#skip_inits)*
-			::std::result::Result::Ok(unsafe { __bin_guard.into_vec() })
+			#(#cursor_decls)*
+			#(#cursor_open_seq_par_fixed)*
+			#(#cursor_open_seq_par_var)*
+			#(#cursor_unwraps)*
+			let mut __bin_out = ::std::vec::Vec::with_capacity(count);
+			for _ in 0..count {
+				let __bin_val = #build_from_cursors;
+				if __bin_out.len() == __bin_out.capacity() {
+					return ::std::result::Result::Err(
+						#crate_path::BinError::LengthOverflow(count as u64),
+					);
+				}
+				__bin_out.push(__bin_val);
+			}
+			::std::result::Result::Ok(__bin_out)
 		}
 	};
 
@@ -1210,7 +1213,7 @@ fn expand_reordered_struct_columnar(
 	let fallback_refs = make_fixed_direct_and_var(true);
 
 	quote! {
-		#[allow(unused_variables, unused_mut, unsafe_code)]
+		#[allow(unused_variables, unused_mut)]
 		impl #impl_generics #crate_path::__private::ColumnarSequence for #type_ident #ty_generics #where_clause {
 			#[inline]
 			fn min_column_bytes(count: usize) -> ::std::option::Option<usize> {

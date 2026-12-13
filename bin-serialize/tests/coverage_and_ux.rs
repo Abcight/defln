@@ -2780,3 +2780,338 @@ fn flattened_columnar_nested_vecs_round_trip_and_drop_safety() {
 		);
 	}
 }
+
+#[forbid(unsafe_code)]
+mod forbid_unsafe_derive_checks {
+	use std::rc::Rc;
+
+	use bin_serialize::{BinSerialize, from_bytes, from_bytes_par, to_bytes};
+
+	#[derive(Debug, Clone, PartialEq, BinSerialize)]
+	struct ForbidNormal {
+		id: u64,
+		flag: bool,
+		opt: Option<String>,
+		items: Vec<u32>,
+	}
+
+	#[derive(Debug, Clone, Copy, PartialEq, BinSerialize)]
+	#[bin_serialize(fixed)]
+	struct ForbidFixed {
+		x: u32,
+		y: f32,
+		ok: bool,
+	}
+
+	#[derive(Debug, Clone, PartialEq, BinSerialize)]
+	#[bin_serialize(par)]
+	struct ForbidPar {
+		id: u64,
+		label: String,
+		values: Vec<u16>,
+	}
+
+	#[derive(Debug, PartialEq, BinSerialize)]
+	#[bin_serialize(par)]
+	struct ForbidParSkipped {
+		id: u32,
+		text: String,
+		#[bin_serialize(skip)]
+		local: Rc<u32>,
+	}
+
+	#[derive(Debug, Clone, PartialEq, BinSerialize)]
+	#[bin_serialize(par)]
+	struct ForbidParGeneric<T> {
+		head: u32,
+		payload: T,
+	}
+
+	#[derive(Debug, Clone, Copy, PartialEq, Eq, BinSerialize)]
+	enum ForbidUnitEnum {
+		Alpha,
+		Beta,
+		Gamma,
+	}
+
+	#[derive(Debug, Clone, PartialEq, BinSerialize)]
+	enum ForbidDataEnum {
+		Empty,
+		Number(u32),
+		Named { tag: String, active: bool },
+	}
+
+	#[test]
+	fn derived_types_compile_and_roundtrip_under_forbid_unsafe() {
+		let normals = vec![
+			ForbidNormal {
+				id: 1,
+				flag: true,
+				opt: Some(String::from("hello")),
+				items: vec![10, 20],
+			},
+			ForbidNormal {
+				id: 2,
+				flag: false,
+				opt: None,
+				items: Vec::new(),
+			},
+		];
+		let bytes = to_bytes(&normals).unwrap();
+		assert_eq!(from_bytes::<Vec<ForbidNormal>>(&bytes), Ok(normals.clone()));
+		assert_eq!(from_bytes_par::<Vec<ForbidNormal>>(&bytes), Ok(normals));
+
+		let fixed = vec![
+			ForbidFixed {
+				x: 7,
+				y: 1.5,
+				ok: true,
+			},
+			ForbidFixed {
+				x: 9,
+				y: -2.0,
+				ok: false,
+			},
+		];
+		let bytes = to_bytes(&fixed).unwrap();
+		assert_eq!(from_bytes::<Vec<ForbidFixed>>(&bytes), Ok(fixed.clone()));
+		assert_eq!(from_bytes_par::<Vec<ForbidFixed>>(&bytes), Ok(fixed));
+
+		let pars = vec![
+			ForbidPar {
+				id: 42,
+				label: String::from("par"),
+				values: vec![1, 2, 3],
+			},
+			ForbidPar {
+				id: 43,
+				label: String::from("row"),
+				values: vec![4, 5],
+			},
+		];
+		let bytes = to_bytes(&pars).unwrap();
+		assert_eq!(from_bytes::<Vec<ForbidPar>>(&bytes), Ok(pars.clone()));
+		assert_eq!(from_bytes_par::<Vec<ForbidPar>>(&bytes), Ok(pars));
+
+		let skipped = vec![
+			ForbidParSkipped {
+				id: 1,
+				text: String::from("one"),
+				local: Rc::new(0),
+			},
+			ForbidParSkipped {
+				id: 2,
+				text: String::from("two"),
+				local: Rc::new(0),
+			},
+		];
+		let bytes = to_bytes(&skipped).unwrap();
+		assert_eq!(from_bytes::<Vec<ForbidParSkipped>>(&bytes), Ok(skipped));
+		assert_eq!(
+			from_bytes_par::<Vec<ForbidParSkipped>>(&bytes)
+				.unwrap()
+				.len(),
+			2
+		);
+
+		let generic = vec![
+			ForbidParGeneric {
+				head: 1,
+				payload: String::from("gen-a"),
+			},
+			ForbidParGeneric {
+				head: 2,
+				payload: String::from("gen-b"),
+			},
+		];
+		let bytes = to_bytes(&generic).unwrap();
+		assert_eq!(
+			from_bytes::<Vec<ForbidParGeneric<String>>>(&bytes),
+			Ok(generic.clone())
+		);
+		assert_eq!(
+			from_bytes_par::<Vec<ForbidParGeneric<String>>>(&bytes),
+			Ok(generic)
+		);
+
+		let units = vec![
+			ForbidUnitEnum::Alpha,
+			ForbidUnitEnum::Gamma,
+			ForbidUnitEnum::Beta,
+		];
+		let bytes = to_bytes(&units).unwrap();
+		assert_eq!(from_bytes_par::<Vec<ForbidUnitEnum>>(&bytes), Ok(units));
+
+		let data = vec![
+			ForbidDataEnum::Empty,
+			ForbidDataEnum::Number(99),
+			ForbidDataEnum::Named {
+				tag: String::from("ok"),
+				active: true,
+			},
+		];
+		let bytes = to_bytes(&data).unwrap();
+		assert_eq!(from_bytes_par::<Vec<ForbidDataEnum>>(&bytes), Ok(data));
+	}
+}
+
+#[test]
+fn par_column_cursor_split_at_and_deferred_utf8_across_all_cursors() {
+	#[derive(Debug, Clone, Copy, PartialEq, Eq, BinSerialize)]
+	enum TwoWayUnit {
+		Off,
+		On,
+	}
+
+	#[derive(Debug, Clone, Copy, PartialEq, Eq, BinSerialize)]
+	enum FiveWayUnit {
+		A,
+		B,
+		C,
+		D,
+		E,
+	}
+
+	#[derive(Debug, Clone, Copy, PartialEq, Eq, BinSerialize)]
+	#[bin_serialize(fixed)]
+	struct InnerFixed {
+		a: u16,
+		b: u8,
+	}
+
+	#[derive(Debug, Clone, PartialEq, Eq, BinSerialize)]
+	#[bin_serialize(par)]
+	struct ParFullCursorRow {
+		id: u64,
+		flag: bool,
+		opt_bool: Option<bool>,
+		opt_opt: Option<Option<u32>>,
+		opt_text: Option<String>,
+		text: String,
+		bits: Vec<bool>,
+		tags: Vec<String>,
+		res: Result<String, u32>,
+		two_way: TwoWayUnit,
+		five_way: FiveWayUnit,
+		nested: InnerFixed,
+	}
+
+	// Non-multiple-of-64 row count and > 128 KiB wire size so
+	// `decode_column_cursor_par` exercises multi-core `rayon::join` + `split_at`
+	// across every cursor implementation (including arbitrary non-byte-aligned
+	// bit splits in `Option<bool>`, `Option<Option<u32>>`, and `Vec<bool>`).
+	let count = 1_537usize;
+	let rows: Vec<ParFullCursorRow> = (0..count)
+		.map(|i| {
+			let text = match i % 4 {
+				0 => String::new(),
+				1 => format!("short-{i}"),
+				2 => format!("payload-{i:04}-{}", "x".repeat(64 + (i % 37))),
+				_ => format!("utf8-{i:04}-{}", "🦀🚀".repeat(12 + (i % 5))),
+			};
+			ParFullCursorRow {
+				id: i as u64 * 13 + 7,
+				flag: (i % 3) == 0,
+				opt_bool: match i % 5 {
+					0 => None,
+					1 | 2 => Some(true),
+					_ => Some(false),
+				},
+				opt_opt: match i % 7 {
+					0 => None,
+					1 | 2 => Some(None),
+					_ => Some(Some(i as u32 * 11)),
+				},
+				opt_text: (i % 3 != 0)
+					.then(|| format!("opt-text-{i:04}-{}", "a".repeat(20))),
+				text,
+				bits: (0..(i % 13)).map(|b| ((i + b) & 1) == 1).collect(),
+				tags: (0..(i % 4))
+					.map(|t| format!("tag-{i}-{t}-{}", "z".repeat(8 + t * 5)))
+					.collect(),
+				res: if i % 4 == 0 {
+					Err(i as u32)
+				} else {
+					Ok(format!("ok-{i:04}-{}", "k".repeat(18)))
+				},
+				two_way: if (i & 1) == 0 {
+					TwoWayUnit::Off
+				} else {
+					TwoWayUnit::On
+				},
+				five_way: match i % 5 {
+					0 => FiveWayUnit::A,
+					1 => FiveWayUnit::B,
+					2 => FiveWayUnit::C,
+					3 => FiveWayUnit::D,
+					_ => FiveWayUnit::E,
+				},
+				nested: InnerFixed {
+					a: (i * 3) as u16,
+					b: (i % 251) as u8,
+				},
+			}
+		})
+		.collect();
+
+	let encoded = to_bytes(&rows).unwrap();
+	assert!(
+		encoded.len() > 128 * 1024,
+		"expected >128 KiB wire payload to trigger parallel chunk split, got {} B",
+		encoded.len()
+	);
+	assert_eq!(encoded.len(), rows.serialized_len().unwrap());
+	assert_eq!(
+		<Vec<ParFullCursorRow> as BinSerialize>::serialized_len_at(&encoded, 0)
+			.unwrap(),
+		encoded.len()
+	);
+	assert_eq!(
+		from_bytes::<Vec<ParFullCursorRow>>(&encoded),
+		Ok(rows.clone())
+	);
+	assert_eq!(from_bytes_par::<Vec<ParFullCursorRow>>(&encoded), Ok(rows));
+
+	// Corrupt a UTF-8 payload byte in the second half (around row 1,200) and verify
+	// deferred `prepare()` catches and propagates `InvalidUtf8` through `rayon::join`.
+	let needle = b"payload-1202-";
+	let pos = encoded
+		.windows(needle.len())
+		.position(|w| w == needle)
+		.expect("needle present in encoded payload");
+	let mut corrupt = encoded.clone();
+	corrupt[pos + needle.len()] = 0xFF;
+	assert_eq!(
+		from_bytes::<Vec<ParFullCursorRow>>(&corrupt),
+		Err(BinError::InvalidUtf8)
+	);
+	assert_eq!(
+		from_bytes_par::<Vec<ParFullCursorRow>>(&corrupt),
+		Err(BinError::InvalidUtf8)
+	);
+
+	// Also exercise the parallel `has_skipped` path (returning tuple rows from workers
+	// so `!Send` skipped fields are reconstructed safely on the caller thread).
+	#[derive(Debug, PartialEq, Eq, BinSerialize)]
+	#[bin_serialize(par)]
+	struct ParSkippedLargeRow {
+		id: u64,
+		body: String,
+		#[bin_serialize(skip)]
+		local: Rc<u32>,
+	}
+
+	let skipped_rows: Vec<ParSkippedLargeRow> = (0..1_200usize)
+		.map(|i| ParSkippedLargeRow {
+			id: i as u64,
+			body: format!("body-{i:04}-{}", "m".repeat(120)),
+			local: Rc::new(0),
+		})
+		.collect();
+	let skipped_bytes = to_bytes(&skipped_rows).unwrap();
+	assert!(skipped_bytes.len() > 128 * 1024);
+	assert_eq!(
+		from_bytes_par::<Vec<ParSkippedLargeRow>>(&skipped_bytes),
+		Ok(skipped_rows)
+	);
+}

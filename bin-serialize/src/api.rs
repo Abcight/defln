@@ -5,10 +5,10 @@ use crate::format::{
 };
 use crate::reader::BinReader;
 use std::cell::Cell;
+use std::collections::VecDeque;
 use std::mem::MaybeUninit;
 #[cfg(feature = "parallel")]
 use std::ops::Range;
-use std::sync::atomic::{AtomicUsize, Ordering};
 #[cfg(feature = "parallel")]
 use std::sync::{Arc, mpsc};
 
@@ -313,54 +313,6 @@ pub(crate) mod sealed {
 			split_flat_vec(flat, lengths_bytes, count)
 		}
 
-		fn decode_flattened_slices_into<F>(
-			reader: &mut BinReader<'_>,
-			lengths_bytes: &[u8],
-			count: usize,
-			total_elems: usize,
-			mut write_at: F,
-		) -> BinResult<()>
-		where
-			F: FnMut(usize, Vec<T::DeserTarget>),
-		{
-			for (idx, value) in Self::deserialize_flattened_slices(
-				reader,
-				lengths_bytes,
-				count,
-				total_elems,
-			)?
-			.into_iter()
-			.enumerate()
-			{
-				write_at(idx, value);
-			}
-			Ok(())
-		}
-
-		fn decode_flattened_slices_par_into<F>(
-			reader: &mut BinReader<'_>,
-			lengths_bytes: &[u8],
-			count: usize,
-			total_elems: usize,
-			mut write_at: F,
-		) -> BinResult<()>
-		where
-			F: FnMut(usize, Vec<T::DeserTarget>),
-		{
-			for (idx, value) in Self::deserialize_flattened_slices_par(
-				reader,
-				lengths_bytes,
-				count,
-				total_elems,
-			)?
-			.into_iter()
-			.enumerate()
-			{
-				write_at(idx, value);
-			}
-			Ok(())
-		}
-
 		#[inline]
 		fn direct_write_slice(
 			_writer: &mut UninitSliceWriter<'_>,
@@ -378,24 +330,43 @@ pub(crate) mod sealed {
 
 /// Lazy wire-slice cursor decoding one column element at a time.
 #[doc(hidden)]
-pub trait ColumnCursor {
+pub trait ColumnCursor: Sized {
 	type Item;
 
+	#[inline]
+	fn prepare(&mut self) -> BinResult<()> {
+		Ok(())
+	}
+
 	fn next_item(&mut self) -> BinResult<Self::Item>;
+
+	fn split_at(self, mid: usize, total: usize) -> BinResult<(Self, Self)>;
 }
 
 #[doc(hidden)]
-pub struct IntoIterCursor<T>(pub std::vec::IntoIter<T>);
+pub struct VecDequeCursor<T>(pub VecDeque<T>);
 
-impl<T> ColumnCursor for IntoIterCursor<T> {
+impl<T> ColumnCursor for VecDequeCursor<T> {
 	type Item = T;
 
 	#[inline(always)]
 	fn next_item(&mut self) -> BinResult<T> {
-		self.0.next().ok_or(BinError::UnexpectedEof {
+		self.0.pop_front().ok_or(BinError::UnexpectedEof {
 			needed: 1,
 			remaining: 0,
 		})
+	}
+
+	#[inline]
+	fn split_at(mut self, mid: usize, _total: usize) -> BinResult<(Self, Self)> {
+		if mid > self.0.len() {
+			return Err(BinError::UnexpectedEof {
+				needed: mid,
+				remaining: self.0.len(),
+			});
+		}
+		let right = self.0.split_off(mid);
+		Ok((Self(self.0), Self(right)))
 	}
 }
 
@@ -415,6 +386,14 @@ pub trait SequenceColumnExt<T: BinSerialize>: sealed::Sealed {
 		reader: &mut BinReader<'a>,
 		count: usize,
 	) -> BinResult<Self::Cursor<'a>>;
+
+	#[inline]
+	fn open_cursor_par<'a>(
+		reader: &mut BinReader<'a>,
+		count: usize,
+	) -> BinResult<Self::Cursor<'a>> {
+		Self::open_cursor(reader, count)
+	}
 
 	fn serialize_column<'a, I>(
 		values: I,
@@ -497,40 +476,6 @@ pub trait SequenceColumnExt<T: BinSerialize>: sealed::Sealed {
 		} else {
 			count
 		}
-	}
-
-	fn decode_column_into<F>(
-		reader: &mut BinReader<'_>,
-		count: usize,
-		mut write_at: F,
-	) -> BinResult<()>
-	where
-		F: FnMut(usize, T::DeserTarget),
-	{
-		for (idx, value) in Self::deserialize_column(reader, count)?
-			.into_iter()
-			.enumerate()
-		{
-			write_at(idx, value);
-		}
-		Ok(())
-	}
-
-	fn decode_column_par_into<F>(
-		reader: &mut BinReader<'_>,
-		count: usize,
-		mut write_at: F,
-	) -> BinResult<()>
-	where
-		F: FnMut(usize, T::DeserTarget),
-	{
-		for (idx, value) in Self::deserialize_column_par(reader, count)?
-			.into_iter()
-			.enumerate()
-		{
-			write_at(idx, value);
-		}
-		Ok(())
 	}
 
 	#[inline]
@@ -1106,120 +1051,83 @@ pub trait UnitEnumColumn: BinSerialize<DeserTarget = Self> + Sized {
 #[inline(always)]
 pub fn assert_send<T: Send>() {}
 
+/// Decodes `count` items from a splittable cursor in parallel row chunks when
+/// the `parallel` feature is enabled and the workload exceeds the parallelism
+/// threshold; otherwise decodes sequentially in a single allocation.
 #[doc(hidden)]
-pub struct RawMutPtr<T>(*mut T);
-
-impl<T> Copy for RawMutPtr<T> {}
-
-impl<T> Clone for RawMutPtr<T> {
-	#[inline]
-	fn clone(&self) -> Self {
-		*self
-	}
-}
-
-// SAFETY: `RawMutPtr` is only shared across threads inside `#[bin_serialize(par)]`
-// columnar struct deserialization where each worker writes exclusively to a
-// disjoint field offset of `T` and every active field type is checked `Send`.
-unsafe impl<T> Send for RawMutPtr<T> {}
-unsafe impl<T> Sync for RawMutPtr<T> {}
-
-impl<T> RawMutPtr<T> {
-	#[inline]
-	pub fn as_ptr(self) -> *mut T {
-		self.0
-	}
-}
-
-#[doc(hidden)]
-pub struct ColumnTracker<'a> {
-	slot: &'a AtomicUsize,
-	written: usize,
-}
-
-impl<'a> ColumnTracker<'a> {
-	#[inline]
-	pub fn new(slot: &'a AtomicUsize) -> Self {
-		Self { slot, written: 0 }
-	}
-
-	#[inline]
-	pub fn mark_written(&mut self, idx: usize) {
-		self.written = idx + 1;
-	}
-}
-
-impl Drop for ColumnTracker<'_> {
-	#[inline]
-	fn drop(&mut self) {
-		self.slot.store(self.written, Ordering::Release);
-	}
-}
-
-#[doc(hidden)]
-pub struct ColumnInitGuard<T, const N: usize, F: FnMut(*mut T, &[AtomicUsize; N])> {
-	buf: Vec<MaybeUninit<T>>,
-	ptr: *mut T,
-	len: usize,
-	counts: [AtomicUsize; N],
-	drop_fn: F,
-}
-
-impl<T, const N: usize, F: FnMut(*mut T, &[AtomicUsize; N])>
-	ColumnInitGuard<T, N, F>
+#[inline]
+pub fn decode_column_cursor_par<C, T, S, D>(
+	cursor: C,
+	count: usize,
+	wire_bytes: usize,
+	split: S,
+	decode_chunk: D,
+) -> BinResult<Vec<T>>
+where
+	C: Send,
+	T: Send,
+	S: Fn(C, usize, usize) -> BinResult<(C, C)> + Sync,
+	D: Fn(C, usize) -> BinResult<Vec<T>> + Sync,
 {
-	#[inline]
-	pub fn new(count: usize, drop_fn: F) -> Self {
-		let mut buf: Vec<MaybeUninit<T>> = Vec::with_capacity(count);
-		let ptr = buf.as_mut_ptr().cast::<T>();
-		Self {
-			buf,
-			ptr,
-			len: count,
-			counts: [const { AtomicUsize::new(0) }; N],
-			drop_fn,
+	#[cfg(feature = "parallel")]
+	{
+		const PAR_MIN_ROWS: usize = 512;
+		const PAR_MIN_BYTES: usize = 128 * 1024;
+		if count >= PAR_MIN_ROWS && wire_bytes >= PAR_MIN_BYTES {
+			let threads = rayon::current_num_threads().max(1);
+			if threads > 1 {
+				let min_chunk = (count / threads).div_ceil(64).max(4) * 64;
+				if count > min_chunk {
+					fn rec<C, T, S, D>(
+						cursor: C,
+						count: usize,
+						min_chunk: usize,
+						split: &S,
+						decode_chunk: &D,
+					) -> BinResult<Vec<Vec<T>>>
+					where
+						C: Send,
+						T: Send,
+						S: Fn(C, usize, usize) -> BinResult<(C, C)> + Sync,
+						D: Fn(C, usize) -> BinResult<Vec<T>> + Sync,
+					{
+						if count <= min_chunk {
+							return Ok(vec![decode_chunk(cursor, count)?]);
+						}
+						let mid = (count / 2) & !63;
+						if mid == 0 || mid >= count {
+							return Ok(vec![decode_chunk(cursor, count)?]);
+						}
+						let (left, right) = split(cursor, mid, count)?;
+						let (l_res, r_res) = rayon::join(
+							|| rec(left, mid, min_chunk, split, decode_chunk),
+							|| {
+								rec(
+									right,
+									count - mid,
+									min_chunk,
+									split,
+									decode_chunk,
+								)
+							},
+						);
+						let mut parts = l_res?;
+						parts.extend(r_res?);
+						Ok(parts)
+					}
+
+					let parts = rec(cursor, count, min_chunk, &split, &decode_chunk)?;
+					let mut out = Vec::with_capacity(count);
+					for part in parts {
+						out.extend(part);
+					}
+					return Ok(out);
+				}
+			}
 		}
 	}
-
-	#[inline]
-	pub fn base_ptr(&self) -> RawMutPtr<T> {
-		RawMutPtr(self.ptr)
-	}
-
-	#[inline]
-	pub fn tracker(&self, slot: usize) -> ColumnTracker<'_> {
-		ColumnTracker::new(&self.counts[slot])
-	}
-
-	#[inline]
-	pub fn counts(&self) -> &[AtomicUsize; N] {
-		&self.counts
-	}
-
-	/// Consumes the guard and returns the initialized `Vec<T>`.
-	///
-	/// # Safety
-	/// Every field (active and skipped) of all `len` elements must be initialized.
-	#[inline]
-	pub unsafe fn into_vec(self) -> Vec<T> {
-		let this = std::mem::ManuallyDrop::new(self);
-		let cap = this.buf.capacity();
-		// SAFETY: Caller guarantees all `len` elements are fully initialized;
-		// `ManuallyDrop` transfers ownership of `this.buf`'s allocation (whose
-		// `MaybeUninit<T>` layout matches `T`) to the returned `Vec<T>`.
-		unsafe { Vec::from_raw_parts(this.ptr, this.len, cap) }
-	}
-}
-
-impl<T, const N: usize, F: FnMut(*mut T, &[AtomicUsize; N])> Drop
-	for ColumnInitGuard<T, N, F>
-{
-	fn drop(&mut self) {
-		// Each `counts[k]` records the exact initialized prefix `0..counts[k]`
-		// for column `k` (published with Release ordering when each
-		// `ColumnTracker` dropped). `self.buf` then frees the backing memory.
-		(self.drop_fn)(self.ptr, &self.counts);
-	}
+	let _ = (wire_bytes, split);
+	decode_chunk(cursor, count)
 }
 
 pub(crate) fn column_serialized_len_at_scanning<T: BinSerialize>(

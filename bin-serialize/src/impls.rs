@@ -7,9 +7,9 @@ use crate::algorithms::{
 };
 use crate::api::{
 	BinSerialize, BinaryArrayAlgorithm, BinarySequenceAlgorithm, ColumnCursor,
-	ColumnInitGuard, ColumnarSequence, DirectColumnMeasure, F32_SIZE, F64_SIZE,
-	I8_SIZE, I16_SIZE, I32_SIZE, I64_SIZE, I128_SIZE, SequenceColumnExt, U8_SIZE,
-	U16_SIZE, U32_SIZE, U64_SIZE, U128_SIZE, advance_by_value, append_uninit_vec,
+	ColumnarSequence, DirectColumnMeasure, F32_SIZE, F64_SIZE, I8_SIZE, I16_SIZE,
+	I32_SIZE, I64_SIZE, I128_SIZE, SequenceColumnExt, U8_SIZE, U16_SIZE, U32_SIZE,
+	U64_SIZE, U128_SIZE, advance_by_value, append_uninit_vec,
 	sealed::SequenceInternalExt, serialized_len_of_sequence,
 };
 use crate::error::{BinError, BinResult};
@@ -2101,64 +2101,24 @@ macro_rules! impl_tuple {
 						remaining: reader.remaining(),
 					});
 				}
-				if !use_par {
-					$(
-						let mut $name = <$name::SequenceAlgorithm as SequenceColumnExt<$name>>::open_cursor(reader, count)?;
-					)+
-					let mut out = Vec::with_capacity(count);
-					for _ in 0..count {
-						let item = ($($name.next_item()?,)+);
-						if out.len() == out.capacity() {
-							return Err(BinError::LengthOverflow(count as u64));
-						}
-						out.push(item);
-					}
-					return Ok(out);
-				}
-				let guard = ColumnInitGuard::<<Self as BinSerialize>::DeserTarget, $arity, _>::new(
-					count,
-					|ptr, counts| {
-						$(
-							if const { std::mem::needs_drop::<$name::DeserTarget>() } {
-								let written = counts[$idx].load(std::sync::atomic::Ordering::Acquire);
-								for i in 0..written {
-									// SAFETY: Column `$idx` initialized elements `0..written` via `ptr::write`.
-									unsafe {
-										std::ptr::drop_in_place(std::ptr::addr_of_mut!((*ptr.add(i)).$idx));
-									}
-								}
-							}
-						)+
-					},
-				);
-				let raw = guard.base_ptr();
 				$(
-					{
-						let mut tracker = guard.tracker($idx);
-						let write_at = |idx: usize, val: $name::DeserTarget| {
-							// SAFETY: `idx < count`, writing to disjoint tuple field `$idx`
-							// of an uninitialized `Self::DeserTarget` slot.
-							unsafe {
-								std::ptr::addr_of_mut!((*raw.as_ptr().add(idx)).$idx)
-									.write(val);
-							}
-							if const { std::mem::needs_drop::<$name::DeserTarget>() } {
-								tracker.mark_written(idx);
-							}
-						};
-						if use_par {
-							<$name::SequenceAlgorithm as SequenceColumnExt<$name>>::decode_column_par_into(
-								reader, count, write_at,
-							)?;
-						} else {
-							<$name::SequenceAlgorithm as SequenceColumnExt<$name>>::decode_column_into(
-								reader, count, write_at,
-							)?;
-						}
-					}
+					let mut $name = if use_par {
+						let mut c = <$name::SequenceAlgorithm as SequenceColumnExt<$name>>::open_cursor_par(reader, count)?;
+						c.prepare()?;
+						c
+					} else {
+						<$name::SequenceAlgorithm as SequenceColumnExt<$name>>::open_cursor(reader, count)?
+					};
 				)+
-				// SAFETY: Every tuple field `0..$arity` has been written for all `0..count`.
-				Ok(unsafe { guard.into_vec() })
+				let mut out = Vec::with_capacity(count);
+				for _ in 0..count {
+					let item = ($($name.next_item()?,)+);
+					if out.len() == out.capacity() {
+						return Err(BinError::LengthOverflow(count as u64));
+					}
+					out.push(item);
+				}
+				Ok(out)
 			}
 		}
 	};
