@@ -1608,10 +1608,10 @@ impl SequenceColumnExt<String> for StringCollectionAlgorithm {
 		String: 'a,
 		I: Iterator<Item = &'a String> + Clone,
 	{
-		let (payload_len, len_class) =
-			string_payload_metrics_iter(values.clone(), count)?;
+		let metrics = string_payload_metrics_iter(values.clone(), count)?;
+		let payload_len = metrics.total_len()?;
 		buffer.reserve(payload_len);
-		serialize_string_payload_iter(values, payload_len, len_class, buffer)
+		serialize_string_payload_iter(values, metrics, payload_len, buffer)
 	}
 
 	fn column_serialized_len<'a, I>(values: I, count: usize) -> BinResult<usize>
@@ -1619,7 +1619,7 @@ impl SequenceColumnExt<String> for StringCollectionAlgorithm {
 		String: 'a,
 		I: Iterator<Item = &'a String> + Clone,
 	{
-		string_payload_metrics_iter(values, count).map(|(len, _)| len)
+		string_payload_metrics_iter(values, count)?.total_len()
 	}
 
 	fn column_serialized_len_at(
@@ -1669,7 +1669,7 @@ impl SequenceColumnExt<String> for StringCollectionAlgorithm {
 		I: Iterator<Item = &'a String> + Clone,
 	{
 		string_payload_metrics_iter(values, count)
-			.map(|(len, _)| len)
+			.and_then(StringPayloadMetrics::total_len)
 			.unwrap_or(usize::MAX)
 	}
 
@@ -1735,9 +1735,17 @@ impl SequenceInternalExt<String> for StringCollectionAlgorithm {
 		String: 'a,
 		I: Iterator<Item = &'a [String]> + Clone,
 	{
-		Self::serialize_column(
-			slices.flat_map(|slice| slice.iter()),
-			total_elems,
+		if total_elems == 0 {
+			return Ok(());
+		}
+		let metrics =
+			string_payload_metrics_flattened_slices(slices.clone(), total_elems)?;
+		let payload_len = metrics.total_len()?;
+		buffer.reserve(payload_len);
+		serialize_string_payload_flattened_slices(
+			slices,
+			metrics,
+			payload_len,
 			buffer,
 		)
 	}
@@ -1750,27 +1758,152 @@ impl SequenceInternalExt<String> for StringCollectionAlgorithm {
 		String: 'a,
 		I: Iterator<Item = &'a [String]> + Clone,
 	{
-		string_payload_metrics_iter(
-			slices.flat_map(|slice| slice.iter()),
+		string_payload_metrics_flattened_slices(slices, total_elems)?.total_len()
+	}
+
+	fn deserialize_flattened_slices(
+		reader: &mut BinReader<'_>,
+		lengths_bytes: &[u8],
+		count: usize,
+		total_elems: usize,
+	) -> BinResult<Vec<Vec<String>>> {
+		let mut out = Vec::with_capacity(count);
+		<Self as SequenceInternalExt<String>>::decode_flattened_slices_into(
+			reader,
+			lengths_bytes,
+			count,
+			total_elems,
+			|_, val| out.push(val),
+		)?;
+		Ok(out)
+	}
+
+	fn deserialize_flattened_slices_par(
+		reader: &mut BinReader<'_>,
+		lengths_bytes: &[u8],
+		count: usize,
+		total_elems: usize,
+	) -> BinResult<Vec<Vec<String>>> {
+		<Self as SequenceInternalExt<String>>::deserialize_flattened_slices(
+			reader,
+			lengths_bytes,
+			count,
 			total_elems,
 		)
-		.map(|(len, _)| len)
+	}
+
+	fn decode_flattened_slices_into<F>(
+		reader: &mut BinReader<'_>,
+		lengths_bytes: &[u8],
+		count: usize,
+		total_elems: usize,
+		mut write_at: F,
+	) -> BinResult<()>
+	where
+		F: FnMut(usize, Vec<String>),
+	{
+		let (str_lengths, mut rest) = scan_string_payload(reader, total_elems)?;
+		if lengths_bytes.len() == count && str_lengths.len() == total_elems {
+			let mut str_idx = 0usize;
+			for (idx, &vec_len_byte) in lengths_bytes.iter().enumerate() {
+				let vec_len = usize::from(vec_len_byte);
+				let end = str_idx + vec_len;
+				let slice_lens =
+					str_lengths
+						.get(str_idx..end)
+						.ok_or(BinError::UnexpectedEof {
+							needed: end,
+							remaining: str_lengths.len(),
+						})?;
+				str_idx = end;
+				let mut inner = Vec::with_capacity(vec_len);
+				for &len_byte in slice_lens {
+					let len = usize::from(len_byte);
+					let (slice, tail) =
+						rest.split_at_checked(len).ok_or(BinError::InvalidUtf8)?;
+					inner.push(slice.to_owned());
+					rest = tail;
+				}
+				write_at(idx, inner);
+			}
+			return Ok(());
+		}
+		let mut outer_reader = BinReader::new(lengths_bytes);
+		let fast_str = str_lengths.len() == total_elems;
+		let mut str_idx = 0usize;
+		let mut str_reader = BinReader::new(str_lengths);
+		for idx in 0..count {
+			let vec_len = if lengths_bytes.len() == count {
+				usize::from(lengths_bytes[idx])
+			} else {
+				read_len(&mut outer_reader)?
+			};
+			let mut inner = Vec::with_capacity(vec_len);
+			if fast_str {
+				let end = str_idx + vec_len;
+				let slice_lens =
+					str_lengths
+						.get(str_idx..end)
+						.ok_or(BinError::UnexpectedEof {
+							needed: end,
+							remaining: str_lengths.len(),
+						})?;
+				str_idx = end;
+				for &len_byte in slice_lens {
+					let len = usize::from(len_byte);
+					let (slice, tail) =
+						rest.split_at_checked(len).ok_or(BinError::InvalidUtf8)?;
+					inner.push(slice.to_owned());
+					rest = tail;
+				}
+			} else {
+				for _ in 0..vec_len {
+					let len = read_len(&mut str_reader)?;
+					let (slice, tail) =
+						rest.split_at_checked(len).ok_or(BinError::InvalidUtf8)?;
+					inner.push(slice.to_owned());
+					rest = tail;
+				}
+			}
+			write_at(idx, inner);
+		}
+		Ok(())
+	}
+
+	fn decode_flattened_slices_par_into<F>(
+		reader: &mut BinReader<'_>,
+		lengths_bytes: &[u8],
+		count: usize,
+		total_elems: usize,
+		write_at: F,
+	) -> BinResult<()>
+	where
+		F: FnMut(usize, Vec<String>),
+	{
+		<Self as SequenceInternalExt<String>>::decode_flattened_slices_into(
+			reader,
+			lengths_bytes,
+			count,
+			total_elems,
+			write_at,
+		)
 	}
 }
 
 impl BinarySequenceAlgorithm<String> for StringCollectionAlgorithm {
 	fn serialize(values: &[String], buffer: &mut Vec<u8>) -> BinResult<()> {
-		let (payload_len, len_class) = string_payload_metrics(values)?;
+		let metrics = string_payload_metrics(values)?;
+		let payload_len = metrics.total_len()?;
 		let total = serialized_len_prefix(values.len())?
 			.checked_add(payload_len)
 			.ok_or(BinError::LengthOverflow(payload_len as u64))?;
 		buffer.reserve(total);
 		write_len(buffer, values.len())?;
-		serialize_string_payload(values, buffer, payload_len, len_class)
+		serialize_string_payload(values, buffer, metrics, payload_len)
 	}
 
 	fn serialized_len(values: &[String]) -> BinResult<usize> {
-		let (payload_len, _) = string_payload_metrics(values)?;
+		let payload_len = string_payload_metrics(values)?.total_len()?;
 		serialized_len_prefix(values.len())?
 			.checked_add(payload_len)
 			.ok_or(BinError::LengthOverflow(payload_len as u64))
@@ -1807,13 +1940,14 @@ impl<const N: usize> BinaryArrayAlgorithm<String, N> for StringCollectionAlgorit
 	const FIXED_WIDTH: Option<usize> = None;
 
 	fn serialize(values: &[String; N], buffer: &mut Vec<u8>) -> BinResult<()> {
-		let (payload_len, len_class) = string_payload_metrics(values)?;
+		let metrics = string_payload_metrics(values)?;
+		let payload_len = metrics.total_len()?;
 		buffer.reserve(payload_len);
-		serialize_string_payload(values, buffer, payload_len, len_class)
+		serialize_string_payload(values, buffer, metrics, payload_len)
 	}
 
 	fn serialized_len(values: &[String; N]) -> BinResult<usize> {
-		string_payload_metrics(values).map(|(len, _)| len)
+		string_payload_metrics(values)?.total_len()
 	}
 
 	fn serialized_len_at(bytes: &[u8], offset: usize) -> BinResult<usize> {
@@ -1874,14 +2008,30 @@ enum StringLenClass {
 	Mixed,
 }
 
-fn string_payload_metrics(values: &[String]) -> BinResult<(usize, StringLenClass)> {
+#[derive(Clone, Copy)]
+struct StringPayloadMetrics {
+	prefixes_len: usize,
+	bytes_len: usize,
+	class: StringLenClass,
+}
+
+impl StringPayloadMetrics {
+	#[inline(always)]
+	fn total_len(self) -> BinResult<usize> {
+		self.prefixes_len
+			.checked_add(self.bytes_len)
+			.ok_or(BinError::LengthOverflow(self.bytes_len as u64))
+	}
+}
+
+fn string_payload_metrics(values: &[String]) -> BinResult<StringPayloadMetrics> {
 	string_payload_metrics_iter(values.iter(), values.len())
 }
 
 fn string_payload_metrics_iter<'a, I>(
 	values: I,
 	count: usize,
-) -> BinResult<(usize, StringLenClass)>
+) -> BinResult<StringPayloadMetrics>
 where
 	I: Iterator<Item = &'a String> + Clone,
 {
@@ -1897,19 +2047,21 @@ where
 			.ok_or(BinError::LengthOverflow(len as u64))?;
 	}
 	if len_or <= 0x3f {
-		let total = count
-			.checked_add(bytes_len)
-			.ok_or(BinError::LengthOverflow(bytes_len as u64))?;
-		return Ok((total, StringLenClass::All1Byte));
+		return Ok(StringPayloadMetrics {
+			prefixes_len: count,
+			bytes_len,
+			class: StringLenClass::All1Byte,
+		});
 	}
 	if len_min >= 0x40 && len_or <= 0x3fff {
 		let prefixes_len = count
 			.checked_mul(2)
 			.ok_or(BinError::LengthOverflow(count as u64))?;
-		let total = prefixes_len
-			.checked_add(bytes_len)
-			.ok_or(BinError::LengthOverflow(bytes_len as u64))?;
-		return Ok((total, StringLenClass::All2Byte));
+		return Ok(StringPayloadMetrics {
+			prefixes_len,
+			bytes_len,
+			class: StringLenClass::All2Byte,
+		});
 	}
 	if (len_or as u64) > MAX_QUIC_LEN {
 		return Err(BinError::LengthOverflow(len_or as u64));
@@ -1921,149 +2073,208 @@ where
 			.checked_add(prefix)
 			.ok_or(BinError::LengthOverflow(prefix as u64))?;
 	}
-	let total = prefixes_len
-		.checked_add(bytes_len)
-		.ok_or(BinError::LengthOverflow(bytes_len as u64))?;
-	Ok((total, StringLenClass::Mixed))
+	Ok(StringPayloadMetrics {
+		prefixes_len,
+		bytes_len,
+		class: StringLenClass::Mixed,
+	})
 }
 
-// Pre-reserved fast-path writer for short strings (<= 63 bytes).
-// Each `capacity - len < k` early return lets LLVM prove `Vec::extend_from_slice`
-// and `Vec::push` cannot reallocate, lowering fixed-width chunks to inline stores
-// instead of `memcpy` + growth checks. Callers pre-reserve the exact payload size
-// and assert `buffer.len() - start == payload_len` afterward, so any under-reserve
-// fails loudly rather than truncating silently.
-#[inline(always)]
-fn push_short_bytes_in_capacity(buffer: &mut Vec<u8>, mut bytes: &[u8]) {
-	if buffer.capacity() - buffer.len() < bytes.len() {
-		return;
+fn string_payload_metrics_flattened_slices<'a, I>(
+	slices: I,
+	total_elems: usize,
+) -> BinResult<StringPayloadMetrics>
+where
+	I: Iterator<Item = &'a [String]> + Clone,
+{
+	let mut bytes_len = 0usize;
+	let mut len_or = 0usize;
+	let mut len_min = usize::MAX;
+	for slice in slices.clone() {
+		for value in slice {
+			let len = value.len();
+			len_or |= len;
+			len_min = len_min.min(len);
+			bytes_len = bytes_len
+				.checked_add(len)
+				.ok_or(BinError::LengthOverflow(len as u64))?;
+		}
 	}
-	while bytes.len() >= 16 {
-		let (chunk, rest) = bytes.split_at(16);
-		if buffer.capacity() - buffer.len() < 16 {
-			return;
-		}
-		buffer.extend_from_slice(chunk);
-		bytes = rest;
+	if len_or <= 0x3f {
+		return Ok(StringPayloadMetrics {
+			prefixes_len: total_elems,
+			bytes_len,
+			class: StringLenClass::All1Byte,
+		});
 	}
-	if bytes.len() >= 8 {
-		let (chunk, rest) = bytes.split_at(8);
-		if buffer.capacity() - buffer.len() < 8 {
-			return;
-		}
-		buffer.extend_from_slice(chunk);
-		bytes = rest;
+	if len_min >= 0x40 && len_or <= 0x3fff {
+		let prefixes_len = total_elems
+			.checked_mul(2)
+			.ok_or(BinError::LengthOverflow(total_elems as u64))?;
+		return Ok(StringPayloadMetrics {
+			prefixes_len,
+			bytes_len,
+			class: StringLenClass::All2Byte,
+		});
 	}
-	if bytes.len() >= 4 {
-		let (chunk, rest) = bytes.split_at(4);
-		if buffer.capacity() - buffer.len() < 4 {
-			return;
-		}
-		buffer.extend_from_slice(chunk);
-		bytes = rest;
+	if (len_or as u64) > MAX_QUIC_LEN {
+		return Err(BinError::LengthOverflow(len_or as u64));
 	}
-	if bytes.len() >= 2 {
-		let (chunk, rest) = bytes.split_at(2);
-		if buffer.capacity() - buffer.len() < 2 {
-			return;
+	let mut prefixes_len = 0usize;
+	for slice in slices {
+		for value in slice {
+			let prefix = serialized_len_prefix(value.len())?;
+			prefixes_len = prefixes_len
+				.checked_add(prefix)
+				.ok_or(BinError::LengthOverflow(prefix as u64))?;
 		}
-		buffer.extend_from_slice(chunk);
-		bytes = rest;
 	}
-	if let Some(&byte) = bytes.first() {
-		if buffer.len() == buffer.capacity() {
-			return;
-		}
-		buffer.push(byte);
-	}
-}
-
-// Same pre-reserved capacity-elision pattern as `push_short_bytes_in_capacity`,
-// verified by the post-loop `assert_eq!` in `serialize_string_payload`.
-#[inline(always)]
-fn push_len_in_capacity(buffer: &mut Vec<u8>, len: usize) {
-	let value = len as u64;
-	if value <= 0x3f {
-		if buffer.len() == buffer.capacity() {
-			return;
-		}
-		buffer.push(value as u8);
-	} else if value <= 0x3fff {
-		if buffer.capacity() - buffer.len() < 2 {
-			return;
-		}
-		buffer.extend_from_slice(&((value as u16) | (0b01 << 14)).to_be_bytes());
-	} else if value <= 0x3fff_ffff {
-		if buffer.capacity() - buffer.len() < 4 {
-			return;
-		}
-		buffer.extend_from_slice(&((value as u32) | (0b10 << 30)).to_be_bytes());
-	} else if value <= MAX_QUIC_LEN {
-		if buffer.capacity() - buffer.len() < 8 {
-			return;
-		}
-		buffer.extend_from_slice(&(value | (0b11 << 62)).to_be_bytes());
-	}
+	Ok(StringPayloadMetrics {
+		prefixes_len,
+		bytes_len,
+		class: StringLenClass::Mixed,
+	})
 }
 
 fn serialize_string_payload(
 	values: &[String],
 	buffer: &mut Vec<u8>,
+	metrics: StringPayloadMetrics,
 	payload_len: usize,
-	len_class: StringLenClass,
 ) -> BinResult<()> {
-	serialize_string_payload_iter(values.iter(), payload_len, len_class, buffer)
+	serialize_string_payload_iter(values.iter(), metrics, payload_len, buffer)
 }
 
 fn serialize_string_payload_iter<'a, I>(
 	values: I,
+	metrics: StringPayloadMetrics,
 	payload_len: usize,
-	len_class: StringLenClass,
 	buffer: &mut Vec<u8>,
 ) -> BinResult<()>
 where
-	I: Iterator<Item = &'a String> + Clone,
+	I: Iterator<Item = &'a String>,
 {
+	if payload_len == 0 {
+		return Ok(());
+	}
 	let start = buffer.len();
-	let spare = buffer.capacity() - start;
-	if spare < payload_len {
+	let spare_len = buffer.capacity() - start;
+	if spare_len < payload_len {
 		return Err(BinError::InvalidRegionLength {
 			expected: payload_len,
-			actual: spare,
+			actual: spare_len,
 		});
 	}
-	match len_class {
+	let dst = &mut buffer.spare_capacity_mut()[..payload_len];
+	let (len_dst, data_dst) = dst.split_at_mut_checked(metrics.prefixes_len).ok_or(
+		BinError::InvalidRegionLength {
+			expected: metrics.prefixes_len,
+			actual: payload_len,
+		},
+	)?;
+	let mut len_w = UninitSliceWriter::new(len_dst);
+	let mut data_w = UninitSliceWriter::new(data_dst);
+	match metrics.class {
 		StringLenClass::All1Byte => {
-			buffer.extend(values.clone().map(|value| value.len() as u8));
-			for value in values {
-				push_short_bytes_in_capacity(buffer, value.as_bytes());
-			}
-		}
-		StringLenClass::All2Byte | StringLenClass::Mixed => {
-			if matches!(len_class, StringLenClass::All2Byte) {
-				buffer.extend(values.clone().flat_map(|value| {
-					((value.len() as u16) | (0b01 << 14)).to_be_bytes()
-				}));
-			} else {
-				for value in values.clone() {
-					push_len_in_capacity(buffer, value.len());
-				}
-			}
 			for value in values {
 				let bytes = value.as_bytes();
-				if buffer.capacity() - buffer.len() < bytes.len() {
-					break;
-				}
-				buffer.extend_from_slice(bytes);
+				len_w.write_u8(bytes.len() as u8)?;
+				data_w.write_short_bytes(bytes)?;
+			}
+		}
+		StringLenClass::All2Byte => {
+			for value in values {
+				let bytes = value.as_bytes();
+				len_w.write_fixed(
+					((bytes.len() as u16) | (0b01 << 14)).to_be_bytes(),
+				)?;
+				data_w.write_bytes(bytes)?;
+			}
+		}
+		StringLenClass::Mixed => {
+			for value in values {
+				let bytes = value.as_bytes();
+				len_w.write_quic_len(bytes.len())?;
+				data_w.write_bytes(bytes)?;
 			}
 		}
 	}
-	let written = buffer.len() - start;
-	if written != payload_len {
+	len_w.finish()?;
+	data_w.finish()?;
+	// SAFETY: `len_w.finish()` and `data_w.finish()` verified every byte in
+	// `buffer.spare_capacity_mut()[..payload_len]` was initialized.
+	unsafe {
+		buffer.set_len(start + payload_len);
+	}
+	Ok(())
+}
+
+fn serialize_string_payload_flattened_slices<'a, I>(
+	slices: I,
+	metrics: StringPayloadMetrics,
+	payload_len: usize,
+	buffer: &mut Vec<u8>,
+) -> BinResult<()>
+where
+	I: Iterator<Item = &'a [String]>,
+{
+	if payload_len == 0 {
+		return Ok(());
+	}
+	let start = buffer.len();
+	let spare_len = buffer.capacity() - start;
+	if spare_len < payload_len {
 		return Err(BinError::InvalidRegionLength {
 			expected: payload_len,
-			actual: written,
+			actual: spare_len,
 		});
+	}
+	let dst = &mut buffer.spare_capacity_mut()[..payload_len];
+	let (len_dst, data_dst) = dst.split_at_mut_checked(metrics.prefixes_len).ok_or(
+		BinError::InvalidRegionLength {
+			expected: metrics.prefixes_len,
+			actual: payload_len,
+		},
+	)?;
+	let mut len_w = UninitSliceWriter::new(len_dst);
+	let mut data_w = UninitSliceWriter::new(data_dst);
+	match metrics.class {
+		StringLenClass::All1Byte => {
+			for slice in slices {
+				for value in slice {
+					let bytes = value.as_bytes();
+					len_w.write_u8(bytes.len() as u8)?;
+					data_w.write_short_bytes(bytes)?;
+				}
+			}
+		}
+		StringLenClass::All2Byte => {
+			for slice in slices {
+				for value in slice {
+					let bytes = value.as_bytes();
+					len_w.write_fixed(
+						((bytes.len() as u16) | (0b01 << 14)).to_be_bytes(),
+					)?;
+					data_w.write_bytes(bytes)?;
+				}
+			}
+		}
+		StringLenClass::Mixed => {
+			for slice in slices {
+				for value in slice {
+					let bytes = value.as_bytes();
+					len_w.write_quic_len(bytes.len())?;
+					data_w.write_bytes(bytes)?;
+				}
+			}
+		}
+	}
+	len_w.finish()?;
+	data_w.finish()?;
+	// SAFETY: `len_w.finish()` and `data_w.finish()` verified every byte in
+	// `buffer.spare_capacity_mut()[..payload_len]` was initialized.
+	unsafe {
+		buffer.set_len(start + payload_len);
 	}
 	Ok(())
 }
@@ -4316,12 +4527,334 @@ where
 	}
 }
 
+fn write_vec_lengths_flattened<'a, T: 'a, I>(
+	slices: I,
+	total_elems: usize,
+	buffer: &mut Vec<u8>,
+) -> BinResult<usize>
+where
+	I: Iterator<Item = &'a [Vec<T>]> + Clone,
+{
+	let mut inner_total = 0usize;
+	let mut len_or = 0usize;
+	let mut len_min = usize::MAX;
+	for slice in slices.clone() {
+		for v in slice {
+			let len = v.len();
+			len_or |= len;
+			len_min = len_min.min(len);
+			inner_total = inner_total
+				.checked_add(len)
+				.ok_or(BinError::LengthOverflow(len as u64))?;
+		}
+	}
+	if len_or <= 0x3f {
+		buffer.reserve(total_elems);
+		for slice in slices {
+			buffer.extend(slice.iter().map(|v| v.len() as u8));
+		}
+	} else if len_min >= 0x40 && len_or <= 0x3fff {
+		buffer.reserve(
+			total_elems
+				.checked_mul(2)
+				.ok_or(BinError::LengthOverflow(total_elems as u64))?,
+		);
+		for slice in slices {
+			buffer.extend(
+				slice
+					.iter()
+					.flat_map(|v| ((v.len() as u16) | (0b01 << 14)).to_be_bytes()),
+			);
+		}
+	} else {
+		for slice in slices {
+			for v in slice {
+				write_len(buffer, v.len())?;
+			}
+		}
+	}
+	Ok(inner_total)
+}
+
+struct OuterVecStreamBuilder<'a, Item, F> {
+	lengths_bytes: &'a [u8],
+	count: usize,
+	fast_1byte: bool,
+	len_reader: BinReader<'a>,
+	outer_idx: usize,
+	cur: Vec<Item>,
+	cur_target: usize,
+	write_at: F,
+	error: Option<BinError>,
+}
+
+impl<'a, Item, F> OuterVecStreamBuilder<'a, Item, F>
+where
+	F: FnMut(usize, Vec<Item>),
+{
+	#[inline]
+	fn new(lengths_bytes: &'a [u8], count: usize, write_at: F) -> Self {
+		Self {
+			lengths_bytes,
+			count,
+			fast_1byte: lengths_bytes.len() == count,
+			len_reader: BinReader::new(lengths_bytes),
+			outer_idx: 0,
+			cur: Vec::new(),
+			cur_target: 0,
+			write_at,
+			error: None,
+		}
+	}
+
+	#[inline]
+	fn read_next_outer_len(&mut self) -> BinResult<usize> {
+		if self.fast_1byte {
+			self.lengths_bytes
+				.get(self.outer_idx)
+				.copied()
+				.map(usize::from)
+				.ok_or(BinError::UnexpectedEof {
+					needed: self.outer_idx + 1,
+					remaining: self.lengths_bytes.len(),
+				})
+		} else {
+			read_len(&mut self.len_reader)
+		}
+	}
+
+	#[inline]
+	fn advance_to_next_nonempty(&mut self) {
+		while self.outer_idx < self.count && self.cur_target == 0 {
+			match self.read_next_outer_len() {
+				Ok(0) => {
+					(self.write_at)(self.outer_idx, Vec::new());
+					self.outer_idx += 1;
+				}
+				Ok(len) => {
+					self.cur = Vec::with_capacity(len);
+					self.cur_target = len;
+					return;
+				}
+				Err(err) => {
+					self.error = Some(err);
+					return;
+				}
+			}
+		}
+	}
+
+	#[inline]
+	fn push(&mut self, item: Item) {
+		if self.cur_target == 0 {
+			self.advance_to_next_nonempty();
+			if self.cur_target == 0 {
+				return;
+			}
+		}
+		self.cur.push(item);
+		if self.cur.len() == self.cur_target {
+			let finished = mem::take(&mut self.cur);
+			(self.write_at)(self.outer_idx, finished);
+			self.outer_idx += 1;
+			self.cur_target = 0;
+			self.advance_to_next_nonempty();
+		}
+	}
+
+	#[inline]
+	fn finish(mut self) -> BinResult<()> {
+		if let Some(err) = self.error {
+			return Err(err);
+		}
+		self.advance_to_next_nonempty();
+		if let Some(err) = self.error {
+			return Err(err);
+		}
+		if self.outer_idx != self.count
+			|| !self.cur.is_empty()
+			|| self.cur_target != 0
+		{
+			return Err(BinError::UnexpectedEof {
+				needed: self.count,
+				remaining: self.outer_idx,
+			});
+		}
+		Ok(())
+	}
+}
+
 impl<T> SequenceInternalExt<Vec<T>> for ColumnarVecAlgorithm
 where
 	T: BinSerialize,
 {
 	type ArraySequenceAlgorithm<const N: usize> = ScanningSequenceAlgorithm;
 	const DIRECT_SLOTS: usize = 2;
+
+	fn serialize_flattened_slices<'a, I>(
+		slices: I,
+		total_elems: usize,
+		buffer: &mut Vec<u8>,
+	) -> BinResult<()>
+	where
+		Vec<T>: 'a,
+		I: Iterator<Item = &'a [Vec<T>]> + Clone,
+	{
+		if total_elems == 0 {
+			return Ok(());
+		}
+		let inner_total =
+			write_vec_lengths_flattened(slices.clone(), total_elems, buffer)?;
+		if inner_total > 0 {
+			<T::SequenceAlgorithm as SequenceInternalExt<T>>::serialize_flattened_slices(
+				slices.flat_map(|slice| slice.iter().map(Vec::as_slice)),
+				inner_total,
+				buffer,
+			)?;
+		}
+		Ok(())
+	}
+
+	fn column_serialized_len_flattened_slices<'a, I>(
+		slices: I,
+		total_elems: usize,
+	) -> BinResult<usize>
+	where
+		Vec<T>: 'a,
+		I: Iterator<Item = &'a [Vec<T>]> + Clone,
+	{
+		if total_elems == 0 {
+			return Ok(0);
+		}
+		let mut prefixes_len = 0usize;
+		let mut inner_total = 0usize;
+		for slice in slices.clone() {
+			for v in slice {
+				let prefix = serialized_len_prefix(v.len())?;
+				prefixes_len = prefixes_len
+					.checked_add(prefix)
+					.ok_or(BinError::LengthOverflow(prefix as u64))?;
+				inner_total = inner_total
+					.checked_add(v.len())
+					.ok_or(BinError::LengthOverflow(v.len() as u64))?;
+			}
+		}
+		let payload_len = if inner_total > 0 {
+			<T::SequenceAlgorithm as SequenceInternalExt<T>>::column_serialized_len_flattened_slices(
+				slices.flat_map(|slice| slice.iter().map(Vec::as_slice)),
+				inner_total,
+			)?
+		} else {
+			0
+		};
+		prefixes_len
+			.checked_add(payload_len)
+			.ok_or(BinError::LengthOverflow(payload_len as u64))
+	}
+
+	fn deserialize_flattened_slices(
+		reader: &mut BinReader<'_>,
+		lengths_bytes: &[u8],
+		count: usize,
+		total_elems: usize,
+	) -> BinResult<Vec<Vec<Vec<T::DeserTarget>>>> {
+		let mut out = Vec::with_capacity(count);
+		<Self as SequenceInternalExt<Vec<T>>>::decode_flattened_slices_into(
+			reader,
+			lengths_bytes,
+			count,
+			total_elems,
+			|_, val| out.push(val),
+		)?;
+		Ok(out)
+	}
+
+	fn deserialize_flattened_slices_par(
+		reader: &mut BinReader<'_>,
+		lengths_bytes: &[u8],
+		count: usize,
+		total_elems: usize,
+	) -> BinResult<Vec<Vec<Vec<T::DeserTarget>>>> {
+		let mut out = Vec::with_capacity(count);
+		<Self as SequenceInternalExt<Vec<T>>>::decode_flattened_slices_par_into(
+			reader,
+			lengths_bytes,
+			count,
+			total_elems,
+			|_, val| out.push(val),
+		)?;
+		Ok(out)
+	}
+
+	fn decode_flattened_slices_into<F>(
+		reader: &mut BinReader<'_>,
+		lengths_bytes: &[u8],
+		count: usize,
+		total_elems: usize,
+		mut write_at: F,
+	) -> BinResult<()>
+	where
+		F: FnMut(usize, Vec<Vec<T::DeserTarget>>),
+	{
+		let (inner_lengths, inner_total) = scan_vec_lengths(reader, total_elems)?;
+		if inner_total == 0 {
+			let fast_1byte = lengths_bytes.len() == count;
+			let mut outer_reader = BinReader::new(lengths_bytes);
+			for idx in 0..count {
+				let outer_len = if fast_1byte {
+					usize::from(lengths_bytes[idx])
+				} else {
+					read_len(&mut outer_reader)?
+				};
+				write_at(idx, (0..outer_len).map(|_| Vec::new()).collect());
+			}
+			return Ok(());
+		}
+		let mut builder = OuterVecStreamBuilder::new(lengths_bytes, count, write_at);
+		<T::SequenceAlgorithm as SequenceInternalExt<T>>::decode_flattened_slices_into(
+			reader,
+			inner_lengths,
+			total_elems,
+			inner_total,
+			|_, val| builder.push(val),
+		)?;
+		builder.finish()
+	}
+
+	fn decode_flattened_slices_par_into<F>(
+		reader: &mut BinReader<'_>,
+		lengths_bytes: &[u8],
+		count: usize,
+		total_elems: usize,
+		mut write_at: F,
+	) -> BinResult<()>
+	where
+		F: FnMut(usize, Vec<Vec<T::DeserTarget>>),
+	{
+		let (inner_lengths, inner_total) = scan_vec_lengths(reader, total_elems)?;
+		if inner_total == 0 {
+			let fast_1byte = lengths_bytes.len() == count;
+			let mut outer_reader = BinReader::new(lengths_bytes);
+			for idx in 0..count {
+				let outer_len = if fast_1byte {
+					usize::from(lengths_bytes[idx])
+				} else {
+					read_len(&mut outer_reader)?
+				};
+				write_at(idx, (0..outer_len).map(|_| Vec::new()).collect());
+			}
+			return Ok(());
+		}
+		let mut builder = OuterVecStreamBuilder::new(lengths_bytes, count, write_at);
+		<T::SequenceAlgorithm as SequenceInternalExt<T>>::decode_flattened_slices_par_into(
+			reader,
+			inner_lengths,
+			total_elems,
+			inner_total,
+			|_, val| builder.push(val),
+		)?;
+		builder.finish()
+	}
 }
 
 impl<T> BinarySequenceAlgorithm<Vec<T>> for ColumnarVecAlgorithm

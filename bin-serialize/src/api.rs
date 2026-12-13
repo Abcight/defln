@@ -804,9 +804,6 @@ impl<'a> UninitSliceWriter<'a> {
 	#[inline(always)]
 	pub fn write_short_bytes(&mut self, src: &[u8]) -> BinResult<()> {
 		let len = src.len();
-		if len == 0 {
-			return Ok(());
-		}
 		let pos = self.pos;
 		let Some(end) = pos.checked_add(len) else {
 			return Err(BinError::LengthOverflow(len as u64));
@@ -818,37 +815,28 @@ impl<'a> UninitSliceWriter<'a> {
 			});
 		}
 		// SAFETY: `end <= self.dst.len()` checked above; `src` and `self.dst` do
-		// not overlap. Inline chunk copies avoid CRT `memcpy` call overhead for
-		// short strings (`<= 63` bytes).
+		// not overlap. Overlapping head+tail copies cover every byte in `0..len`
+		// with at most 2 stores for `len <= 16` and avoid CRT `memcpy` overhead.
 		unsafe {
-			let mut sp = src.as_ptr();
-			let mut dp = self.dst.as_mut_ptr().add(pos).cast::<u8>();
-			let mut rem = len;
-			while rem >= 16 {
-				std::ptr::copy_nonoverlapping(sp, dp, 16);
-				sp = sp.add(16);
-				dp = dp.add(16);
-				rem -= 16;
-			}
-			if rem >= 8 {
+			let sp = src.as_ptr();
+			let dp = self.dst.as_mut_ptr().add(pos).cast::<u8>();
+			if len >= 16 {
+				let mut off = 0usize;
+				while off + 16 < len {
+					std::ptr::copy_nonoverlapping(sp.add(off), dp.add(off), 16);
+					off += 16;
+				}
+				std::ptr::copy_nonoverlapping(sp.add(len - 16), dp.add(len - 16), 16);
+			} else if len >= 8 {
 				std::ptr::copy_nonoverlapping(sp, dp, 8);
-				sp = sp.add(8);
-				dp = dp.add(8);
-				rem -= 8;
-			}
-			if rem >= 4 {
+				std::ptr::copy_nonoverlapping(sp.add(len - 8), dp.add(len - 8), 8);
+			} else if len >= 4 {
 				std::ptr::copy_nonoverlapping(sp, dp, 4);
-				sp = sp.add(4);
-				dp = dp.add(4);
-				rem -= 4;
-			}
-			if rem >= 2 {
+				std::ptr::copy_nonoverlapping(sp.add(len - 4), dp.add(len - 4), 4);
+			} else if len >= 2 {
 				std::ptr::copy_nonoverlapping(sp, dp, 2);
-				sp = sp.add(2);
-				dp = dp.add(2);
-				rem -= 2;
-			}
-			if rem != 0 {
+				std::ptr::copy_nonoverlapping(sp.add(len - 2), dp.add(len - 2), 2);
+			} else if len == 1 {
 				*dp = *sp;
 			}
 		}
