@@ -1909,13 +1909,23 @@ fn expand_enum_serialize(
 				quote! { #v_idx => ::std::option::Option::Some(#type_ident::#v_ident) }
 			})
 			.collect();
+		let first_variant = &data.variants[0].ident;
+		let from_dense_or_first_arms: Vec<_> = data
+			.variants
+			.iter()
+			.enumerate()
+			.map(|(v_idx, variant)| {
+				let v_ident = &variant.ident;
+				quote! { #v_idx => #type_ident::#v_ident }
+			})
+			.collect();
 		(
 			quote! { #crate_path::UnitEnumSequenceAlgorithm },
 			quote! {
 				impl #impl_generics #crate_path::__private::UnitEnumColumn for #type_ident #ty_generics #where_clause {
 					const VARIANT_COUNT: usize = #variant_count;
 
-					#[inline]
+					#[inline(always)]
 					fn to_dense_tag(&self) -> usize {
 						match self {
 							#(#to_dense_arms,)*
@@ -1927,6 +1937,14 @@ fn expand_enum_serialize(
 						match tag {
 							#(#from_dense_arms,)*
 							_ => ::std::option::Option::None,
+						}
+					}
+
+					#[inline(always)]
+					fn from_dense_tag_or_first(tag: usize) -> Self {
+						match tag {
+							#(#from_dense_or_first_arms,)*
+							_ => #type_ident::#first_variant,
 						}
 					}
 				}

@@ -4455,6 +4455,101 @@ const fn unit_enum_tag_bytes(variant_count: usize, count: usize) -> Option<usize
 	}
 }
 
+#[cold]
+#[inline(never)]
+fn find_invalid_u8_enum_tag<T: UnitEnumColumn>(
+	bytes: &[u8],
+	max_v: usize,
+) -> BinError {
+	let tag = bytes
+		.iter()
+		.copied()
+		.find(|&b| usize::from(b) >= max_v)
+		.map_or(max_v as u32, u32::from);
+	BinError::InvalidEnumTag {
+		type_name: std::any::type_name::<T>(),
+		tag,
+	}
+}
+
+#[inline]
+fn validate_u8_enum_tags<T: UnitEnumColumn>(bytes: &[u8]) -> BinResult<()> {
+	let max_v = unit_enum_variant_count::<T>();
+	if max_v >= 256 {
+		return Ok(());
+	}
+	let max_seen = bytes.iter().copied().fold(0u8, u8::max);
+	if usize::from(max_seen) >= max_v {
+		return Err(find_invalid_u8_enum_tag::<T>(bytes, max_v));
+	}
+	Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn find_invalid_u16_enum_tag<T: UnitEnumColumn>(
+	bytes: &[u8],
+	max_v: usize,
+) -> BinError {
+	let (chunks, _) = bytes.as_chunks::<2>();
+	let tag = chunks
+		.iter()
+		.map(|&c| u16::from_le_bytes(c))
+		.find(|&t| usize::from(t) >= max_v)
+		.map_or(max_v as u32, u32::from);
+	BinError::InvalidEnumTag {
+		type_name: std::any::type_name::<T>(),
+		tag,
+	}
+}
+
+#[inline]
+fn validate_u16_enum_tags<T: UnitEnumColumn>(bytes: &[u8]) -> BinResult<()> {
+	let max_v = unit_enum_variant_count::<T>();
+	if max_v >= 65_536 {
+		return Ok(());
+	}
+	let (chunks, _) = bytes.as_chunks::<2>();
+	let max_seen = chunks
+		.iter()
+		.fold(0u16, |acc, &c| acc.max(u16::from_le_bytes(c)));
+	if usize::from(max_seen) >= max_v {
+		return Err(find_invalid_u16_enum_tag::<T>(bytes, max_v));
+	}
+	Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn find_invalid_u32_enum_tag<T: UnitEnumColumn>(
+	bytes: &[u8],
+	max_v: usize,
+) -> BinError {
+	let (chunks, _) = bytes.as_chunks::<4>();
+	let tag = chunks
+		.iter()
+		.map(|&c| u32::from_le_bytes(c))
+		.find(|&t| (t as usize) >= max_v)
+		.unwrap_or(max_v as u32);
+	BinError::InvalidEnumTag {
+		type_name: std::any::type_name::<T>(),
+		tag,
+	}
+}
+
+#[inline]
+fn validate_u32_enum_tags<T: UnitEnumColumn>(bytes: &[u8]) -> BinResult<()> {
+	let max_v = unit_enum_variant_count::<T>();
+	let (chunks, _) = bytes.as_chunks::<4>();
+	let max_seen = chunks
+		.iter()
+		.fold(0u32, |acc, &c| acc.max(u32::from_le_bytes(c)));
+	if (max_seen as usize) >= max_v {
+		return Err(find_invalid_u32_enum_tag::<T>(bytes, max_v));
+	}
+	Ok(())
+}
+
 impl<T> SequenceColumnExt<T> for UnitEnumSequenceAlgorithm
 where
 	T: UnitEnumColumn,
@@ -4640,14 +4735,7 @@ where
 			}
 			3..=256 => {
 				ensure_len_at(bytes, offset, count)?;
-				for &b in &bytes[offset..offset + count] {
-					if usize::from(b) >= max_v {
-						return Err(BinError::InvalidEnumTag {
-							type_name: std::any::type_name::<T>(),
-							tag: u32::from(b),
-						});
-					}
-				}
+				validate_u8_enum_tags::<T>(&bytes[offset..offset + count])?;
 				Ok(count)
 			}
 			257..=65_536 => {
@@ -4655,15 +4743,7 @@ where
 					.checked_mul(2)
 					.ok_or(BinError::LengthOverflow(count as u64))?;
 				ensure_len_at(bytes, offset, byte_len)?;
-				for chunk in bytes[offset..offset + byte_len].chunks_exact(2) {
-					let t = u16::from_le_bytes([chunk[0], chunk[1]]);
-					if usize::from(t) >= max_v {
-						return Err(BinError::InvalidEnumTag {
-							type_name: std::any::type_name::<T>(),
-							tag: u32::from(t),
-						});
-					}
-				}
+				validate_u16_enum_tags::<T>(&bytes[offset..offset + byte_len])?;
 				Ok(byte_len)
 			}
 			_ => {
@@ -4671,16 +4751,7 @@ where
 					.checked_mul(4)
 					.ok_or(BinError::LengthOverflow(count as u64))?;
 				ensure_len_at(bytes, offset, byte_len)?;
-				for chunk in bytes[offset..offset + byte_len].chunks_exact(4) {
-					let t =
-						u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-					if (t as usize) >= max_v {
-						return Err(BinError::InvalidEnumTag {
-							type_name: std::any::type_name::<T>(),
-							tag: t,
-						});
-					}
-				}
+				validate_u32_enum_tags::<T>(&bytes[offset..offset + byte_len])?;
 				Ok(byte_len)
 			}
 		}
@@ -4690,30 +4761,76 @@ where
 		reader: &mut BinReader<'_>,
 		count: usize,
 	) -> BinResult<Vec<T>> {
-		let variant_count = unit_enum_variant_count::<T>();
+		let max_v = unit_enum_variant_count::<T>();
 		if count == 0 {
 			return Ok(Vec::new());
 		}
-		if variant_count == 1 {
-			ensure_collection_len::<T>(count, reader.remaining(), Some(0), 0)?;
+		match max_v {
+			1 => {
+				ensure_collection_len::<T>(count, reader.remaining(), Some(0), 0)?;
+				Ok((0..count).map(|_| T::from_dense_tag_or_first(0)).collect())
+			}
+			2 => {
+				let byte_len = count.div_ceil(8);
+				let bytes = reader.read_exact(byte_len)?;
+				let full = count / 8;
+				let rem = count % 8;
+				let mut out = Vec::with_capacity(count);
+				for &byte in &bytes[..full] {
+					let table = UNPACK_BOOL_TABLE[usize::from(byte)];
+					out.extend(
+						table
+							.into_iter()
+							.map(|bit| T::from_dense_tag_or_first(usize::from(bit))),
+					);
+				}
+				if rem > 0 {
+					let table = UNPACK_BOOL_TABLE[usize::from(bytes[full])];
+					out.extend(
+						table[..rem]
+							.iter()
+							.map(|&bit| T::from_dense_tag_or_first(usize::from(bit))),
+					);
+				}
+				Ok(out)
+			}
+			3..=256 => {
+				let bytes = reader.read_exact(count)?;
+				validate_u8_enum_tags::<T>(bytes)?;
+				Ok(bytes
+					.iter()
+					.map(|&b| T::from_dense_tag_or_first(usize::from(b)))
+					.collect())
+			}
+			257..=65_536 => {
+				let byte_len = count
+					.checked_mul(2)
+					.ok_or(BinError::LengthOverflow(count as u64))?;
+				let bytes = reader.read_exact(byte_len)?;
+				validate_u16_enum_tags::<T>(bytes)?;
+				let (chunks, _) = bytes.as_chunks::<2>();
+				Ok(chunks
+					.iter()
+					.map(|&c| {
+						T::from_dense_tag_or_first(usize::from(u16::from_le_bytes(c)))
+					})
+					.collect())
+			}
+			_ => {
+				let byte_len = count
+					.checked_mul(4)
+					.ok_or(BinError::LengthOverflow(count as u64))?;
+				let bytes = reader.read_exact(byte_len)?;
+				validate_u32_enum_tags::<T>(bytes)?;
+				let (chunks, _) = bytes.as_chunks::<4>();
+				Ok(chunks
+					.iter()
+					.map(|&c| {
+						T::from_dense_tag_or_first(u32::from_le_bytes(c) as usize)
+					})
+					.collect())
+			}
 		}
-		let byte_len = unit_enum_tag_bytes(variant_count, count)
-			.ok_or(BinError::LengthOverflow(count as u64))?;
-		if byte_len > reader.remaining() {
-			return Err(BinError::UnexpectedEof {
-				needed: byte_len,
-				remaining: reader.remaining(),
-			});
-		}
-		let mut out = Vec::with_capacity(count);
-		<Self as SequenceColumnExt<T>>::decode_column_into(
-			reader,
-			count,
-			|_, val| {
-				out.push(val);
-			},
-		)?;
-		Ok(out)
 	}
 
 	fn decode_column_into<F>(
@@ -4732,13 +4849,7 @@ where
 			1 => {
 				ensure_collection_len::<T>(count, reader.remaining(), Some(0), 0)?;
 				for idx in 0..count {
-					let value = T::from_dense_tag(0).ok_or_else(|| {
-						BinError::InvalidEnumTag {
-							type_name: std::any::type_name::<T>(),
-							tag: 0,
-						}
-					})?;
-					write_at(idx, value);
+					write_at(idx, T::from_dense_tag_or_first(0));
 				}
 				Ok(())
 			}
@@ -4751,57 +4862,29 @@ where
 					let base = chunk_idx * 8;
 					let table = UNPACK_BOOL_TABLE[usize::from(byte)];
 					for bit in 0..8 {
-						let tag = usize::from(table[bit]);
-						let value = T::from_dense_tag(tag).ok_or_else(|| {
-							BinError::InvalidEnumTag {
-								type_name: std::any::type_name::<T>(),
-								tag: tag as u32,
-							}
-						})?;
-						write_at(base + bit, value);
+						write_at(
+							base + bit,
+							T::from_dense_tag_or_first(usize::from(table[bit])),
+						);
 					}
 				}
 				if rem > 0 {
 					let base = full * 8;
 					let table = UNPACK_BOOL_TABLE[usize::from(bytes[full])];
 					for bit in 0..rem {
-						let tag = usize::from(table[bit]);
-						let value = T::from_dense_tag(tag).ok_or_else(|| {
-							BinError::InvalidEnumTag {
-								type_name: std::any::type_name::<T>(),
-								tag: tag as u32,
-							}
-						})?;
-						write_at(base + bit, value);
+						write_at(
+							base + bit,
+							T::from_dense_tag_or_first(usize::from(table[bit])),
+						);
 					}
 				}
 				Ok(())
 			}
 			3..=256 => {
 				let bytes = reader.read_exact(count)?;
-				let mut all_valid = true;
-				for &b in bytes {
-					all_valid &= usize::from(b) < max_v;
-				}
-				if !all_valid {
-					for &b in bytes {
-						if usize::from(b) >= max_v {
-							return Err(BinError::InvalidEnumTag {
-								type_name: std::any::type_name::<T>(),
-								tag: u32::from(b),
-							});
-						}
-					}
-				}
+				validate_u8_enum_tags::<T>(bytes)?;
 				for (idx, &b) in bytes.iter().enumerate() {
-					let value =
-						T::from_dense_tag(usize::from(b)).ok_or_else(|| {
-							BinError::InvalidEnumTag {
-								type_name: std::any::type_name::<T>(),
-								tag: u32::from(b),
-							}
-						})?;
-					write_at(idx, value);
+					write_at(idx, T::from_dense_tag_or_first(usize::from(b)));
 				}
 				Ok(())
 			}
@@ -4810,25 +4893,15 @@ where
 					.checked_mul(2)
 					.ok_or(BinError::LengthOverflow(count as u64))?;
 				let bytes = reader.read_exact(byte_len)?;
-				for chunk in bytes.chunks_exact(2) {
-					let t = u16::from_le_bytes([chunk[0], chunk[1]]);
-					if usize::from(t) >= max_v {
-						return Err(BinError::InvalidEnumTag {
-							type_name: std::any::type_name::<T>(),
-							tag: u32::from(t),
-						});
-					}
-				}
-				for (idx, chunk) in bytes.chunks_exact(2).enumerate() {
-					let t = u16::from_le_bytes([chunk[0], chunk[1]]);
-					let value =
-						T::from_dense_tag(usize::from(t)).ok_or_else(|| {
-							BinError::InvalidEnumTag {
-								type_name: std::any::type_name::<T>(),
-								tag: u32::from(t),
-							}
-						})?;
-					write_at(idx, value);
+				validate_u16_enum_tags::<T>(bytes)?;
+				let (chunks, _) = bytes.as_chunks::<2>();
+				for (idx, &c) in chunks.iter().enumerate() {
+					write_at(
+						idx,
+						T::from_dense_tag_or_first(usize::from(u16::from_le_bytes(
+							c,
+						))),
+					);
 				}
 				Ok(())
 			}
@@ -4837,26 +4910,13 @@ where
 					.checked_mul(4)
 					.ok_or(BinError::LengthOverflow(count as u64))?;
 				let bytes = reader.read_exact(byte_len)?;
-				for chunk in bytes.chunks_exact(4) {
-					let t =
-						u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-					if (t as usize) >= max_v {
-						return Err(BinError::InvalidEnumTag {
-							type_name: std::any::type_name::<T>(),
-							tag: t,
-						});
-					}
-				}
-				for (idx, chunk) in bytes.chunks_exact(4).enumerate() {
-					let t =
-						u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-					let value = T::from_dense_tag(t as usize).ok_or_else(|| {
-						BinError::InvalidEnumTag {
-							type_name: std::any::type_name::<T>(),
-							tag: t,
-						}
-					})?;
-					write_at(idx, value);
+				validate_u32_enum_tags::<T>(bytes)?;
+				let (chunks, _) = bytes.as_chunks::<4>();
+				for (idx, &c) in chunks.iter().enumerate() {
+					write_at(
+						idx,
+						T::from_dense_tag_or_first(u32::from_le_bytes(c) as usize),
+					);
 				}
 				Ok(())
 			}

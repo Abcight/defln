@@ -1005,6 +1005,7 @@ pub trait UnitEnumColumn: BinSerialize<DeserTarget = Self> + Sized {
 
 	fn to_dense_tag(&self) -> usize;
 	fn from_dense_tag(tag: usize) -> Option<Self>;
+	fn from_dense_tag_or_first(tag: usize) -> Self;
 }
 
 #[doc(hidden)]
