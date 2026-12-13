@@ -127,10 +127,10 @@ pub(crate) fn expand_bin_reflect(
 				index: usize,
 				buffer: &mut ::std::vec::Vec<u8>,
 			) -> ::std::result::Result<(), #crate_path::BinReflectError> {
-				match index {
+				#crate_path::__private::append_atomic(buffer, |buffer| match index {
 					#(#get_arms,)*
 					_ => ::std::result::Result::Err(#crate_path::BinReflectError::InvalidField { index }),
-				}
+				})
 			}
 
 			fn set_field(

@@ -599,7 +599,7 @@ fn zero_width_fields_projection_consistency() {
 }
 
 #[test]
-fn unknown_fixed_width_zero_byte_items_encode_decode_symmetry() {
+fn wrapped_zero_byte_items_encode_decode_symmetry() {
 	use std::collections::VecDeque;
 
 	let over = MAX_ZERO_WIDTH_ELEMENTS + 1;
@@ -914,4 +914,253 @@ fn accessor_rename_and_suppress_resolve_collisions() {
 		Ok(vec![1, 2])
 	);
 	assert_eq!(from_bytes::<Vec<RecordSuppressed>>(&s_bytes), Ok(s));
+}
+
+#[test]
+fn zero_width_is_explicit_and_uses_the_whole_row_budget() {
+	use std::collections::LinkedList;
+	use std::ops::Range;
+	use std::rc::Rc;
+	use std::sync::Arc;
+
+	#[derive(Clone, BinSerialize)]
+	struct Cached {
+		payload: Box<()>,
+		#[bin_serialize(skip)]
+		_cache: [u8; 32],
+	}
+	#[derive(BinSerialize)]
+	struct Empty {
+		#[bin_serialize(skip)]
+		_cache: [u8; 32],
+	}
+	#[derive(BinSerialize)]
+	struct Mixed {
+		empty: Empty,
+		value: Box<u8>,
+	}
+
+	assert_eq!(EmptyDerived::FIXED_WIDTH, Some(0));
+	assert_eq!(Cached::FIXED_WIDTH, Some(0));
+	assert_eq!(Mixed::FIXED_WIDTH, None);
+	assert_eq!(
+		<(Rc<()>, Arc<EmptyDerived>, Range<()>)>::FIXED_WIDTH,
+		Some(0)
+	);
+	assert_eq!(<[String; 0]>::FIXED_WIDTH, Some(0));
+	assert_eq!(<[Vec<u8>; 0]>::FIXED_WIDTH, Some(0));
+	assert_eq!(from_bytes::<[Vec<u8>; 0]>(&[]), Ok([]));
+	assert_eq!(<[Vec<u8>; 0]>::decode_region(&[]), Ok([]));
+
+	let limit = max_zero_width_collection_len::<Cached>();
+	let rows = vec![
+		Cached {
+			payload: Box::new(()),
+			_cache: [0; 32]
+		};
+		limit + 1
+	];
+	assert!(rows.to_bytes().is_err());
+	assert!(rows.serialized_len().is_err());
+	let count = (((limit + 1) as u32) | (2 << 30)).to_be_bytes();
+	assert!(from_bytes::<Vec<Cached>>(&count).is_err());
+	assert!(from_bytes_par::<Vec<Cached>>(&count).is_err());
+	assert!(Vec::<Cached>::serialized_len_at(&count, 0).is_err());
+	let mixed_count = (((max_zero_width_collection_len::<Empty>() + 1) as u32)
+		| (2 << 30))
+		.to_be_bytes();
+	assert!(Mixed::deserialize_column_empty(&mixed_count).is_err());
+	assert!(from_bytes::<Vec<Mixed>>(&mixed_count).is_err());
+	let count = ((limit as u32) | (2 << 30)).to_be_bytes();
+	assert!(LinkedList::<Cached>::serialized_len_at(&count, 0).is_err());
+	assert!(from_bytes::<LinkedList<Cached>>(&count).is_err());
+	assert!(vec![ManualZeroByteVar].to_bytes().is_err());
+	assert!(from_bytes::<Vec<ManualZeroByteVar>>(&[1]).is_err());
+}
+
+#[test]
+fn failing_appends_and_zero_width_fast_paths_preserve_errors() {
+	use bin_serialize::{BinReflect, FixedSequenceAlgorithm};
+	#[derive(Clone)]
+	struct Reject;
+	impl BinSerialize for Reject {
+		type DeserTarget = Self;
+		type SequenceAlgorithm = FixedSequenceAlgorithm;
+		type ArrayAlgorithm<const N: usize> = StandardArrayAlgorithm;
+		const FIXED_WIDTH: Option<usize> = Some(0);
+
+		fn serialize(&self, _: &mut Vec<u8>) -> BinResult<()> {
+			Err(BinError::InvalidValue {
+				type_name: "Reject",
+				detail: "invalid",
+			})
+		}
+		fn deserialize(_: &mut BinReader<'_>) -> BinResult<Self> {
+			Ok(Self)
+		}
+	}
+	#[derive(BinSerialize)]
+	struct Record {
+		id: u8,
+		bad: Reject,
+	}
+	#[derive(BinSerialize)]
+	struct Fallback {
+		bad: Reject,
+		other: Box<u8>,
+	}
+	#[derive(BinSerialize, BinReflect)]
+	enum Event {
+		Data(u8, Reject),
+	}
+
+	fn check(value: impl BinSerialize) {
+		let mut buf = vec![90, 91];
+		assert!(matches!(
+			value.serialize(&mut buf),
+			Err(BinError::InvalidValue {
+				type_name: "Reject",
+				..
+			})
+		));
+		assert_eq!(buf, [90, 91]);
+		assert!(value.serialize_into(&mut buf).is_err());
+		assert!(buf.is_empty());
+	}
+	check(Record { id: 7, bad: Reject });
+	check(vec![Fallback {
+		bad: Reject,
+		other: Box::new(1),
+	}]);
+	check((7u8, Reject));
+	check(std::collections::BTreeMap::from([(1u8, Reject)]));
+	check(std::collections::VecDeque::from([Record {
+		id: 7,
+		bad: Reject,
+	}]));
+	check([Record { id: 7, bad: Reject }]);
+	check(Some(Reject));
+	check(Err::<u8, _>(Reject));
+	check(vec![Reject]);
+	check(vec![Some(Reject)]);
+	check(vec![Some(Reject); 8]);
+	check(vec![Ok::<_, u8>(Reject)]);
+	check(vec![(Some(Reject), Box::new(1u8))]);
+	let mut buf = vec![90];
+	let event = Event::Data(7, Reject);
+	assert!(event.get_field(0, &mut buf).is_err());
+	assert_eq!(buf, [90]);
+	check(event);
+}
+
+#[test]
+fn scanning_reservation_is_bounded_for_an_outlier() {
+	let mut rows = vec![Box::new(String::new()); 4096];
+	*rows[0] = "x".repeat(65536);
+	let bytes = rows.to_bytes().unwrap();
+	assert!(bytes.capacity() < 1024 * 1024);
+	assert_eq!(from_bytes::<Vec<Box<String>>>(&bytes), Ok(rows));
+}
+
+#[test]
+fn nested_projection_only_constructs_selected_rows() {
+	use std::sync::atomic::{AtomicUsize, Ordering};
+	static DEFAULTS: AtomicUsize = AtomicUsize::new(0);
+	#[derive(Debug, PartialEq)]
+	struct Cache;
+	impl Default for Cache {
+		fn default() -> Self {
+			DEFAULTS.fetch_add(1, Ordering::Relaxed);
+			Self
+		}
+	}
+	#[derive(BinSerialize, Debug, PartialEq)]
+	struct Row {
+		label: String,
+		id: u32,
+		#[bin_serialize(skip)]
+		_cache: Cache,
+	}
+	fn row(id: u32) -> Row {
+		Row {
+			id,
+			label: "ą".repeat(id as usize % 70),
+			_cache: Cache,
+		}
+	}
+	#[derive(BinSerialize, Debug, PartialEq)]
+	enum Entry {
+		A(Row),
+		B,
+		C { value: Row },
+	}
+	fn check<T: BinSerialize<DeserTarget = T> + PartialEq + std::fmt::Debug>(
+		data: Vec<Vec<T>>,
+		expected: usize,
+	) {
+		let bytes = data.to_bytes().unwrap();
+		DEFAULTS.store(0, Ordering::Relaxed);
+		assert_eq!(
+			deserialize_vec_element::<Vec<T>>(&bytes, 1).unwrap(),
+			data[1]
+		);
+		assert_eq!(DEFAULTS.load(Ordering::Relaxed), expected);
+	}
+	check(
+		vec![
+			(0..100).map(row).collect(),
+			vec![row(100), row(101)],
+			vec![row(102)],
+		],
+		2,
+	);
+	check(
+		vec![
+			vec![(Box::new(row(1)), 4u8)],
+			vec![(Box::new(row(2)), 5u8)],
+			vec![(Box::new(row(3)), 6u8)],
+		],
+		1,
+	);
+	check(
+		vec![
+			vec![Some(row(1)), None, Some(row(2))],
+			vec![None, Some(row(3)), Some(row(4))],
+			vec![Some(row(5))],
+		],
+		2,
+	);
+	check(vec![vec![Some(row(1))], vec![None], vec![Some(row(2))]], 0);
+	check(
+		vec![
+			vec![Ok(row(1))],
+			vec![Err(row(2)), Ok(row(3))],
+			vec![Err(row(4))],
+		],
+		2,
+	);
+	check(
+		vec![
+			vec![vec![row(1)]],
+			vec![vec![], vec![row(2)]],
+			vec![vec![row(3)]],
+		],
+		1,
+	);
+	check(
+		vec![
+			vec![(row(1), false)],
+			vec![(row(2), true)],
+			vec![(row(3), true)],
+		],
+		1,
+	);
+	check(
+		vec![
+			vec![Entry::A(row(1)), Entry::C { value: row(2) }],
+			vec![Entry::B, Entry::A(row(3))],
+			vec![Entry::C { value: row(4) }],
+		],
+		1,
+	);
 }

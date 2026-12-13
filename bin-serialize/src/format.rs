@@ -2,7 +2,7 @@ use crate::error::{BinError, BinResult};
 use crate::reader::BinReader;
 
 pub(crate) const MAX_QUIC_LEN: u64 = 0x3fff_ffff_ffff_ffff;
-const MAX_PREALLOC_BYTES: usize = 1024 * 1024;
+pub(crate) const MAX_PREALLOC_BYTES: usize = 1024 * 1024;
 /// Default maximum element count for zero-wire-width collections (such as `Vec<()>`).
 pub const MAX_ZERO_WIDTH_ELEMENTS: usize = 1024 * 1024;
 /// Default maximum decoded memory budget (in bytes) for zero-wire-width collections.
@@ -61,9 +61,8 @@ pub(crate) fn zero_width_len_exceeded() -> BinError {
 /// Validates a collection element count against remaining input bytes and the
 /// zero-wire-width allocation/iteration cap without adding per-element work.
 ///
-/// For unknown-width types (`fixed_width == None`), per-element decoding and
-/// scanning loops track actual zero-byte elements against `max_zero_width_len`
-/// so validity never depends on unrelated trailing bytes.
+/// For unknown widths the caller checks that each item consumes input.
+/// Zero-byte items must explicitly declare `Some(0)`.
 #[inline]
 pub fn ensure_collection_len<T>(
 	len: usize,

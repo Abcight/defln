@@ -9,8 +9,8 @@ use crate::api::{
 	BinSerialize, BinaryArrayAlgorithm, BinarySequenceAlgorithm, ColumnCursor,
 	ColumnarSequence, DirectColumnMeasure, F32_SIZE, F64_SIZE, I8_SIZE, I16_SIZE,
 	I32_SIZE, I64_SIZE, I128_SIZE, SequenceColumnExt, U8_SIZE, U16_SIZE, U32_SIZE,
-	U64_SIZE, U128_SIZE, advance_by_value, append_reserved_vec,
-	sealed::SequenceInternalExt, serialized_len_of_sequence,
+	U64_SIZE, U128_SIZE, advance_by_value, append_atomic, append_reserved_vec,
+	ensure_progress, sealed::SequenceInternalExt, serialized_len_of_sequence,
 };
 use crate::error::{BinError, BinResult};
 use crate::format::{
@@ -619,7 +619,6 @@ fn serialize_iter_seq<'a, T: BinSerialize + 'a>(
 	buffer: &mut Vec<u8>,
 ) -> BinResult<()> {
 	let len = iter.len();
-	let start = buffer.len();
 	if let Some(width) = T::FIXED_WIDTH {
 		if width == 0 {
 			ensure_collection_len::<T::DeserTarget>(len, 0, Some(0), node_overhead)?;
@@ -628,34 +627,15 @@ fn serialize_iter_seq<'a, T: BinSerialize + 'a>(
 			serialized_len_prefix(len)?.saturating_add(len.saturating_mul(width));
 		buffer.reserve(total);
 	}
-	write_len(buffer, len)?;
-	if const { T::FIXED_WIDTH.is_none() } {
-		let max_zero =
-			crate::format::max_zero_width_len::<T::DeserTarget>(node_overhead);
-		let mut zero_items = 0usize;
+	append_atomic(buffer, |buffer| {
+		write_len(buffer, len)?;
 		for item in iter {
 			let before = buffer.len();
-			if let Err(err) = item.serialize(buffer) {
-				buffer.truncate(start);
-				return Err(err);
-			}
-			if buffer.len() == before {
-				zero_items += 1;
-				if zero_items > max_zero {
-					buffer.truncate(start);
-					return Err(crate::format::zero_width_len_exceeded());
-				}
-			}
+			item.serialize(buffer)?;
+			ensure_progress::<T>(before, buffer.len())?;
 		}
-	} else {
-		for item in iter {
-			if let Err(err) = item.serialize(buffer) {
-				buffer.truncate(start);
-				return Err(err);
-			}
-		}
-	}
-	Ok(())
+		Ok(())
+	})
 }
 
 fn serialized_len_iter_seq<'a, T: BinSerialize + 'a>(
@@ -675,17 +655,10 @@ fn serialized_len_iter_seq<'a, T: BinSerialize + 'a>(
 			.checked_add(payload)
 			.ok_or(BinError::LengthOverflow(payload as u64));
 	}
-	let max_zero = crate::format::max_zero_width_len::<T::DeserTarget>(node_overhead);
-	let mut zero_items = 0usize;
 	let mut total = prefix;
 	for item in iter {
 		let item_len = item.serialized_len()?;
-		if item_len == 0 {
-			zero_items += 1;
-			if zero_items > max_zero {
-				return Err(crate::format::zero_width_len_exceeded());
-			}
-		}
+		ensure_progress::<T>(0, item_len)?;
 		total = total
 			.checked_add(item_len)
 			.ok_or(BinError::LengthOverflow(item_len as u64))?;
@@ -710,34 +683,15 @@ fn deserialize_seq_into<T: BinSerialize, C>(
 	)?;
 	let cap = bounded_capacity_for::<T::DeserTarget>(len, reader.remaining());
 	let mut items = make(cap);
-	if const { T::FIXED_WIDTH.is_none() } {
-		let max_zero =
-			crate::format::max_zero_width_len::<T::DeserTarget>(node_overhead);
-		let mut zero_items = 0usize;
-		for _ in 0..len {
-			let before = reader.position();
-			let value = if use_par {
-				T::deserialize_par(reader)?
-			} else {
-				T::deserialize(reader)?
-			};
-			if reader.position() == before {
-				zero_items += 1;
-				if zero_items > max_zero {
-					return Err(crate::format::zero_width_len_exceeded());
-				}
-			}
-			push(&mut items, value);
-		}
-	} else {
-		for _ in 0..len {
-			let value = if use_par {
-				T::deserialize_par(reader)?
-			} else {
-				T::deserialize(reader)?
-			};
-			push(&mut items, value);
-		}
+	for _ in 0..len {
+		let before = reader.position();
+		let value = if use_par {
+			T::deserialize_par(reader)?
+		} else {
+			T::deserialize(reader)?
+		};
+		ensure_progress::<T>(before, reader.position())?;
+		push(&mut items, value);
 	}
 	Ok(items)
 }
@@ -757,7 +711,7 @@ impl<T: BinSerialize> BinSerialize for VecDeque<T> {
 	}
 
 	fn serialized_len_at(bytes: &[u8], offset: usize) -> BinResult<usize> {
-		serialized_len_of_sequence::<T>(bytes, offset)
+		serialized_len_of_sequence::<T>(bytes, offset, 0)
 	}
 
 	fn deserialize(reader: &mut BinReader<'_>) -> BinResult<Self::DeserTarget> {
@@ -796,7 +750,11 @@ impl<T: BinSerialize> BinSerialize for LinkedList<T> {
 	}
 
 	fn serialized_len_at(bytes: &[u8], offset: usize) -> BinResult<usize> {
-		serialized_len_of_sequence::<T>(bytes, offset)
+		serialized_len_of_sequence::<T>(
+			bytes,
+			offset,
+			2 * std::mem::size_of::<usize>(),
+		)
 	}
 
 	fn deserialize(reader: &mut BinReader<'_>) -> BinResult<Self::DeserTarget> {
@@ -831,7 +789,7 @@ where
 
 	#[inline]
 	fn serialize(&self, buffer: &mut Vec<u8>) -> BinResult<()> {
-		match self {
+		append_atomic(buffer, |buffer| match self {
 			Some(value) => {
 				buffer.push(1);
 				value.serialize(buffer)
@@ -840,7 +798,7 @@ where
 				buffer.push(0);
 				Ok(())
 			}
-		}
+		})
 	}
 
 	#[inline]
@@ -903,7 +861,7 @@ where
 
 	#[inline]
 	fn serialize(&self, buffer: &mut Vec<u8>) -> BinResult<()> {
-		match self {
+		append_atomic(buffer, |buffer| match self {
 			Ok(value) => {
 				buffer.push(0);
 				value.serialize(buffer)
@@ -912,7 +870,7 @@ where
 				buffer.push(1);
 				error.serialize(buffer)
 			}
-		}
+		})
 	}
 
 	#[inline]
@@ -972,6 +930,14 @@ where
 	}
 }
 
+// Preserve the variable-field ordering of nonempty wrappers.
+const fn zero_width_of<T: BinSerialize>() -> Option<usize> {
+	match T::FIXED_WIDTH {
+		Some(0) => Some(0),
+		_ => None,
+	}
+}
+
 macro_rules! impl_smart_pointer {
 	($ptr:ident) => {
 		impl<T> BinSerialize for $ptr<T>
@@ -981,11 +947,11 @@ macro_rules! impl_smart_pointer {
 			type DeserTarget = $ptr<T::DeserTarget>;
 			type ArrayAlgorithm<const N: usize> = StandardArrayAlgorithm;
 			type SequenceAlgorithm = ScanningSequenceAlgorithm;
-			const FIXED_WIDTH: Option<usize> = None;
+			const FIXED_WIDTH: Option<usize> = zero_width_of::<T>();
 
 			#[inline]
 			fn serialize(&self, buffer: &mut Vec<u8>) -> BinResult<()> {
-				self.as_ref().serialize(buffer)
+				append_atomic(buffer, |buffer| self.as_ref().serialize(buffer))
 			}
 
 			#[inline]
@@ -1122,18 +1088,9 @@ fn serialized_len_of_pairs<K: BinSerialize, V: BinSerialize>(
 			.checked_add(payload_len)
 			.ok_or_else(|| length_overflow(payload_len as u64));
 	}
-	let max_zero =
-		crate::format::max_zero_width_len::<(K::DeserTarget, V::DeserTarget)>(0);
-	for i in 0..len {
-		let before = cursor;
+	for _ in 0..len {
 		cursor = advance_by_value::<K>(bytes, cursor)?;
 		cursor = advance_by_value::<V>(bytes, cursor)?;
-		if cursor == before {
-			if (len - i) > max_zero {
-				return Err(crate::format::zero_width_len_exceeded());
-			}
-			break;
-		}
 	}
 	Ok(cursor - offset)
 }
@@ -1143,7 +1100,6 @@ fn serialize_iter_map<'a, K: BinSerialize + 'a, V: BinSerialize + 'a>(
 	buffer: &mut Vec<u8>,
 ) -> BinResult<()> {
 	let len = iter.len();
-	let start = buffer.len();
 	if let Some(entry_width) = const { pair_fixed_width::<K, V>() } {
 		if entry_width == 0 {
 			ensure_collection_len::<(K::DeserTarget, V::DeserTarget)>(
@@ -1157,38 +1113,18 @@ fn serialize_iter_map<'a, K: BinSerialize + 'a, V: BinSerialize + 'a>(
 			.saturating_add(len.saturating_mul(entry_width));
 		buffer.reserve(total);
 	}
-	write_len(buffer, len)?;
-	if const { pair_fixed_width::<K, V>().is_none() } {
-		let max_zero =
-			crate::format::max_zero_width_len::<(K::DeserTarget, V::DeserTarget)>(0);
-		let mut zero_items = 0usize;
+	append_atomic(buffer, |buffer| {
+		write_len(buffer, len)?;
 		for (key, value) in iter {
 			let before = buffer.len();
-			if let Err(err) =
-				key.serialize(buffer).and_then(|()| value.serialize(buffer))
-			{
-				buffer.truncate(start);
-				return Err(err);
-			}
-			if buffer.len() == before {
-				zero_items += 1;
-				if zero_items > max_zero {
-					buffer.truncate(start);
-					return Err(crate::format::zero_width_len_exceeded());
-				}
-			}
+			key.serialize(buffer)?;
+			ensure_progress::<K>(before, buffer.len())?;
+			let before = buffer.len();
+			value.serialize(buffer)?;
+			ensure_progress::<V>(before, buffer.len())?;
 		}
-	} else {
-		for (key, value) in iter {
-			if let Err(err) =
-				key.serialize(buffer).and_then(|()| value.serialize(buffer))
-			{
-				buffer.truncate(start);
-				return Err(err);
-			}
-		}
-	}
-	Ok(())
+		Ok(())
+	})
 }
 
 fn serialized_len_iter_map<'a, K: BinSerialize + 'a, V: BinSerialize + 'a>(
@@ -1212,19 +1148,12 @@ fn serialized_len_iter_map<'a, K: BinSerialize + 'a, V: BinSerialize + 'a>(
 			.checked_add(payload)
 			.ok_or(BinError::LengthOverflow(payload as u64));
 	}
-	let max_zero =
-		crate::format::max_zero_width_len::<(K::DeserTarget, V::DeserTarget)>(0);
-	let mut zero_items = 0usize;
 	let mut total = prefix;
 	for (key, value) in iter {
 		let key_len = key.serialized_len()?;
+		ensure_progress::<K>(0, key_len)?;
 		let val_len = value.serialized_len()?;
-		if key_len == 0 && val_len == 0 {
-			zero_items += 1;
-			if zero_items > max_zero {
-				return Err(crate::format::zero_width_len_exceeded());
-			}
-		}
+		ensure_progress::<V>(0, val_len)?;
 		total = total
 			.checked_add(key_len)
 			.and_then(|n| n.checked_add(val_len))
@@ -1252,34 +1181,22 @@ fn deserialize_map_into<K: BinSerialize, V: BinSerialize, M>(
 		reader.remaining(),
 	);
 	let mut items = make(cap);
-	if const { pair_fixed_width::<K, V>().is_none() } {
-		let max_zero =
-			crate::format::max_zero_width_len::<(K::DeserTarget, V::DeserTarget)>(0);
-		let mut zero_items = 0usize;
-		for _ in 0..len {
-			let before = reader.position();
-			let (key, value) = if use_par {
-				(K::deserialize_par(reader)?, V::deserialize_par(reader)?)
-			} else {
-				(K::deserialize(reader)?, V::deserialize(reader)?)
-			};
-			if reader.position() == before {
-				zero_items += 1;
-				if zero_items > max_zero {
-					return Err(crate::format::zero_width_len_exceeded());
-				}
-			}
-			insert(&mut items, key, value);
-		}
-	} else {
-		for _ in 0..len {
-			let (key, value) = if use_par {
-				(K::deserialize_par(reader)?, V::deserialize_par(reader)?)
-			} else {
-				(K::deserialize(reader)?, V::deserialize(reader)?)
-			};
-			insert(&mut items, key, value);
-		}
+	for _ in 0..len {
+		let before = reader.position();
+		let key = if use_par {
+			K::deserialize_par(reader)?
+		} else {
+			K::deserialize(reader)?
+		};
+		ensure_progress::<K>(before, reader.position())?;
+		let before = reader.position();
+		let value = if use_par {
+			V::deserialize_par(reader)?
+		} else {
+			V::deserialize(reader)?
+		};
+		ensure_progress::<V>(before, reader.position())?;
+		insert(&mut items, key, value);
 	}
 	Ok(items)
 }
@@ -1397,7 +1314,7 @@ where
 	}
 
 	fn serialized_len_at(bytes: &[u8], offset: usize) -> BinResult<usize> {
-		serialized_len_of_sequence::<T>(bytes, offset)
+		serialized_len_of_sequence::<T>(bytes, offset, 0)
 	}
 
 	fn deserialize(reader: &mut BinReader<'_>) -> BinResult<Self::DeserTarget> {
@@ -1444,7 +1361,7 @@ where
 	}
 
 	fn serialized_len_at(bytes: &[u8], offset: usize) -> BinResult<usize> {
-		serialized_len_of_sequence::<T>(bytes, offset)
+		serialized_len_of_sequence::<T>(bytes, offset, 0)
 	}
 
 	fn deserialize(reader: &mut BinReader<'_>) -> BinResult<Self::DeserTarget> {
@@ -1476,12 +1393,14 @@ impl<T: BinSerialize> BinSerialize for Range<T> {
 	type DeserTarget = Range<T::DeserTarget>;
 	type ArrayAlgorithm<const N: usize> = StandardArrayAlgorithm;
 	type SequenceAlgorithm = ScanningSequenceAlgorithm;
-	const FIXED_WIDTH: Option<usize> = None;
+	const FIXED_WIDTH: Option<usize> = zero_width_of::<T>();
 
 	#[inline]
 	fn serialize(&self, buffer: &mut Vec<u8>) -> BinResult<()> {
-		self.start.serialize(buffer)?;
-		self.end.serialize(buffer)
+		append_atomic(buffer, |buffer| {
+			self.start.serialize(buffer)?;
+			self.end.serialize(buffer)
+		})
 	}
 
 	#[inline]
@@ -1521,12 +1440,14 @@ impl<T: BinSerialize> BinSerialize for RangeInclusive<T> {
 	type DeserTarget = RangeInclusive<T::DeserTarget>;
 	type ArrayAlgorithm<const N: usize> = StandardArrayAlgorithm;
 	type SequenceAlgorithm = ScanningSequenceAlgorithm;
-	const FIXED_WIDTH: Option<usize> = None;
+	const FIXED_WIDTH: Option<usize> = zero_width_of::<T>();
 
 	#[inline]
 	fn serialize(&self, buffer: &mut Vec<u8>) -> BinResult<()> {
-		self.start().serialize(buffer)?;
-		self.end().serialize(buffer)
+		append_atomic(buffer, |buffer| {
+			self.start().serialize(buffer)?;
+			self.end().serialize(buffer)
+		})
 	}
 
 	#[inline]
@@ -1567,11 +1488,11 @@ macro_rules! impl_single_bound_range {
 				type DeserTarget = $ty<T::DeserTarget>;
 				type ArrayAlgorithm<const N: usize> = StandardArrayAlgorithm;
 				type SequenceAlgorithm = ScanningSequenceAlgorithm;
-				const FIXED_WIDTH: Option<usize> = None;
+				const FIXED_WIDTH: Option<usize> = zero_width_of::<T>();
 
 				#[inline]
 				fn serialize(&self, buffer: &mut Vec<u8>) -> BinResult<()> {
-					self.$field.serialize(buffer)
+					append_atomic(buffer, |buffer| self.$field.serialize(buffer))
 				}
 
 				#[inline]
@@ -1905,6 +1826,7 @@ trait TupleColumnarExt: ColumnarSequence {
 	fn deserialize_column_impl(
 		reader: &mut BinReader<'_>,
 		count: usize,
+		range: Range<usize>,
 		use_par: bool,
 	) -> BinResult<Vec<Self::DeserTarget>>;
 }
@@ -1918,14 +1840,20 @@ macro_rules! impl_tuple {
 			type DeserTarget = ($($name::DeserTarget,)+);
 			type ArrayAlgorithm<const N: usize> = StandardArrayAlgorithm;
 			type SequenceAlgorithm = ColumnarSequenceAlgorithm;
-			const FIXED_WIDTH: Option<usize> = None;
+			const FIXED_WIDTH: Option<usize> = if true $(&& matches!($name::FIXED_WIDTH, Some(0)))+ {
+				Some(0)
+			} else {
+				None
+			};
 
 			#[inline]
 			#[allow(non_snake_case)]
 			fn serialize(&self, buffer: &mut Vec<u8>) -> BinResult<()> {
-				let ($($name,)+) = self;
-				$($name.serialize(buffer)?;)+
-				Ok(())
+				append_atomic(buffer, |buffer| {
+					let ($($name,)+) = self;
+					$($name.serialize(buffer)?;)+
+					Ok(())
+				})
 			}
 
 			#[inline]
@@ -2102,14 +2030,22 @@ macro_rules! impl_tuple {
 				reader: &mut BinReader<'_>,
 				count: usize,
 			) -> BinResult<Vec<Self::DeserTarget>> {
-				Self::deserialize_column_impl(reader, count, false)
+				Self::deserialize_column_impl(reader, count, 0..count, false)
+			}
+
+			fn deserialize_column_range(
+				reader: &mut BinReader<'_>,
+				count: usize,
+				range: Range<usize>,
+			) -> BinResult<Vec<Self::DeserTarget>> {
+				Self::deserialize_column_impl(reader, count, range, false)
 			}
 
 			fn deserialize_column_par(
 				reader: &mut BinReader<'_>,
 				count: usize,
 			) -> BinResult<Vec<Self::DeserTarget>> {
-				Self::deserialize_column_impl(reader, count, true)
+				Self::deserialize_column_impl(reader, count, 0..count, true)
 			}
 
 			#[allow(non_snake_case)]
@@ -2233,6 +2169,7 @@ macro_rules! impl_tuple {
 			fn deserialize_column_impl(
 				reader: &mut BinReader<'_>,
 				count: usize,
+				range: Range<usize>,
 				use_par: bool,
 			) -> BinResult<Vec<<Self as BinSerialize>::DeserTarget>> {
 				let min_bytes = <Self as ColumnarSequence>::min_column_bytes(count)
@@ -2244,7 +2181,13 @@ macro_rules! impl_tuple {
 					});
 				}
 				$(
-					let mut $name = if use_par {
+					let mut $name = if range.len() != count {
+						let mut c = <$name::SequenceAlgorithm as SequenceColumnExt<$name>>::open_cursor_range(
+							reader, count, range.clone(),
+						)?;
+						c.prepare()?;
+						c
+					} else if use_par {
 						let mut c = <$name::SequenceAlgorithm as SequenceColumnExt<$name>>::open_cursor_par(reader, count)?;
 						c.prepare()?;
 						c
@@ -2252,8 +2195,8 @@ macro_rules! impl_tuple {
 						<$name::SequenceAlgorithm as SequenceColumnExt<$name>>::open_cursor(reader, count)?
 					};
 				)+
-				let mut out = Vec::with_capacity(count);
-				for _ in 0..count {
+				let mut out = Vec::with_capacity(range.len());
+				for _ in range {
 					let item = ($($name.next_item()?,)+);
 					if out.len() == out.capacity() {
 						return Err(BinError::LengthOverflow(count as u64));

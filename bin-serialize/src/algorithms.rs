@@ -2,8 +2,8 @@ use crate::api::{
 	BinSerialize, BinaryArrayAlgorithm, BinarySequenceAlgorithm, ColumnCursor,
 	ColumnarSequence, DirectColumnMeasure, DirectColumnWriter, OutputRegion,
 	SequenceColumnExt, SliceWriter, UnitEnumColumn, VecDequeCursor, advance_by_value,
-	append_reserved_vec, decode_column_cursor_par, decode_region_via_deserialize,
-	encode_region_via_serialize,
+	append_atomic, append_reserved_vec, decode_column_cursor_par,
+	decode_region_via_deserialize, encode_region_via_serialize,
 	sealed::{self, SequenceInternalExt},
 };
 use crate::error::{BinError, BinResult};
@@ -14,6 +14,7 @@ use crate::format::{
 use crate::reader::BinReader;
 
 use std::mem;
+use std::ops::Range;
 
 #[inline(always)]
 const fn require_fixed_width<T: BinSerialize>() -> usize {
@@ -71,6 +72,28 @@ where
 		))
 	}
 
+	fn open_cursor_range<'a>(
+		reader: &mut BinReader<'a>,
+		count: usize,
+		range: Range<usize>,
+	) -> BinResult<Self::Cursor<'a>> {
+		if matches!(T::FIXED_WIDTH, Some(0)) {
+			crate::check_zero_width_collection_len::<T::DeserTarget>(count)?;
+		}
+		let skip = |reader: &mut BinReader<'_>, n| {
+			let size = <Self as SequenceColumnExt<T>>::column_serialized_len_at(
+				reader.bytes(),
+				reader.position(),
+				n,
+			)?;
+			reader.skip(size)
+		};
+		skip(reader, range.start)?;
+		let rows = crate::api::deserialize_column_scanning::<T>(reader, range.len())?;
+		skip(reader, count - range.end)?;
+		Ok(VecDequeCursor(rows.into()))
+	}
+
 	fn deserialize_column_par(
 		reader: &mut BinReader<'_>,
 		count: usize,
@@ -106,51 +129,32 @@ where
 		if <Self as SequenceColumnExt<T>>::IS_ZERO_WIRE_WIDTH {
 			ensure_collection_len::<T::DeserTarget>(values.len(), 0, Some(0), 0)?;
 		}
-		let start = buffer.len();
 		let prefix = serialized_len_prefix(values.len())?;
-		let payload_estimate = if let Some(width) = T::FIXED_WIDTH {
-			values.len().saturating_mul(width)
-		} else if values.len() >= 16 {
-			// Sample up to 8 elements using an odd stride to avoid aliasing
-			// power-of-two periodicities (e.g., sparse fields every 16/32/64 rows).
-			let sample_count = 8usize;
-			let step = (values.len() / sample_count) | 1;
-			let mut sampled_bytes = 0usize;
-			let mut count = 0usize;
-			let mut index = 0usize;
-			while count < sample_count && index < values.len() {
-				sampled_bytes =
-					sampled_bytes.saturating_add(values[index].serialized_len()?);
-				count += 1;
-				index += step;
-			}
-			if sampled_bytes == 0 {
-				0
-			} else {
-				let avg = sampled_bytes / count.max(1);
-				let with_headroom = avg.saturating_add(avg / 8).max(1);
-				values.len().saturating_mul(with_headroom)
-			}
-		} else {
-			values.len().saturating_mul(
-				const {
-					let size = mem::size_of::<T>();
-					if size < 8 { size } else { 8 }
-				},
-			)
+		// A sample can be dominated by a single outlier. Only reserve exact
+		// fixed sizes or a bounded initial estimate for variable-width items.
+		let payload = match T::FIXED_WIDTH {
+			Some(width) => values
+				.len()
+				.checked_mul(width)
+				.ok_or(BinError::LengthOverflow(values.len() as u64))?,
+			None => values
+				.len()
+				.saturating_mul(mem::size_of::<T>().min(8))
+				.min(crate::format::MAX_PREALLOC_BYTES),
 		};
-		buffer.reserve(prefix.saturating_add(payload_estimate));
-		write_len(buffer, values.len())?;
-
-		let res = <Self as SequenceColumnExt<T>>::serialize_column(
-			values.iter(),
-			values.len(),
-			buffer,
+		buffer.reserve(
+			prefix
+				.checked_add(payload)
+				.ok_or(BinError::LengthOverflow(payload as u64))?,
 		);
-		if res.is_err() {
-			buffer.truncate(start);
-		}
-		res
+		append_atomic(buffer, |buffer| {
+			write_len(buffer, values.len())?;
+			<Self as SequenceColumnExt<T>>::serialize_column(
+				values.iter(),
+				values.len(),
+				buffer,
+			)
+		})
 	}
 }
 
@@ -544,17 +548,19 @@ where
 	T: BinSerialize,
 {
 	fn serialize(values: &[T], buffer: &mut Vec<u8>) -> BinResult<()> {
-		if require_fixed_width::<T>() == 0 {
-			ensure_collection_len::<T::DeserTarget>(values.len(), 0, Some(0), 0)?;
-		}
-		let total_len = Self::serialized_len(values)?;
-		buffer.reserve(total_len);
-		write_len(buffer, values.len())?;
-		<Self as SequenceColumnExt<T>>::serialize_column(
-			values.iter(),
-			values.len(),
-			buffer,
-		)
+		append_atomic(buffer, |buffer| {
+			if require_fixed_width::<T>() == 0 {
+				ensure_collection_len::<T::DeserTarget>(values.len(), 0, Some(0), 0)?;
+			}
+			let total_len = Self::serialized_len(values)?;
+			buffer.reserve(total_len);
+			write_len(buffer, values.len())?;
+			<Self as SequenceColumnExt<T>>::serialize_column(
+				values.iter(),
+				values.len(),
+				buffer,
+			)
+		})
 	}
 
 	fn serialized_len(values: &[T]) -> BinResult<usize> {
@@ -1400,7 +1406,7 @@ impl BinarySequenceAlgorithm<String> for StringCollectionAlgorithm {
 }
 
 impl<const N: usize> BinaryArrayAlgorithm<String, N> for StringCollectionAlgorithm {
-	const FIXED_WIDTH: Option<usize> = None;
+	const FIXED_WIDTH: Option<usize> = if N == 0 { Some(0) } else { None };
 
 	fn serialize(values: &[String; N], buffer: &mut Vec<u8>) -> BinResult<()> {
 		let metrics = string_payload_metrics_iter(values.iter(), N)?;
@@ -1719,20 +1725,26 @@ impl<T, const N: usize> BinaryArrayAlgorithm<T, N> for StandardArrayAlgorithm
 where
 	T: BinSerialize,
 {
-	const FIXED_WIDTH: Option<usize> = match T::FIXED_WIDTH {
-		Some(width) => width.checked_mul(N),
-		None => None,
+	const FIXED_WIDTH: Option<usize> = if N == 0 {
+		Some(0)
+	} else {
+		match T::FIXED_WIDTH {
+			Some(width) => width.checked_mul(N),
+			None => None,
+		}
 	};
 
 	#[inline]
 	fn serialize(values: &[T; N], buffer: &mut Vec<u8>) -> BinResult<()> {
-		if let Some(width) = <Self as BinaryArrayAlgorithm<T, N>>::FIXED_WIDTH {
-			buffer.reserve(width);
-		}
-		for value in values {
-			value.serialize(buffer)?;
-		}
-		Ok(())
+		append_atomic(buffer, |buffer| {
+			if let Some(width) = <Self as BinaryArrayAlgorithm<T, N>>::FIXED_WIDTH {
+				buffer.reserve(width);
+			}
+			for value in values {
+				value.serialize(buffer)?;
+			}
+			Ok(())
+		})
 	}
 
 	#[inline]
@@ -1968,6 +1980,7 @@ where
 				Some(expected) => Ok((element_width, expected)),
 				None => Err(BinError::LengthOverflow(N as u64)),
 			},
+			None if N == 0 => Ok((0, 0)),
 			None => Err(BinError::InvalidValue {
 				type_name: "StandardArrayAlgorithm",
 				detail: "fixed array region decode used for variable-width type",
@@ -2584,6 +2597,31 @@ where
 		})
 	}
 
+	fn open_cursor_range<'a>(
+		reader: &mut BinReader<'a>,
+		count: usize,
+		range: Range<usize>,
+	) -> BinResult<Self::Cursor<'a>> {
+		let (bitmap, total) = read_option_bitmap::<T>(reader, count)?;
+		let selected = count_bitmap_ones(bitmap, range.start)
+			..count_bitmap_ones(bitmap, range.end);
+		let some_total = selected.len();
+		let inner = if total > 0 {
+			Some(
+				<T::SequenceAlgorithm as SequenceColumnExt<T>>::open_cursor_range(
+					reader, total, selected,
+				)?,
+			)
+		} else {
+			None
+		};
+		Ok(OptionCursor {
+			bitmap: BitmapCursor::new(bitmap).split_bits(range.start)?.1,
+			inner,
+			some_total,
+		})
+	}
+
 	#[inline(always)]
 	fn direct_measure_one(
 		value: &Option<T>,
@@ -2720,9 +2758,7 @@ where
 				for bit in 0..bits {
 					if let Some(Some(inner)) = iter.next() {
 						byte |= 1u8 << bit;
-						if item_width > 0 {
-							write_direct_one_to_vec::<T>(inner, item_width, buffer)?;
-						}
+						write_direct_one_to_vec::<T>(inner, item_width, buffer)?;
 					}
 				}
 				buffer[bitmap_start + byte_idx] = byte;
@@ -2906,26 +2942,28 @@ where
 	T: BinSerialize,
 {
 	fn serialize(values: &[Option<T>], buffer: &mut Vec<u8>) -> BinResult<()> {
-		let prefix = serialized_len_prefix(values.len())?;
-		let min_needed = prefix.saturating_add(values.len().div_ceil(8));
-		if option_payload_single_pass::<T>() {
-			buffer.reserve(min_needed);
+		append_atomic(buffer, |buffer| {
+			let prefix = serialized_len_prefix(values.len())?;
+			let min_needed = prefix.saturating_add(values.len().div_ceil(8));
+			if option_payload_single_pass::<T>() {
+				buffer.reserve(min_needed);
+				write_len(buffer, values.len())?;
+				return serialize_option_slice_single_pass(values, buffer);
+			}
+			if buffer.capacity() - buffer.len() < min_needed {
+				let hint = <Self as SequenceColumnExt<Option<T>>>::column_size_hint(
+					values.iter(),
+					values.len(),
+				);
+				buffer.reserve(prefix.saturating_add(hint));
+			}
 			write_len(buffer, values.len())?;
-			return serialize_option_slice_single_pass(values, buffer);
-		}
-		if buffer.capacity() - buffer.len() < min_needed {
-			let hint = <Self as SequenceColumnExt<Option<T>>>::column_size_hint(
+			<Self as SequenceColumnExt<Option<T>>>::serialize_column(
 				values.iter(),
 				values.len(),
-			);
-			buffer.reserve(prefix.saturating_add(hint));
-		}
-		write_len(buffer, values.len())?;
-		<Self as SequenceColumnExt<Option<T>>>::serialize_column(
-			values.iter(),
-			values.len(),
-			buffer,
-		)
+				buffer,
+			)
+		})
 	}
 }
 
@@ -2997,7 +3035,7 @@ fn serialize_option_slice_single_pass<T: BinSerialize>(
 			| (u8::from(chunk[6].is_some()) << 6)
 			| (u8::from(chunk[7].is_some()) << 7);
 		buffer[bitmap_start + byte_idx] = mask;
-		if mask != 0 && item_width > 0 {
+		if mask != 0 {
 			let ones = mask.count_ones() as usize;
 			let needed = ones
 				.checked_mul(item_width)
@@ -3023,9 +3061,7 @@ fn serialize_option_slice_single_pass<T: BinSerialize>(
 		for (bit, opt) in rem.iter().enumerate() {
 			if let Some(inner) = opt {
 				mask |= 1u8 << bit;
-				if item_width > 0 {
-					write_direct_one_to_vec::<T>(inner, item_width, buffer)?;
-				}
+				write_direct_one_to_vec::<T>(inner, item_width, buffer)?;
 			}
 		}
 		buffer[bitmap_start + chunks.len()] = mask;
@@ -3046,8 +3082,7 @@ fn read_option_bitmap<'a, T: BinSerialize>(
 		&& let Some(min_bytes) =
 			<T::SequenceAlgorithm as SequenceColumnExt<T>>::min_column_bytes(
 				some_count,
-			)
-		&& min_bytes > reader.remaining()
+			) && min_bytes > reader.remaining()
 	{
 		return Err(BinError::UnexpectedEof {
 			needed: min_bytes,
@@ -3291,6 +3326,48 @@ where
 			err_total: err_count,
 		})
 	}
+
+	fn open_cursor_range<'a>(
+		reader: &mut BinReader<'a>,
+		count: usize,
+		range: Range<usize>,
+	) -> BinResult<Self::Cursor<'a>> {
+		let bitmap = reader.read_exact(count.div_ceil(8))?;
+		let errors = count_bitmap_ones(bitmap, count);
+		let err_range = count_bitmap_ones(bitmap, range.start)
+			..count_bitmap_ones(bitmap, range.end);
+		let ok_range = range.start - err_range.start..range.end - err_range.end;
+		let ok_total = ok_range.len();
+		let err_total = err_range.len();
+		let ok = if count > errors {
+			Some(
+				<T::SequenceAlgorithm as SequenceColumnExt<T>>::open_cursor_range(
+					reader,
+					count - errors,
+					ok_range,
+				)?,
+			)
+		} else {
+			None
+		};
+		let err = if errors > 0 {
+			Some(
+				<E::SequenceAlgorithm as SequenceColumnExt<E>>::open_cursor_range(
+					reader, errors, err_range,
+				)?,
+			)
+		} else {
+			None
+		};
+		Ok(ResultCursor {
+			bitmap: BitmapCursor::new(bitmap).split_bits(range.start)?.1,
+			ok,
+			err,
+			ok_total,
+			err_total,
+		})
+	}
+
 	fn serialize_column<'a, I>(
 		values: I,
 		count: usize,
@@ -3480,16 +3557,18 @@ where
 	E: BinSerialize,
 {
 	fn serialize(values: &[Result<T, E>], buffer: &mut Vec<u8>) -> BinResult<()> {
-		buffer.reserve(
-			serialized_len_prefix(values.len())?
-				.saturating_add(values.len().div_ceil(8)),
-		);
-		write_len(buffer, values.len())?;
-		<Self as SequenceColumnExt<Result<T, E>>>::serialize_column(
-			values.iter(),
-			values.len(),
-			buffer,
-		)
+		append_atomic(buffer, |buffer| {
+			buffer.reserve(
+				serialized_len_prefix(values.len())?
+					.saturating_add(values.len().div_ceil(8)),
+			);
+			write_len(buffer, values.len())?;
+			<Self as SequenceColumnExt<Result<T, E>>>::serialize_column(
+				values.iter(),
+				values.len(),
+				buffer,
+			)
+		})
 	}
 }
 
@@ -3821,6 +3900,36 @@ where
 			lengths: BinReader::new(lengths_bytes),
 			inner,
 			elem_total: total_elems,
+		})
+	}
+
+	fn open_cursor_range<'a>(
+		reader: &mut BinReader<'a>,
+		count: usize,
+		range: Range<usize>,
+	) -> BinResult<Self::Cursor<'a>> {
+		let (encoded, total) = scan_vec_lengths(reader, count)?;
+		ensure_vec_inner_zero_width::<T>(total)?;
+		let all_1byte = encoded.len() == count;
+		let (_, rest, start) =
+			split_quic_lengths(BinReader::new(encoded), all_1byte, range.start)?;
+		let (lengths, _, elem_total) =
+			split_quic_lengths(rest, all_1byte, range.len())?;
+		let inner = if total > 0 {
+			let selected = start..start + elem_total;
+			let cursor =
+				<T::SequenceAlgorithm as SequenceColumnExt<T>>::open_cursor_range(
+					reader, total, selected,
+				)?;
+			Some(Box::new(cursor))
+		} else {
+			None
+		};
+		Ok(VecCursor {
+			lengths,
+			all_1byte,
+			inner,
+			elem_total,
 		})
 	}
 
@@ -4279,6 +4388,21 @@ where
 				.into(),
 		))
 	}
+
+	fn open_cursor_range<'a>(
+		reader: &mut BinReader<'a>,
+		count: usize,
+		range: Range<usize>,
+	) -> BinResult<Self::Cursor<'a>> {
+		ensure_columnar_min_bytes::<T>(count, reader.remaining())?;
+		let rows = if range == (0..count) {
+			T::deserialize_column(reader, count)?
+		} else {
+			T::deserialize_column_range(reader, count, range)?
+		};
+		Ok(VecDequeCursor(rows.into()))
+	}
+
 	fn serialize_column<'a, I>(
 		values: I,
 		count: usize,
@@ -4407,10 +4531,12 @@ where
 {
 	#[inline]
 	fn serialize(values: &[T], buffer: &mut Vec<u8>) -> BinResult<()> {
-		if T::HAS_ZERO_WIRE_WIDTH {
-			ensure_collection_len::<T::DeserTarget>(values.len(), 0, Some(0), 0)?;
-		}
-		T::serialize_slice_with_len(values, buffer)
+		append_atomic(buffer, |buffer| {
+			if T::HAS_ZERO_WIRE_WIDTH {
+				ensure_collection_len::<T::DeserTarget>(values.len(), 0, Some(0), 0)?;
+			}
+			T::serialize_slice_with_len(values, buffer)
+		})
 	}
 
 	#[inline]

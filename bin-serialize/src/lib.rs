@@ -131,15 +131,21 @@
 //! - `Option<T>`: 1-byte `bool` tag (`0` = `None`, `1` = `Some` followed by `T`).
 //! - `Result<T, E>`: 1-byte tag (`0` = `Ok` followed by `T`, `1` = `Err`
 //!   followed by `E`); any other byte returns [`BinError::InvalidEnumTag`].
-//! - `Box<T>`, `Arc<T>`, `Rc<T>`: transparent (identical wire layout to `T`,
-//!   `FIXED_WIDTH = None`).
+//! - `Box<T>`, `Arc<T>` and `Rc<T>` have the same wire layout as `T`.
 //! - Ranges: `RangeFull` (`FIXED_WIDTH = Some(0)`), `Range<T>` and
 //!   `RangeInclusive<T>` (`start` followed by `end`), `RangeFrom<T>` (`start`),
 //!   `RangeTo<T>` and `RangeToInclusive<T>` (`end`). `RangeInclusive<T>`
 //!   deserializes via `RangeInclusive::new(start, end)`, so any exhausted
 //!   iterator state is not preserved across round-trips.
 //! - Tuples `(A,)` through `(A, B, C, D, E, F, G, H, I, J, K, L)` (1 to 12
-//!   elements): elements concatenated in order (`FIXED_WIDTH = None`).
+//!   elements): elements concatenated in order.
+//!
+//! Empty arrays always have `FIXED_WIDTH = Some(0)`. Smart pointers, ranges,
+//! tuples and default structs also report `Some(0)` when every serialized
+//! component has that width. Otherwise they retain `FIXED_WIDTH = None`.
+//! A sequence may use a different width from a single value. For example,
+//! a single-variant unit enum still has a four-byte scalar tag and no tag
+//! bytes in a sequence.
 //!
 //! ## Time & Networking
 //!
@@ -159,7 +165,7 @@
 //!
 //! ## Structs (`#[derive(BinSerialize)]`)
 //!
-//! - **Default structs (variable-width)**: **all fixed-width active fields
+//! - **Default structs**: **all fixed-width active fields
 //!   (`T::FIXED_WIDTH.is_some()`) are serialized first in declaration order,
 //!   followed by all variable-width active fields in declaration order.**
 //!   Sequences (`Vec<Self>`, `[Self]`) use [`ColumnarSequenceAlgorithm`],
@@ -288,7 +294,7 @@ pub mod __private {
 	pub use crate::api::{
 		ColumnCursor, ColumnarSequence, DirectColumnMeasure, DirectColumnWriter,
 		OutputRegion, SequenceColumnExt, SliceWriter, UnitEnumColumn, VecDequeCursor,
-		append_reserved_vec, assert_send, decode_column_cursor_par,
+		append_atomic, append_reserved_vec, assert_send, decode_column_cursor_par,
 	};
 	pub use crate::format::{
 		ensure_collection_len, ensure_len_at, read_len_at_with_prefix_len,

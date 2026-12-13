@@ -180,7 +180,7 @@ pub(crate) fn expand_bin_serialize(
 			const FIXED_WIDTH: ::std::option::Option<usize> = #fixed_width;
 
 			fn serialize(&self, buffer: &mut ::std::vec::Vec<u8>) -> #crate_path::BinResult<()> {
-				#serialize_body
+				#crate_path::__private::append_atomic(buffer, |buffer| { #serialize_body })
 			}
 
 			#[inline]
@@ -497,9 +497,19 @@ fn expand_reordered_struct(
 		parallel_struct_enabled,
 	);
 
+	let field_types = active.iter().map(|field| field.ty);
 	Ok(SerializeMethods {
 		sequence_algorithm: quote! { #crate_path::ColumnarSequenceAlgorithm },
-		fixed_width: quote! { ::std::option::Option::None },
+		fixed_width: quote! {
+			if true #(&& ::std::matches!(
+				<#field_types as #crate_path::BinSerialize>::FIXED_WIDTH,
+				::std::option::Option::Some(0)
+			))* {
+				::std::option::Option::Some(0)
+			} else {
+				::std::option::Option::None
+			}
+		},
 		serialize,
 		serialized_len,
 		serialized_len_at,
@@ -685,12 +695,18 @@ fn expand_reordered_struct_columnar(
 			> = ::std::option::Option::None;
 		});
 		let open_step = quote! {
-			#cursor_slot = ::std::option::Option::Some(
+			#cursor_slot = ::std::option::Option::Some(if __bin_range.len() == count {
 				<#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::open_cursor(
-					reader,
-					count,
-				)?,
-			);
+					reader, count,
+				)?
+			} else {
+				let mut __bin_c =
+					<#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::open_cursor_range(
+						reader, count, __bin_range.clone(),
+					)?;
+				#crate_path::__private::ColumnCursor::prepare(&mut __bin_c)?;
+				__bin_c
+			});
 		};
 		let open_seq_par_step = quote! {
 			#cursor_slot = ::std::option::Option::Some({
@@ -1183,22 +1199,20 @@ fn expand_reordered_struct_columnar(
 			if const { true #(#fixed_direct_checks)* } {
 				let mut __bin_fixed_total = 0usize;
 				#(#fixed_only_len_decls)*
-				if __bin_fixed_total > 0 {
-					#crate_path::__private::append_reserved_vec(
-						buffer,
-						__bin_fixed_total,
-						|mut __bin_region| {
-							#(#fixed_only_writer_decls)*
-							#(#fixed_only_writer_inits)*
-							for __bin_chunk in values.chunks(64) {
-								let __bin_tile_len = __bin_chunk.len();
-								#(#tile_writes)*
-							}
-							#(#fixed_only_writer_finishes)*
-							::std::result::Result::Ok(())
-						},
-					)?;
-				}
+				#crate_path::__private::append_reserved_vec(
+					buffer,
+					__bin_fixed_total,
+					|mut __bin_region| {
+						#(#fixed_only_writer_decls)*
+						#(#fixed_only_writer_inits)*
+						for __bin_chunk in values.chunks(64) {
+							let __bin_tile_len = __bin_chunk.len();
+							#(#tile_writes)*
+						}
+						#(#fixed_only_writer_finishes)*
+						::std::result::Result::Ok(())
+					},
+				)?;
 			} else {
 				#(#fixed_ser)*
 			}
@@ -1316,13 +1330,23 @@ fn expand_reordered_struct_columnar(
 				reader: &mut #crate_path::BinReader<'_>,
 				count: usize,
 			) -> #crate_path::BinResult<::std::vec::Vec<Self>> {
+				<Self as #crate_path::__private::ColumnarSequence>::deserialize_column_range(
+					reader, count, 0..count,
+				)
+			}
+
+			fn deserialize_column_range(
+				reader: &mut #crate_path::BinReader<'_>,
+				count: usize,
+				__bin_range: ::std::ops::Range<usize>,
+			) -> #crate_path::BinResult<::std::vec::Vec<Self>> {
 				#min_bytes_check
 				#(#cursor_decls)*
 				#(#cursor_open_fixed)*
 				#(#cursor_open_var)*
 				#(#cursor_unwraps)*
-				let mut __bin_out = ::std::vec::Vec::with_capacity(count);
-				for _ in 0..count {
+				let mut __bin_out = ::std::vec::Vec::with_capacity(__bin_range.len());
+				for _ in __bin_range {
 					let __bin_val = #build_from_cursors;
 					if __bin_out.len() == __bin_out.capacity() {
 						return ::std::result::Result::Err(
@@ -2236,6 +2260,7 @@ fn expand_enum_columnar(
 	let mut variant_len_at_blocks = Vec::new();
 	let mut variant_deser_blocks = Vec::new();
 	let mut variant_deser_par_blocks = Vec::new();
+	let mut range_fields = Vec::new();
 	let mut reconstruct_arms = Vec::new();
 	let mut elem_blocks = Vec::new();
 
@@ -2445,6 +2470,12 @@ fn expand_enum_columnar(
 							.into_iter();
 						}
 					};
+					range_fields.push(quote! {
+						let mut #col_iter =
+							<#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::read_column_range(
+								reader, __bin_counts[#v_idx], __bin_ranges[#v_idx].clone(),
+							)?.into_iter();
+					});
 					field_deser.push(make_field_deser(quote! { deserialize_column }));
 					field_deser_par
 						.push(make_field_deser(quote! { deserialize_column_par }));
@@ -2905,6 +2936,44 @@ fn expand_enum_columnar(
 				count: usize,
 			) -> #crate_path::BinResult<::std::vec::Vec<Self>> {
 				#deser_col_par_body
+			}
+
+			fn deserialize_column_range(
+				reader: &mut #crate_path::BinReader<'_>,
+				count: usize,
+				range: ::std::ops::Range<usize>,
+			) -> #crate_path::BinResult<::std::vec::Vec<Self>> {
+				#tag_read_and_tally
+				// Map the requested row interval to one interval per payload bucket.
+				let mut __bin_ranges = [const { 0usize..0usize }; #variant_count];
+				let mut __bin_tags = ::std::vec::Vec::with_capacity(range.len());
+				let mut __bin_row = 0usize;
+				#tag_reconstruct_loop_head {
+					if __bin_row == range.end {
+						break;
+					}
+					let __bin_tag = #tag_reconstruct_val;
+					let bucket = &mut __bin_ranges[__bin_tag];
+					if __bin_row < range.start {
+						bucket.start += 1;
+					} else {
+						__bin_tags.push(__bin_tag);
+					}
+					bucket.end += 1;
+					__bin_row += 1;
+				}
+				#(#range_fields)*
+				let mut __bin_out = ::std::vec::Vec::with_capacity(range.len());
+				for __bin_tag in __bin_tags {
+					__bin_out.push(match __bin_tag {
+						#(#reconstruct_arms,)*
+						__bin_other => return ::std::result::Result::Err(#crate_path::BinError::InvalidEnumTag {
+							type_name: ::std::any::type_name::<Self>(),
+							tag: __bin_other as u32,
+						}),
+					});
+				}
+				::std::result::Result::Ok(__bin_out)
 			}
 
 			fn deserialize_column_element(
