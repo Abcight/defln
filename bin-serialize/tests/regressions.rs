@@ -5,7 +5,7 @@ use std::marker::PhantomData;
 use bin_serialize::{
 	BinError, BinReader, BinResult, BinSerialize, BinVersioned, MAX_ZERO_WIDTH_BYTES,
 	MAX_ZERO_WIDTH_ELEMENTS, ScanningSequenceAlgorithm, StandardArrayAlgorithm,
-	check_zero_width_collection_len, deserialize_vec_element, from_bytes,
+	WireWidth, check_zero_width_collection_len, deserialize_vec_element, from_bytes,
 	from_bytes_par, from_bytes_prefix, max_zero_width_collection_len, to_bytes,
 };
 
@@ -39,8 +39,8 @@ fn option_nested_vecs_in_derived_rows() {
 	let single = vec![StringRow {
 		names: Some(vec!["abc".into(), "xy".into()]),
 	}];
-	assert_eq!(single.serialized_len(), Ok(10));
-	let single_bytes = single.to_bytes().expect("encode Option<Vec<String>> row");
+	assert_eq!(single.serialized_len(), 10);
+	let single_bytes = single.to_bytes();
 	assert_eq!(single_bytes.len(), 10);
 	assert_eq!(
 		from_bytes::<Vec<StringRow>>(&single_bytes),
@@ -56,12 +56,10 @@ fn option_nested_vecs_in_derived_rows() {
 	let bool_single = vec![BoolRow {
 		flags: Some(vec![true, false]),
 	}];
-	let bool_bytes = bool_single
-		.to_bytes()
-		.expect("encode Option<Vec<bool>> row");
+	let bool_bytes = bool_single.to_bytes();
 	assert_eq!(
 		bool_single.serialized_len(),
-		Ok(bool_bytes.len()),
+		bool_bytes.len(),
 		"serialized_len mismatch for Option<Vec<bool>>"
 	);
 	assert_eq!(
@@ -102,12 +100,12 @@ fn option_nested_vecs_in_derived_rows() {
 			.cloned()
 			.map(|names| StringRow { names })
 			.collect();
-		let expected_bytes = to_bytes(&standalone_strings).unwrap();
-		let actual_bytes = to_bytes(&derived_strings).unwrap();
+		let expected_bytes = to_bytes(&standalone_strings);
+		let actual_bytes = to_bytes(&derived_strings);
 		assert_eq!(actual_bytes, expected_bytes, "rows={row_count}");
 		assert_eq!(
 			derived_strings.serialized_len(),
-			Ok(actual_bytes.len()),
+			actual_bytes.len(),
 			"rows={row_count}"
 		);
 		assert_eq!(
@@ -137,10 +135,10 @@ fn option_nested_vecs_in_derived_rows() {
 			.cloned()
 			.map(|flags| BoolRow { flags })
 			.collect();
-		let expected_bool_bytes = to_bytes(&standalone_bools).unwrap();
-		let actual_bool_bytes = to_bytes(&derived_bools).unwrap();
+		let expected_bool_bytes = to_bytes(&standalone_bools);
+		let actual_bool_bytes = to_bytes(&derived_bools);
 		assert_eq!(actual_bool_bytes, expected_bool_bytes, "rows={row_count}");
-		assert_eq!(derived_bools.serialized_len(), Ok(actual_bool_bytes.len()));
+		assert_eq!(derived_bools.serialized_len(), actual_bool_bytes.len());
 		assert_eq!(
 			from_bytes::<Vec<BoolRow>>(&actual_bool_bytes),
 			Ok(derived_bools)
@@ -161,8 +159,8 @@ fn option_nested_vecs_in_derived_rows() {
 				},
 			})
 			.collect();
-		let direct_bytes = to_bytes(&direct_rows).unwrap();
-		assert_eq!(direct_rows.serialized_len(), Ok(direct_bytes.len()));
+		let direct_bytes = to_bytes(&direct_rows);
+		assert_eq!(direct_rows.serialized_len(), direct_bytes.len());
 		assert_eq!(
 			from_bytes::<Vec<DirectOptionVecRow>>(&direct_bytes),
 			Ok(direct_rows.clone())
@@ -199,8 +197,8 @@ fn option_nested_vecs_in_derived_rows() {
 				},
 			})
 			.collect();
-		let fallback_bytes = to_bytes(&fallback_rows).unwrap();
-		assert_eq!(fallback_rows.serialized_len(), Ok(fallback_bytes.len()));
+		let fallback_bytes = to_bytes(&fallback_rows);
+		assert_eq!(fallback_rows.serialized_len(), fallback_bytes.len());
 		assert_eq!(
 			<Vec<FallbackOptionVecRow> as BinSerialize>::serialized_len_at(
 				&fallback_bytes,
@@ -244,13 +242,11 @@ impl BinSerialize for ManualZeroByteVar {
 	type DeserTarget = Self;
 	type ArrayAlgorithm<const N: usize> = StandardArrayAlgorithm;
 	type SequenceAlgorithm = ScanningSequenceAlgorithm;
-	const FIXED_WIDTH: Option<usize> = None;
+	const WIRE_WIDTH: WireWidth = WireWidth::Variable;
 
-	fn serialize(&self, _buffer: &mut Vec<u8>) -> BinResult<()> {
-		Ok(())
-	}
-	fn serialized_len(&self) -> BinResult<usize> {
-		Ok(0)
+	fn serialize(&self, _buffer: &mut Vec<u8>) {}
+	fn serialized_len(&self) -> usize {
+		0
 	}
 	fn serialized_len_at(bytes: &[u8], offset: usize) -> BinResult<usize> {
 		if offset > bytes.len() {
@@ -273,14 +269,13 @@ impl BinSerialize for ManualOneByteVar {
 	type DeserTarget = Self;
 	type ArrayAlgorithm<const N: usize> = StandardArrayAlgorithm;
 	type SequenceAlgorithm = ScanningSequenceAlgorithm;
-	const FIXED_WIDTH: Option<usize> = None;
+	const WIRE_WIDTH: WireWidth = WireWidth::Variable;
 
-	fn serialize(&self, buffer: &mut Vec<u8>) -> BinResult<()> {
+	fn serialize(&self, buffer: &mut Vec<u8>) {
 		buffer.push(self.0);
-		Ok(())
 	}
-	fn serialized_len(&self) -> BinResult<usize> {
-		Ok(1)
+	fn serialized_len(&self) -> usize {
+		1
 	}
 	fn serialized_len_at(bytes: &[u8], offset: usize) -> BinResult<usize> {
 		u8::serialized_len_at(bytes, offset)
@@ -294,9 +289,9 @@ impl BinSerialize for ManualOneByteVar {
 fn packed_bool_column_1_2m_rows_and_suffix_independence() {
 	let n = 1_200_000usize;
 	let rows: Vec<Flag> = (0..n).map(|i| Flag { b: (i & 1) == 0 }).collect();
-	let bytes = to_bytes(&rows).expect("encode 1.2M Flag rows");
+	let bytes = to_bytes(&rows);
 	assert_eq!(bytes.len(), 150_004);
-	assert_eq!(rows.serialized_len(), Ok(150_004));
+	assert_eq!(rows.serialized_len(), 150_004);
 	assert_eq!(
 		<Vec<Flag> as BinSerialize>::serialized_len_at(&bytes, 0),
 		Ok(150_004)
@@ -329,7 +324,7 @@ fn packed_bool_column_1_2m_rows_and_suffix_independence() {
 			p: PhantomData,
 		})
 		.collect();
-	let p_bytes = to_bytes(&phantom_rows).expect("encode FlagWithPhantom");
+	let p_bytes = to_bytes(&phantom_rows);
 	assert_eq!(p_bytes.len(), 150_004);
 	assert_eq!(
 		from_bytes::<Vec<FlagWithPhantom>>(&p_bytes)
@@ -354,18 +349,20 @@ fn zero_width_limits_symmetry_and_suffix_independence() {
 		check_zero_width_collection_len::<()>(MAX_ZERO_WIDTH_ELEMENTS + 1).is_err()
 	);
 
-	// Encode/decode symmetry: exceeding the limit fails at encode time too.
+	// Encoding is infallible, while decoding rejects counts above the zero-width budget.
 	let over_limit = vec![(); MAX_ZERO_WIDTH_ELEMENTS + 1];
-	assert!(over_limit.serialized_len().is_err());
-	assert!(over_limit.to_bytes().is_err());
+	let over_bytes = over_limit.to_bytes();
+	assert_eq!(over_limit.serialized_len(), over_bytes.len());
+	assert!(from_bytes::<Vec<()>>(&over_bytes).is_err());
 
 	let over_empty = vec![EmptyDerived; MAX_ZERO_WIDTH_ELEMENTS + 1];
-	assert!(over_empty.serialized_len().is_err());
-	assert!(over_empty.to_bytes().is_err());
+	let over_empty_bytes = over_empty.to_bytes();
+	assert_eq!(over_empty.serialized_len(), over_empty_bytes.len());
+	assert!(from_bytes::<Vec<EmptyDerived>>(&over_empty_bytes).is_err());
 
 	// At the exact limit, encode + decode both succeed.
 	let at_limit = vec![(); MAX_ZERO_WIDTH_ELEMENTS];
-	let at_bytes = at_limit.to_bytes().expect("exact zero-width limit encodes");
+	let at_bytes = at_limit.to_bytes();
 	assert_eq!(
 		from_bytes::<Vec<()>>(&at_bytes)
 			.expect("exact limit decodes")
@@ -407,7 +404,7 @@ fn zero_width_limits_symmetry_and_suffix_independence() {
 	let large_var: Vec<ManualOneByteVar> = (0..large_var_count)
 		.map(|i| ManualOneByteVar((i & 0xFF) as u8))
 		.collect();
-	let large_bytes = to_bytes(&large_var).expect("encode >1M 1-byte var items");
+	let large_bytes = to_bytes(&large_var);
 	assert_eq!(
 		from_bytes::<Vec<ManualOneByteVar>>(&large_bytes)
 			.expect("decode >1M 1-byte var items")
@@ -417,24 +414,18 @@ fn zero_width_limits_symmetry_and_suffix_independence() {
 }
 
 #[test]
-fn nested_zero_width_vecs_encode_decode_symmetry() {
+fn nested_zero_width_vecs_decode_budget_enforcement() {
 	// Combined flattened count = 524_288 + 524_289 = 1_048_577 (MAX_ZERO_WIDTH_ELEMENTS + 1).
 	let nested_over = vec![vec![(); 524_288], vec![(); 524_289]];
-	assert!(nested_over.serialized_len().is_err());
-	assert!(nested_over.to_bytes().is_err());
-
-	let mut buf = vec![0xAAu8];
-	assert!(nested_over.serialize(&mut buf).is_err());
-	assert_eq!(
-		buf,
-		vec![0xAAu8],
-		"failed serialize must not leave partial bytes"
-	);
+	let over_bytes = nested_over.to_bytes();
+	assert_eq!(nested_over.serialized_len(), over_bytes.len());
+	assert!(from_bytes::<Vec<Vec<()>>>(&over_bytes).is_err());
 
 	// Crafted wire encoding of [vec![(); 524_288], vec![(); 524_289]].
 	let mut crafted = vec![2u8];
 	crafted.extend_from_slice(&(524_288u32 | (0b10 << 30)).to_be_bytes());
 	crafted.extend_from_slice(&(524_289u32 | (0b10 << 30)).to_be_bytes());
+	assert_eq!(over_bytes, crafted);
 	assert!(<Vec<Vec<()>> as BinSerialize>::serialized_len_at(&crafted, 0).is_err());
 	assert!(from_bytes::<Vec<Vec<()>>>(&crafted).is_err());
 	assert!(from_bytes_par::<Vec<Vec<()>>>(&crafted).is_err());
@@ -443,8 +434,8 @@ fn nested_zero_width_vecs_encode_decode_symmetry() {
 
 	// Exact boundary (524_288 + 524_288 = MAX_ZERO_WIDTH_ELEMENTS) succeeds across all ops.
 	let nested_exact = vec![vec![(); 524_288], vec![(); 524_288]];
-	assert_eq!(nested_exact.serialized_len(), Ok(9));
-	let exact_bytes = nested_exact.to_bytes().expect("exact nested limit encodes");
+	assert_eq!(nested_exact.serialized_len(), 9);
+	let exact_bytes = nested_exact.to_bytes();
 	assert_eq!(exact_bytes.len(), 9);
 	assert_eq!(
 		<Vec<Vec<()>> as BinSerialize>::serialized_len_at(&exact_bytes, 0),
@@ -467,12 +458,10 @@ fn nested_zero_width_vecs_encode_decode_symmetry() {
 
 	// 3-level nesting, non-fixed empty derived structs, and direct-scatter struct rows.
 	let deep_over = vec![vec![vec![(); 524_288], vec![(); 524_289]]];
-	assert!(deep_over.serialized_len().is_err());
-	assert!(deep_over.to_bytes().is_err());
+	assert!(from_bytes::<Vec<Vec<Vec<()>>>>(&deep_over.to_bytes()).is_err());
 
 	let empty_over = vec![vec![EmptyDerived; 524_288], vec![EmptyDerived; 524_289]];
-	assert!(empty_over.serialized_len().is_err());
-	assert!(empty_over.to_bytes().is_err());
+	assert!(from_bytes::<Vec<Vec<EmptyDerived>>>(&empty_over.to_bytes()).is_err());
 
 	#[derive(Debug, Clone, PartialEq, Eq, BinSerialize)]
 	struct DirectZeroVecRow {
@@ -486,8 +475,7 @@ fn nested_zero_width_vecs_encode_decode_symmetry() {
 			v: vec![(); 524_289],
 		},
 	];
-	assert!(row_over.serialized_len().is_err());
-	assert!(row_over.to_bytes().is_err());
+	assert!(from_bytes::<Vec<DirectZeroVecRow>>(&row_over.to_bytes()).is_err());
 }
 
 #[test]
@@ -515,8 +503,8 @@ fn zero_width_fields_projection_consistency() {
 		})
 		.collect();
 
-	let bytes = rows.to_bytes().expect("encode 1_048_577 FlagAllZeroFields");
-	assert_eq!(rows.serialized_len(), Ok(bytes.len()));
+	let bytes = rows.to_bytes();
+	assert_eq!(rows.serialized_len(), bytes.len());
 	assert_eq!(
 		<Vec<FlagAllZeroFields> as BinSerialize>::serialized_len_at(&bytes, 0),
 		Ok(bytes.len())
@@ -566,24 +554,13 @@ fn zero_width_fields_projection_consistency() {
 		Ok(rows[n - 1])
 	);
 
-	// Contrast: a genuinely zero-width struct must reject 1_048_577 rows across ALL ops.
+	// Contrast: a genuinely zero-width struct must reject 1_048_577 rows across ALL decode ops.
 	#[derive(Debug, Clone, Copy, PartialEq, Eq, BinSerialize)]
 	struct PureZeroStruct {
 		p: PhantomData<u8>,
 		empty: EmptyDerived,
 		one: OneVariantUnit,
 	}
-
-	let pure_over = vec![
-		PureZeroStruct {
-			p: PhantomData,
-			empty: EmptyDerived,
-			one: OneVariantUnit::Only,
-		};
-		n
-	];
-	assert!(pure_over.serialized_len().is_err());
-	assert!(pure_over.to_bytes().is_err());
 
 	let over_wire = ((n as u32) | (0b10 << 30)).to_be_bytes();
 	assert!(
@@ -599,7 +576,7 @@ fn zero_width_fields_projection_consistency() {
 }
 
 #[test]
-fn wrapped_zero_byte_items_encode_decode_symmetry() {
+fn wrapped_zero_byte_items_enforce_decode_budgets() {
 	use std::collections::VecDeque;
 
 	let over = MAX_ZERO_WIDTH_ELEMENTS + 1;
@@ -607,15 +584,11 @@ fn wrapped_zero_byte_items_encode_decode_symmetry() {
 
 	// 1. Vec<Box<()>>
 	let over_box: Vec<Box<()>> = (0..over).map(|_| Box::new(())).collect();
-	assert!(over_box.serialized_len().is_err());
-	assert!(over_box.to_bytes().is_err());
-	let mut buf = vec![0xBBu8];
-	assert!(over_box.serialize(&mut buf).is_err());
-	assert_eq!(buf, vec![0xBBu8]);
+	assert!(from_bytes::<Vec<Box<()>>>(&over_box.to_bytes()).is_err());
 
 	let exact_box: Vec<Box<()>> = (0..exact).map(|_| Box::new(())).collect();
-	let exact_box_bytes = exact_box.to_bytes().expect("exact Vec<Box<()>> encodes");
-	assert_eq!(exact_box.serialized_len(), Ok(exact_box_bytes.len()));
+	let exact_box_bytes = exact_box.to_bytes();
+	assert_eq!(exact_box.serialized_len(), exact_box_bytes.len());
 	assert_eq!(
 		from_bytes::<Vec<Box<()>>>(&exact_box_bytes)
 			.expect("exact Vec<Box<()>> decodes")
@@ -628,19 +601,15 @@ fn wrapped_zero_byte_items_encode_decode_symmetry() {
 		(0..524_288).map(|_| Box::new(())).collect::<Vec<_>>(),
 		(0..524_289).map(|_| Box::new(())).collect::<Vec<_>>(),
 	];
-	assert!(nested_box_over.serialized_len().is_err());
-	assert!(nested_box_over.to_bytes().is_err());
+	assert!(from_bytes::<Vec<Vec<Box<()>>>>(&nested_box_over.to_bytes()).is_err());
 
 	// 2. Vec<[String; 0]>
 	let over_empty_arr: Vec<[String; 0]> = vec![[]; over];
-	assert!(over_empty_arr.serialized_len().is_err());
-	assert!(over_empty_arr.to_bytes().is_err());
+	assert!(from_bytes::<Vec<[String; 0]>>(&over_empty_arr.to_bytes()).is_err());
 
 	let exact_empty_arr: Vec<[String; 0]> = vec![[]; exact];
-	let exact_arr_bytes = exact_empty_arr
-		.to_bytes()
-		.expect("exact Vec<[String; 0]> encodes");
-	assert_eq!(exact_empty_arr.serialized_len(), Ok(exact_arr_bytes.len()));
+	let exact_arr_bytes = exact_empty_arr.to_bytes();
+	assert_eq!(exact_empty_arr.serialized_len(), exact_arr_bytes.len());
 	assert_eq!(
 		from_bytes::<Vec<[String; 0]>>(&exact_arr_bytes)
 			.expect("exact Vec<[String; 0]> decodes")
@@ -650,17 +619,11 @@ fn wrapped_zero_byte_items_encode_decode_symmetry() {
 
 	// 3. VecDeque<((),)>
 	let over_deque: VecDeque<((),)> = std::iter::repeat_n(((),), over).collect();
-	assert!(over_deque.serialized_len().is_err());
-	assert!(over_deque.to_bytes().is_err());
-	let mut dbuf = vec![0xCCu8];
-	assert!(over_deque.serialize(&mut dbuf).is_err());
-	assert_eq!(dbuf, vec![0xCCu8]);
+	assert!(from_bytes::<VecDeque<((),)>>(&over_deque.to_bytes()).is_err());
 
 	let exact_deque: VecDeque<((),)> = std::iter::repeat_n(((),), exact).collect();
-	let exact_deque_bytes = exact_deque
-		.to_bytes()
-		.expect("exact VecDeque<((),)> encodes");
-	assert_eq!(exact_deque.serialized_len(), Ok(exact_deque_bytes.len()));
+	let exact_deque_bytes = exact_deque.to_bytes();
+	assert_eq!(exact_deque.serialized_len(), exact_deque_bytes.len());
 	assert_eq!(
 		from_bytes::<VecDeque<((),)>>(&exact_deque_bytes)
 			.expect("exact VecDeque<((),)> decodes")
@@ -668,18 +631,17 @@ fn wrapped_zero_byte_items_encode_decode_symmetry() {
 		exact
 	);
 
-	// 4. Manual FIXED_WIDTH = None zero-byte type.
+	// 4. Manual WIRE_WIDTH = Variable zero-byte type is rejected on decode.
 	let over_manual = vec![ManualZeroByteVar; over];
-	assert!(over_manual.serialized_len().is_err());
-	assert!(over_manual.to_bytes().is_err());
+	assert!(from_bytes::<Vec<ManualZeroByteVar>>(&over_manual.to_bytes()).is_err());
 }
 
 // ---------------------------------------------------------------------------
-// Golden enum sequence fixtures & batch-level versioning
+// Golden enum sequence fixtures & forward-compatible enum versioning
 // ---------------------------------------------------------------------------
 
 #[test]
-fn enum_sequence_golden_fixtures_and_batch_versioning() {
+fn enum_sequence_golden_fixtures_and_forward_compatible_versioning() {
 	#[derive(Debug, Clone, PartialEq, Eq, BinSerialize)]
 	enum Enum1 {
 		A(u8),
@@ -698,21 +660,32 @@ fn enum_sequence_golden_fixtures_and_batch_versioning() {
 		C(()),
 	}
 
-	// Golden fixtures across 1 -> 2 -> 3 variant tag width transitions.
+	// Canonical QUIC varint tag wire fixtures: adding new variants preserves wire compatibility.
 	assert_eq!(
-		to_bytes(&vec![Enum1::A(2), Enum1::A(7)]).unwrap(),
-		vec![2, 2, 7]
+		to_bytes(&vec![Enum1::A(2), Enum1::A(7)]),
+		vec![2, 0, 0, 2, 7]
 	);
 	assert_eq!(
-		to_bytes(&vec![Enum2::A(2), Enum2::A(7)]).unwrap(),
-		vec![2, 0, 2, 7]
+		to_bytes(&vec![Enum2::A(2), Enum2::A(7)]),
+		vec![2, 0, 0, 2, 7]
 	);
 	assert_eq!(
-		to_bytes(&vec![Enum3::A(7), Enum3::C(())]).unwrap(),
+		to_bytes(&vec![Enum3::A(7), Enum3::C(())]),
 		vec![2, 0, 2, 7]
 	);
 
-	// Recommended migration pattern: version the whole batch rather than Vec<VersionedEnum>.
+	// Direct forward compatibility: Vec<Enum1> decodes as Vec<Enum2> and Vec<Enum3>.
+	let enum1_wire = to_bytes(&vec![Enum1::A(2), Enum1::A(7)]);
+	assert_eq!(
+		from_bytes::<Vec<Enum2>>(&enum1_wire),
+		Ok(vec![Enum2::A(2), Enum2::A(7)])
+	);
+	assert_eq!(
+		from_bytes::<Vec<Enum3>>(&enum1_wire),
+		Ok(vec![Enum3::A(2), Enum3::A(7)])
+	);
+
+	// Batch-level versioning also continues to work identically.
 	#[derive(Debug, Clone, PartialEq, Eq, BinSerialize)]
 	struct BatchV1(Vec<Enum2>);
 
@@ -740,8 +713,7 @@ fn enum_sequence_golden_fixtures_and_batch_versioning() {
 	}
 
 	let old_wire =
-		to_bytes(&VersionedBatch::V1(BatchV1(vec![Enum2::A(2), Enum2::A(7)])))
-			.unwrap();
+		to_bytes(&VersionedBatch::V1(BatchV1(vec![Enum2::A(2), Enum2::A(7)])));
 	let upgraded = from_bytes::<VersionedBatch>(&old_wire).unwrap().latest();
 	assert_eq!(upgraded, BatchV2(vec![Enum3::A(2), Enum3::A(7)]));
 }
@@ -756,7 +728,7 @@ fn rayon_worker_spawn_and_wait_does_not_deadlock() {
 	use std::sync::{Arc, mpsc};
 	use std::time::Duration;
 
-	let encoded: Arc<[u8]> = Arc::from(to_bytes(&42u8).unwrap());
+	let encoded: Arc<[u8]> = Arc::from(to_bytes(&42u8));
 
 	// 1-worker pool with an external 2-second timeout.
 	let (tx, rx) = mpsc::channel();
@@ -838,7 +810,7 @@ fn nested_vec_element_lookup_is_safe_and_accurate() {
 		(0..250).map(|i| format!("row2-{i}-🦀")).collect(),
 		vec![String::from("tail")],
 	];
-	let encoded = to_bytes(&nested).unwrap();
+	let encoded = to_bytes(&nested);
 	for (idx, expected) in nested.iter().enumerate() {
 		assert_eq!(
 			deserialize_vec_element::<Vec<String>>(&encoded, idx),
@@ -876,7 +848,7 @@ fn accessor_rename_and_suppress_resolve_collisions() {
 		x: 7,
 		column_x: 999,
 	};
-	let bytes = to_bytes(&r).unwrap();
+	let bytes = to_bytes(&r);
 	assert_eq!(RecordRenamed::deserialize_x(&bytes), Ok(7));
 	assert_eq!(RecordRenamed::deserialize_col_x_field(&bytes), Ok(999));
 
@@ -887,7 +859,7 @@ fn accessor_rename_and_suppress_resolve_collisions() {
 			column_x: 1000,
 		},
 	];
-	let col_bytes = to_bytes(&rows).unwrap();
+	let col_bytes = to_bytes(&rows);
 	assert_eq!(
 		RecordRenamed::deserialize_column_x(&col_bytes),
 		Ok(vec![7, 8])
@@ -908,7 +880,7 @@ fn accessor_rename_and_suppress_resolve_collisions() {
 		RecordSuppressed { x: 1, column_x: 10 },
 		RecordSuppressed { x: 2, column_x: 20 },
 	];
-	let s_bytes = to_bytes(&s).unwrap();
+	let s_bytes = to_bytes(&s);
 	assert_eq!(
 		RecordSuppressed::deserialize_column_x(&s_bytes),
 		Ok(vec![1, 2])
@@ -940,28 +912,18 @@ fn zero_width_is_explicit_and_uses_the_whole_row_budget() {
 		value: Box<u8>,
 	}
 
-	assert_eq!(EmptyDerived::FIXED_WIDTH, Some(0));
-	assert_eq!(Cached::FIXED_WIDTH, Some(0));
-	assert_eq!(Mixed::FIXED_WIDTH, None);
+	assert_eq!(EmptyDerived::WIRE_WIDTH, WireWidth::Zero);
+	assert_eq!(Cached::WIRE_WIDTH, WireWidth::Zero);
+	assert_eq!(Mixed::WIRE_WIDTH, WireWidth::Variable);
 	assert_eq!(
-		<(Rc<()>, Arc<EmptyDerived>, Range<()>)>::FIXED_WIDTH,
-		Some(0)
+		<(Rc<()>, Arc<EmptyDerived>, Range<()>)>::WIRE_WIDTH,
+		WireWidth::Zero
 	);
-	assert_eq!(<[String; 0]>::FIXED_WIDTH, Some(0));
-	assert_eq!(<[Vec<u8>; 0]>::FIXED_WIDTH, Some(0));
+	assert_eq!(<[String; 0]>::WIRE_WIDTH, WireWidth::Zero);
+	assert_eq!(<[Vec<u8>; 0]>::WIRE_WIDTH, WireWidth::Zero);
 	assert_eq!(from_bytes::<[Vec<u8>; 0]>(&[]), Ok([]));
-	assert_eq!(<[Vec<u8>; 0]>::decode_region(&[]), Ok([]));
 
 	let limit = max_zero_width_collection_len::<Cached>();
-	let rows = vec![
-		Cached {
-			payload: Box::new(()),
-			_cache: [0; 32]
-		};
-		limit + 1
-	];
-	assert!(rows.to_bytes().is_err());
-	assert!(rows.serialized_len().is_err());
 	let count = (((limit + 1) as u32) | (2 << 30)).to_be_bytes();
 	assert!(from_bytes::<Vec<Cached>>(&count).is_err());
 	assert!(from_bytes_par::<Vec<Cached>>(&count).is_err());
@@ -974,86 +936,108 @@ fn zero_width_is_explicit_and_uses_the_whole_row_budget() {
 	let count = ((limit as u32) | (2 << 30)).to_be_bytes();
 	assert!(LinkedList::<Cached>::serialized_len_at(&count, 0).is_err());
 	assert!(from_bytes::<LinkedList<Cached>>(&count).is_err());
-	assert!(vec![ManualZeroByteVar].to_bytes().is_err());
 	assert!(from_bytes::<Vec<ManualZeroByteVar>>(&[1]).is_err());
 }
 
 #[test]
-fn failing_appends_and_zero_width_fast_paths_preserve_errors() {
-	use bin_serialize::{BinReflect, FixedSequenceAlgorithm};
-	#[derive(Clone)]
-	struct Reject;
-	impl BinSerialize for Reject {
-		type DeserTarget = Self;
-		type SequenceAlgorithm = FixedSequenceAlgorithm;
-		type ArrayAlgorithm<const N: usize> = StandardArrayAlgorithm;
-		const FIXED_WIDTH: Option<usize> = Some(0);
+fn failing_decodes_propagate_errors_across_containers() {
+	use bin_serialize::{FixedSequenceAlgorithm, FixedWidth};
+	#[derive(Clone, Debug, PartialEq, Eq)]
+	struct RejectDecode;
+	impl FixedWidth for RejectDecode {
+		const WIDTH: usize = 0;
 
-		fn serialize(&self, _: &mut Vec<u8>) -> BinResult<()> {
+		fn encode_region(&self, destination: &mut [u8]) -> BinResult<()> {
+			if !destination.is_empty() {
+				return Err(BinError::InvalidRegionLength {
+					expected: 0,
+					actual: destination.len(),
+				});
+			}
+			Ok(())
+		}
+
+		fn decode_region(bytes: &[u8]) -> BinResult<Self> {
+			if !bytes.is_empty() {
+				return Err(BinError::InvalidRegionLength {
+					expected: 0,
+					actual: bytes.len(),
+				});
+			}
 			Err(BinError::InvalidValue {
-				type_name: "Reject",
+				type_name: "RejectDecode",
 				detail: "invalid",
 			})
 		}
+	}
+	impl BinSerialize for RejectDecode {
+		type DeserTarget = Self;
+		type SequenceAlgorithm = FixedSequenceAlgorithm;
+		type ArrayAlgorithm<const N: usize> = StandardArrayAlgorithm;
+		const WIRE_WIDTH: WireWidth = WireWidth::Zero;
+
+		fn serialize(&self, _: &mut Vec<u8>) {}
 		fn deserialize(_: &mut BinReader<'_>) -> BinResult<Self> {
-			Ok(Self)
+			Err(BinError::InvalidValue {
+				type_name: "RejectDecode",
+				detail: "invalid",
+			})
 		}
 	}
-	#[derive(BinSerialize)]
+	#[derive(BinSerialize, Debug)]
 	struct Record {
 		id: u8,
-		bad: Reject,
+		bad: RejectDecode,
 	}
-	#[derive(BinSerialize)]
+	#[derive(BinSerialize, Debug)]
 	struct Fallback {
-		bad: Reject,
+		bad: RejectDecode,
 		other: Box<u8>,
 	}
-	#[derive(BinSerialize, BinReflect)]
+	#[derive(BinSerialize, Debug)]
 	enum Event {
-		Data(u8, Reject),
+		Data(u8, RejectDecode),
 	}
 
-	fn check(value: impl BinSerialize) {
-		let mut buf = vec![90, 91];
+	fn check<T: BinSerialize<DeserTarget = T>>(value: T) {
+		let bytes = to_bytes(&value);
 		assert!(matches!(
-			value.serialize(&mut buf),
+			from_bytes::<T>(&bytes),
 			Err(BinError::InvalidValue {
-				type_name: "Reject",
+				type_name: "RejectDecode",
 				..
 			})
 		));
-		assert_eq!(buf, [90, 91]);
-		assert!(value.serialize_into(&mut buf).is_err());
-		assert!(buf.is_empty());
 	}
-	check(Record { id: 7, bad: Reject });
+	check(Record {
+		id: 7,
+		bad: RejectDecode,
+	});
 	check(vec![Fallback {
-		bad: Reject,
+		bad: RejectDecode,
 		other: Box::new(1),
 	}]);
-	check((7u8, Reject));
-	check(std::collections::BTreeMap::from([(1u8, Reject)]));
+	check((7u8, RejectDecode));
+	check(std::collections::BTreeMap::from([(1u8, RejectDecode)]));
 	check(std::collections::VecDeque::from([Record {
 		id: 7,
-		bad: Reject,
+		bad: RejectDecode,
 	}]));
-	check([Record { id: 7, bad: Reject }]);
-	check(Some(Reject));
-	check(Err::<u8, _>(Reject));
-	check(vec![Reject]);
-	check(vec![Some(Reject)]);
-	check(vec![Some(Reject); 8]);
+	check([Record {
+		id: 7,
+		bad: RejectDecode,
+	}]);
+	check(Some(RejectDecode));
+	check(Err::<u8, _>(RejectDecode));
+	check(vec![RejectDecode]);
+	check(vec![Some(RejectDecode)]);
+	check(vec![Some(RejectDecode); 8]);
 	let mut sparse = vec![None; 16];
-	sparse[15] = Some(Reject);
+	sparse[15] = Some(RejectDecode);
 	check(sparse);
-	check(vec![Ok::<_, u8>(Reject)]);
-	check(vec![(Some(Reject), Box::new(1u8))]);
-	let mut buf = vec![90];
-	let event = Event::Data(7, Reject);
-	assert!(event.get_field(0, &mut buf).is_err());
-	assert_eq!(buf, [90]);
-	check(event);
+	check(vec![Ok::<_, u8>(RejectDecode)]);
+	check(vec![(Some(RejectDecode), Box::new(1u8))]);
+	check(Event::Data(7, RejectDecode));
 }
 
 #[test]
@@ -1063,7 +1047,7 @@ fn zero_width_options_preserve_every_bitmap_and_partial_tail() {
 			.map(|bit| (mask & (1 << bit) != 0).then_some(()))
 			.collect();
 		values.extend([Some(()), None, Some(())]);
-		let bytes = to_bytes(&values).unwrap();
+		let bytes = to_bytes(&values);
 		assert_eq!(bytes, [11, mask, 0b101]);
 		assert_eq!(from_bytes::<Vec<Option<()>>>(&bytes), Ok(values));
 	}
@@ -1073,7 +1057,7 @@ fn zero_width_options_preserve_every_bitmap_and_partial_tail() {
 fn scanning_reservation_is_bounded_for_an_outlier() {
 	let mut rows = vec![Box::new(String::new()); 4096];
 	*rows[0] = "x".repeat(65536);
-	let bytes = rows.to_bytes().unwrap();
+	let bytes = rows.to_bytes();
 	assert!(bytes.capacity() < 1024 * 1024);
 	assert_eq!(from_bytes::<Vec<Box<String>>>(&bytes), Ok(rows));
 }
@@ -1114,7 +1098,7 @@ fn nested_projection_only_constructs_selected_rows() {
 		data: Vec<Vec<T>>,
 		expected: usize,
 	) {
-		let bytes = data.to_bytes().unwrap();
+		let bytes = data.to_bytes();
 		DEFAULTS.store(0, Ordering::Relaxed);
 		assert_eq!(
 			deserialize_vec_element::<Vec<T>>(&bytes, 1).unwrap(),

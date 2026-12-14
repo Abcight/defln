@@ -1,13 +1,15 @@
-use crate::error::{BinError, BinReflectError, BinResult};
-use crate::format::{
-	ensure_collection_len, ensure_len_at, read_len, read_len_at_with_prefix_len,
-	serialized_len_prefix, write_len,
-};
-use crate::reader::BinReader;
 use std::collections::VecDeque;
 use std::ops::Range;
 #[cfg(feature = "parallel")]
 use std::sync::{Arc, mpsc};
+
+use crate::direct::{DirectEncode, SliceWriter};
+use crate::error::{BinError, BinReflectError, BinResult};
+use crate::format::{
+	WireWidth, bounded_capacity_for, ensure_collection_len, ensure_len_at, read_len,
+	read_len_at_with_prefix_len, serialized_len_prefix, write_len,
+};
+use crate::reader::{BinReader, SafeCount};
 
 pub(crate) const U8_SIZE: usize = std::mem::size_of::<u8>();
 pub(crate) const U16_SIZE: usize = std::mem::size_of::<u16>();
@@ -39,65 +41,53 @@ pub trait BinSerialize {
 	where
 		Self: Sized;
 
-	/// `Some(width)` when every serialized value occupies exactly that many
-	/// bytes. Use `Some(0)` for values that always encode to zero bytes.
-	/// `None` denotes an unknown width of at least one byte.
-	const FIXED_WIDTH: Option<usize>;
+	/// Compile-time classification of this type's wire width: [`WireWidth::Zero`],
+	/// [`WireWidth::Fixed`], or [`WireWidth::Variable`].
+	const WIRE_WIDTH: WireWidth;
 
 	/// Appends the serialized representation of `self` to `buffer`.
-	/// On error, implementations must restore the original buffer length
-	/// and leave the existing prefix untouched.
-	fn serialize(&self, buffer: &mut Vec<u8>) -> BinResult<()>;
+	fn serialize(&self, buffer: &mut Vec<u8>);
 
 	/// Clears `buffer` and serializes `self` into it, reusing the existing
-	/// allocation. An error leaves the buffer empty.
+	/// allocation.
 	#[inline]
-	fn serialize_into(&self, buffer: &mut Vec<u8>) -> BinResult<()> {
+	fn serialize_into(&self, buffer: &mut Vec<u8>) {
 		buffer.clear();
-		append_atomic(buffer, |buffer| self.serialize(buffer))
+		self.serialize(buffer);
 	}
 
 	/// Convenience wrapper around [`to_bytes`].
 	#[inline]
-	fn to_bytes(&self) -> BinResult<Vec<u8>> {
+	fn to_bytes(&self) -> Vec<u8> {
 		to_bytes(self)
 	}
 
 	/// Returns the exact number of bytes [`Self::serialize`] will write.
-	fn serialized_len(&self) -> BinResult<usize> {
-		if let Some(width) = Self::FIXED_WIDTH {
-			return Ok(width);
+	fn serialized_len(&self) -> usize {
+		if let Some(width) = Self::WIRE_WIDTH.as_fixed() {
+			return width;
 		}
 		let mut buffer = Vec::new();
-		self.serialize(&mut buffer)?;
-		Ok(buffer.len())
+		self.serialize(&mut buffer);
+		buffer.len()
 	}
 
 	/// Returns the serialized byte length of the value starting at `offset` in
 	/// `bytes` without fully materializing it where possible.
 	fn serialized_len_at(bytes: &[u8], offset: usize) -> BinResult<usize> {
-		if let Some(width) = Self::FIXED_WIDTH {
+		if let Some(width) = Self::WIRE_WIDTH.as_fixed() {
 			ensure_len_at(bytes, offset, width)?;
 			return Ok(width);
 		}
 		ensure_len_at(bytes, offset, 0)?;
-		let mut reader = BinReader::new(&bytes[offset..]);
+		let slice = &bytes[offset..];
+		let mut reader = BinReader::new(slice);
 		let _ = Self::deserialize(&mut reader)?;
-		Ok(reader.position())
+		Ok(slice.len() - reader.remaining())
 	}
 
 	/// Reads one value from `reader`, advancing its cursor.
 	fn deserialize(reader: &mut BinReader<'_>) -> BinResult<Self::DeserTarget>;
-
-	/// Encodes `self` directly into an exact-sized `destination` slice.
-	fn encode_region(&self, destination: &mut [u8]) -> BinResult<()> {
-		encode_region_via_serialize(self, destination)
-	}
-
-	/// Decodes one value from an exact-sized `bytes` slice.
-	fn decode_region(bytes: &[u8]) -> BinResult<Self::DeserTarget> {
-		decode_region_via_deserialize::<Self>(bytes)
-	}
 
 	/// Deserializes `self` using parallel decoding for structs annotated with
 	/// `#[bin_serialize(par)]`. Defaults to [`Self::deserialize`].
@@ -133,9 +123,26 @@ pub trait BinSerialize {
 	}
 }
 
+/// Trait for types whose serialized wire representation has a compile-time
+/// constant byte width (including zero-width types like `()`).
+///
+/// `#[bin_serialize(fixed)]` enforces `FixedWidth` on every active field at
+/// type-check time and implements `FixedWidth` for the struct.
+pub trait FixedWidth: BinSerialize {
+	/// Exact serialized byte width of every value of `Self`.
+	const WIDTH: usize;
+
+	/// Encodes `self` directly into an exact-sized `destination` slice of
+	/// length `Self::WIDTH`.
+	fn encode_region(&self, destination: &mut [u8]) -> BinResult<()>;
+
+	/// Decodes one value from an exact-sized `bytes` slice of length
+	/// `Self::WIDTH`.
+	fn decode_region(bytes: &[u8]) -> BinResult<Self::DeserTarget>;
+}
+
 impl<'a> BinReader<'a> {
-	/// Deserializes one `T` from the current cursor position with type
-	/// inference.
+	/// Deserializes one `T` from the current position with type inference.
 	///
 	/// For types where `DeserTarget != Self`, call [`BinSerialize::deserialize`]
 	/// directly.
@@ -144,65 +151,51 @@ impl<'a> BinReader<'a> {
 		T::deserialize(self)
 	}
 
-	/// Deserializes one `T` from the current cursor position using
+	/// Deserializes one `T` from the current position using
 	/// [`BinSerialize::deserialize_par`] with type inference.
 	#[inline]
 	pub fn read_par<T: BinSerialize<DeserTarget = T>>(&mut self) -> BinResult<T> {
 		T::deserialize_par(self)
 	}
-}
 
-/// Roll back a fallible append, including any prefixes and completed fields.
-#[doc(hidden)]
-#[inline]
-pub fn append_atomic<E>(
-	buffer: &mut Vec<u8>,
-	write: impl FnOnce(&mut Vec<u8>) -> Result<(), E>,
-) -> Result<(), E> {
-	let start = buffer.len();
-	let result = write(buffer);
-	if result.is_err() {
-		buffer.truncate(start);
+	/// Reads a collection length prefix and validates it against remaining
+	/// input bytes and zero-width limits for element type `T`.
+	#[inline]
+	pub fn read_collection_len<T: BinSerialize>(&mut self) -> BinResult<SafeCount> {
+		self.read_collection_len_with::<T>(0)
 	}
-	result
-}
 
-pub(crate) fn encode_region_via_serialize<T: BinSerialize + ?Sized>(
-	value: &T,
-	destination: &mut [u8],
-) -> BinResult<()> {
-	let mut bytes = Vec::with_capacity(destination.len());
-	value.serialize(&mut bytes)?;
-	if bytes.len() != destination.len() {
-		return Err(BinError::InvalidRegionLength {
-			expected: bytes.len(),
-			actual: destination.len(),
-		});
+	#[inline]
+	pub(crate) fn read_collection_len_with<T: BinSerialize>(
+		&mut self,
+		node_overhead: usize,
+	) -> BinResult<SafeCount> {
+		let len = read_len(self)?;
+		let remaining = self.remaining();
+		ensure_collection_len::<T::DeserTarget>(
+			len,
+			remaining,
+			T::WIRE_WIDTH,
+			node_overhead,
+		)?;
+		let cap = match T::WIRE_WIDTH {
+			WireWidth::Fixed(_) => len,
+			WireWidth::Zero | WireWidth::Variable => {
+				bounded_capacity_for::<T::DeserTarget>(len, remaining)
+			}
+		};
+		Ok(SafeCount::new(len, cap))
 	}
-	destination.copy_from_slice(&bytes);
-	Ok(())
 }
 
-pub(crate) fn decode_region_via_deserialize<T: BinSerialize + ?Sized>(
-	bytes: &[u8],
-) -> BinResult<T::DeserTarget> {
-	let mut reader = BinReader::new(bytes);
-	let value = T::deserialize(&mut reader)?;
-	if !reader.is_empty() {
-		return Err(BinError::InvalidRegionLength {
-			expected: reader.position(),
-			actual: bytes.len(),
-		});
-	}
-	Ok(value)
-}
-
-#[inline]
+#[inline(always)]
 pub(crate) fn ensure_progress<T: BinSerialize + ?Sized>(
-	before: usize,
-	after: usize,
+	before_remaining: usize,
+	after_remaining: usize,
 ) -> BinResult<()> {
-	if T::FIXED_WIDTH.is_none() && before == after {
+	if matches!(T::WIRE_WIDTH, WireWidth::Variable)
+		&& before_remaining == after_remaining
+	{
 		return Err(undeclared_zero_width::<T>());
 	}
 	Ok(())
@@ -212,7 +205,7 @@ pub(crate) fn ensure_progress<T: BinSerialize + ?Sized>(
 fn undeclared_zero_width<T: ?Sized>() -> BinError {
 	BinError::InvalidValue {
 		type_name: std::any::type_name::<T>(),
-		detail: "zero-byte values require FIXED_WIDTH = Some(0)",
+		detail: "zero-byte values require WIRE_WIDTH = WireWidth::Zero",
 	}
 }
 
@@ -222,7 +215,9 @@ pub(crate) fn advance_by_value<T: BinSerialize + ?Sized>(
 	offset: usize,
 ) -> BinResult<usize> {
 	let len = T::serialized_len_at(bytes, offset)?;
-	ensure_progress::<T>(0, len)?;
+	if matches!(T::WIRE_WIDTH, WireWidth::Variable) && len == 0 {
+		return Err(undeclared_zero_width::<T>());
+	}
 	offset
 		.checked_add(len)
 		.ok_or(BinError::LengthOverflow(len as u64))
@@ -233,7 +228,7 @@ pub(crate) fn sequence_value_offset<T: BinSerialize>(
 	values_offset: usize,
 	index: usize,
 ) -> BinResult<usize> {
-	if let Some(width) = T::FIXED_WIDTH {
+	if let Some(width) = T::WIRE_WIDTH.as_fixed() {
 		let distance = index
 			.checked_mul(width)
 			.ok_or(BinError::LengthOverflow(index as u64))?;
@@ -282,46 +277,43 @@ pub(crate) mod sealed {
 		type ArraySequenceAlgorithm<const N: usize>: BinarySequenceAlgorithm<[T; N]>
 		where
 			T: Sized;
-		const DIRECT_SLOTS: usize = 0;
-		const DIRECT_IS_OPTION: bool = false;
 
-		fn serialize_refs(values: &[&T], buffer: &mut Vec<u8>) -> BinResult<()> {
-			Self::serialize_column(values.iter().copied(), values.len(), buffer)
+		fn serialize_refs(values: &[&T], buffer: &mut Vec<u8>) {
+			Self::serialize_column(values.iter().copied(), values.len(), buffer);
 		}
 
 		fn serialize_flattened_slices<'a, I>(
 			slices: I,
 			total_elems: usize,
 			buffer: &mut Vec<u8>,
-		) -> BinResult<()>
-		where
+		) where
 			T: 'a,
 			I: Iterator<Item = &'a [T]> + Clone,
 		{
 			if total_elems == 0 {
-				return Ok(());
+				return;
 			}
 			let mut refs = Vec::with_capacity(total_elems);
 			for slice in slices {
 				refs.extend(slice.iter());
 			}
-			Self::serialize_refs(&refs, buffer)
+			Self::serialize_refs(&refs, buffer);
 		}
 
-		fn column_serialized_len_refs(values: &[&T]) -> BinResult<usize> {
+		fn column_serialized_len_refs(values: &[&T]) -> usize {
 			Self::column_serialized_len(values.iter().copied(), values.len())
 		}
 
 		fn column_serialized_len_flattened_slices<'a, I>(
 			slices: I,
 			total_elems: usize,
-		) -> BinResult<usize>
+		) -> usize
 		where
 			T: 'a,
 			I: Iterator<Item = &'a [T]> + Clone,
 		{
 			if total_elems == 0 {
-				return Ok(0);
+				return 0;
 			}
 			let mut refs = Vec::with_capacity(total_elems);
 			for slice in slices {
@@ -351,33 +343,34 @@ pub(crate) mod sealed {
 		}
 
 		#[inline]
-		fn direct_write_slice(
-			_writer: &mut SliceWriter<'_>,
-			_values: &[T],
-		) -> BinResult<()> {
-			const {
-				Err(BinError::InvalidValue {
-					type_name: "BinarySequenceAlgorithm",
-					detail: "direct_write_slice called on non-byte-aligned algorithm",
-				})
-			}
+		fn direct_write_slice(_writer: &mut SliceWriter<'_>, _values: &[T]) {
+			unreachable!("direct_write_slice called on non-fixed-slice algorithm")
 		}
 	}
 }
 
-/// Lazy wire-slice cursor decoding one column element at a time.
+/// Validated wire-slice cursor decoding one column element at a time.
+///
+/// Every `ColumnCursor` is validated at construction time (e.g., UTF-8 is
+/// already validated for `StringCursor`), making reads from unvalidated state
+/// unrepresentable.
 #[doc(hidden)]
 pub trait ColumnCursor: Sized {
 	type Item;
 
-	#[inline]
-	fn prepare(&mut self) -> BinResult<()> {
-		Ok(())
-	}
-
 	fn next_item(&mut self) -> BinResult<Self::Item>;
+}
+
+/// Splittable column handle used for parallel row-chunk decoding and range
+/// slicing. Cannot yield items until explicitly converted into a validated
+/// [`ColumnCursor`] via [`Self::into_cursor`].
+#[doc(hidden)]
+pub trait ParColumnCursor: Sized {
+	type Cursor: ColumnCursor;
 
 	fn split_at(self, mid: usize, total: usize) -> BinResult<(Self, Self)>;
+
+	fn into_cursor(self) -> BinResult<Self::Cursor>;
 }
 
 #[doc(hidden)]
@@ -393,6 +386,10 @@ impl<T> ColumnCursor for VecDequeCursor<T> {
 			remaining: 0,
 		})
 	}
+}
+
+impl<T> ParColumnCursor for VecDequeCursor<T> {
+	type Cursor = Self;
 
 	#[inline]
 	fn split_at(mut self, mid: usize, _total: usize) -> BinResult<(Self, Self)> {
@@ -405,19 +402,21 @@ impl<T> ColumnCursor for VecDequeCursor<T> {
 		let right = self.0.split_off(mid);
 		Ok((Self(self.0), Self(right)))
 	}
+
+	#[inline(always)]
+	fn into_cursor(self) -> BinResult<Self> {
+		Ok(self)
+	}
 }
 
 /// Sealed extension trait providing columnar and direct-scatter operations
 /// invoked by `#[derive(BinSerialize)]` generated code.
-///
-/// Not exported at the crate root; accessible only via `bin_serialize::__private`.
 #[doc(hidden)]
 #[allow(private_bounds)]
 pub trait SequenceColumnExt<T: BinSerialize>: sealed::Sealed {
 	type Cursor<'a>: ColumnCursor<Item = T::DeserTarget>;
-	const SUPPORTS_DIRECT_ENCODE: bool = false;
-	const DIRECT_NEEDS_MEASURE: bool = false;
-	const DIRECT_BYTE_ALIGNED: bool = false;
+	type ParCursor<'a>: ParColumnCursor<Cursor = Self::Cursor<'a>>;
+	type Direct: DirectEncode<T>;
 	const IS_ZERO_WIRE_WIDTH: bool = false;
 
 	fn open_cursor<'a>(
@@ -425,70 +424,48 @@ pub trait SequenceColumnExt<T: BinSerialize>: sealed::Sealed {
 		count: usize,
 	) -> BinResult<Self::Cursor<'a>>;
 
-	#[inline]
-	fn open_cursor_par<'a>(
+	fn open_par_cursor<'a>(
 		reader: &mut BinReader<'a>,
 		count: usize,
-	) -> BinResult<Self::Cursor<'a>> {
-		Self::open_cursor(reader, count)
-	}
+	) -> BinResult<Self::ParCursor<'a>>;
 
-	/// Consume the complete encoded column, materializing only the selected rows.
-	/// Lazy cursors can simply split the borrowed input before decoding.
+	/// Consume the complete encoded column, returning a validated cursor over
+	/// only the selected row `range`.
 	fn open_cursor_range<'a>(
 		reader: &mut BinReader<'a>,
 		count: usize,
 		range: Range<usize>,
 	) -> BinResult<Self::Cursor<'a>> {
-		let mut cursor = Self::open_cursor_par(reader, count)?;
+		let mut par = Self::open_par_cursor(reader, count)?;
 		if range.start > 0 {
-			cursor = cursor.split_at(range.start, count)?.1;
+			par = par.split_at(range.start, count)?.1;
 		}
 		if range.end < count {
-			cursor = cursor.split_at(range.len(), count - range.start)?.0;
+			par = par.split_at(range.len(), count - range.start)?.0;
 		}
-		Ok(cursor)
+		par.into_cursor()
 	}
 
-	fn serialize_column<'a, I>(
-		values: I,
-		count: usize,
-		buffer: &mut Vec<u8>,
-	) -> BinResult<()>
+	fn serialize_column<'a, I>(values: I, _count: usize, buffer: &mut Vec<u8>)
 	where
 		T: 'a,
 		I: Iterator<Item = &'a T> + Clone,
 	{
-		if Self::IS_ZERO_WIRE_WIDTH {
-			crate::check_zero_width_collection_len::<T::DeserTarget>(count)?;
+		for value in values {
+			value.serialize(buffer);
 		}
-		append_atomic(buffer, |buffer| {
-			for value in values {
-				let before = buffer.len();
-				value.serialize(buffer)?;
-				ensure_progress::<T>(before, buffer.len())?;
-			}
-			Ok(())
-		})
 	}
 
-	fn column_serialized_len<'a, I>(values: I, count: usize) -> BinResult<usize>
+	fn column_serialized_len<'a, I>(values: I, _count: usize) -> usize
 	where
 		T: 'a,
 		I: Iterator<Item = &'a T> + Clone,
 	{
-		if Self::IS_ZERO_WIRE_WIDTH {
-			crate::check_zero_width_collection_len::<T::DeserTarget>(count)?;
-		}
 		let mut total = 0usize;
 		for value in values {
-			let len = value.serialized_len()?;
-			ensure_progress::<T>(0, len)?;
-			total = total
-				.checked_add(len)
-				.ok_or(BinError::LengthOverflow(len as u64))?;
+			total += value.serialized_len();
 		}
-		Ok(total)
+		total
 	}
 
 	fn column_serialized_len_at(
@@ -552,17 +529,12 @@ pub trait SequenceColumnExt<T: BinSerialize>: sealed::Sealed {
 		range: Range<usize>,
 	) -> BinResult<Vec<T::DeserTarget>> {
 		if range.is_empty() {
-			let size = Self::column_serialized_len_at(
-				reader.bytes(),
-				reader.position(),
-				count,
-			)?;
+			let size = Self::column_serialized_len_at(reader.rest(), 0, count)?;
 			reader.skip(size)?;
 			return Ok(Vec::new());
 		}
 		let len = range.len();
 		let mut cursor = Self::open_cursor_range(reader, count, range)?;
-		cursor.prepare()?;
 		let mut out = Vec::with_capacity(len);
 		for _ in 0..len {
 			let item = cursor.next_item()?;
@@ -576,9 +548,10 @@ pub trait SequenceColumnExt<T: BinSerialize>: sealed::Sealed {
 
 	#[inline]
 	fn min_column_bytes(count: usize) -> Option<usize> {
-		match T::FIXED_WIDTH {
-			Some(width) => count.checked_mul(width),
-			None => Some(count),
+		match T::WIRE_WIDTH {
+			WireWidth::Zero => Some(0),
+			WireWidth::Fixed(width) => count.checked_mul(width.get()),
+			WireWidth::Variable => Some(count),
 		}
 	}
 
@@ -587,120 +560,36 @@ pub trait SequenceColumnExt<T: BinSerialize>: sealed::Sealed {
 		T: 'a,
 		I: Iterator<Item = &'a T> + Clone,
 	{
-		if let Some(width) = T::FIXED_WIDTH {
-			count.saturating_mul(width)
-		} else {
-			count
-		}
-	}
-
-	#[inline]
-	fn direct_measure_one(
-		_value: &T,
-		_measure: &mut DirectColumnMeasure,
-	) -> BinResult<()> {
-		Ok(())
-	}
-
-	#[inline]
-	fn direct_measured_len(
-		_count: usize,
-		_measure: &DirectColumnMeasure,
-	) -> BinResult<usize> {
-		const {
-			Err(BinError::InvalidValue {
-				type_name: "BinarySequenceAlgorithm",
-				detail: "direct_measured_len called on non-direct algorithm",
-			})
-		}
-	}
-
-	#[inline]
-	fn direct_init_writer<'a>(
-		_dst: OutputRegion<'a>,
-		_count: usize,
-		_measure: &DirectColumnMeasure,
-	) -> BinResult<DirectColumnWriter<'a>> {
-		const {
-			Err(BinError::InvalidValue {
-				type_name: "BinarySequenceAlgorithm",
-				detail: "direct_init_writer called on non-direct algorithm",
-			})
-		}
-	}
-
-	#[inline]
-	fn direct_write_tile<'a, I>(
-		_writer: &mut DirectColumnWriter<'_>,
-		_values: I,
-		_tile_len: usize,
-	) -> BinResult<()>
-	where
-		T: 'a,
-		I: Iterator<Item = &'a T> + Clone,
-	{
-		const {
-			Err(BinError::InvalidValue {
-				type_name: "BinarySequenceAlgorithm",
-				detail: "direct_write_tile called on non-direct algorithm",
-			})
-		}
-	}
-
-	#[inline]
-	fn direct_write_one(
-		_writer: &mut DirectColumnWriter<'_>,
-		_value: &T,
-	) -> BinResult<()> {
-		const {
-			Err(BinError::InvalidValue {
-				type_name: "BinarySequenceAlgorithm",
-				detail: "direct_write_one called on non-byte-aligned algorithm",
-			})
+		match T::WIRE_WIDTH {
+			WireWidth::Zero => 0,
+			WireWidth::Fixed(width) => count.saturating_mul(width.get()),
+			WireWidth::Variable => count,
 		}
 	}
 }
 
 /// Selects how a `Vec<T>` or `[T]` is encoded and decoded.
-///
-/// The selection belongs to `T`, so a generic `Vec<T>` implementation can use
-/// specialized paths (such as [`FixedSequenceAlgorithm`](crate::FixedSequenceAlgorithm),
-/// [`ByteSequenceAlgorithm`](crate::ByteSequenceAlgorithm),
-/// [`StringCollectionAlgorithm`](crate::StringCollectionAlgorithm), or
-/// [`ColumnarSequenceAlgorithm`](crate::ColumnarSequenceAlgorithm)) without
-/// overlapping Rust trait implementations.
 #[allow(private_bounds)]
 pub trait BinarySequenceAlgorithm<T: BinSerialize>:
 	sealed::SequenceInternalExt<T>
 {
 	#[inline]
-	fn serialize(values: &[T], buffer: &mut Vec<u8>) -> BinResult<()> {
-		append_atomic(buffer, |buffer| {
-			if Self::IS_ZERO_WIRE_WIDTH {
-				ensure_collection_len::<T::DeserTarget>(values.len(), 0, Some(0), 0)?;
-			}
-			write_len(buffer, values.len())?;
-			Self::serialize_column(values.iter(), values.len(), buffer)
-		})
+	fn serialize(values: &[T], buffer: &mut Vec<u8>) {
+		write_len(buffer, values.len());
+		Self::serialize_column(values.iter(), values.len(), buffer);
 	}
 
 	#[inline]
-	fn serialized_len(values: &[T]) -> BinResult<usize> {
-		if Self::IS_ZERO_WIRE_WIDTH {
-			ensure_collection_len::<T::DeserTarget>(values.len(), 0, Some(0), 0)?;
-		}
-		let prefix = serialized_len_prefix(values.len())?;
-		let col_len = Self::column_serialized_len(values.iter(), values.len())?;
-		prefix
-			.checked_add(col_len)
-			.ok_or(BinError::LengthOverflow(col_len as u64))
+	fn serialized_len(values: &[T]) -> usize {
+		serialized_len_prefix(values.len())
+			+ Self::column_serialized_len(values.iter(), values.len())
 	}
 
 	#[inline]
 	fn serialized_len_at(bytes: &[u8], offset: usize) -> BinResult<usize> {
 		let (count, prefix_len) = read_len_at_with_prefix_len(bytes, offset)?;
 		if Self::IS_ZERO_WIRE_WIDTH {
-			ensure_collection_len::<T::DeserTarget>(count, 0, Some(0), 0)?;
+			ensure_collection_len::<T::DeserTarget>(count, 0, WireWidth::Zero, 0)?;
 		}
 		let col_offset = offset
 			.checked_add(prefix_len)
@@ -713,20 +602,22 @@ pub trait BinarySequenceAlgorithm<T: BinSerialize>:
 
 	#[inline]
 	fn deserialize(reader: &mut BinReader<'_>) -> BinResult<Vec<T::DeserTarget>> {
-		let count = read_len(reader)?;
+		let mut reader = reader.enter_nested()?;
+		let count = read_len(&mut reader)?;
 		if Self::IS_ZERO_WIRE_WIDTH {
-			ensure_collection_len::<T::DeserTarget>(count, 0, Some(0), 0)?;
+			ensure_collection_len::<T::DeserTarget>(count, 0, WireWidth::Zero, 0)?;
 		}
-		Self::deserialize_column(reader, count)
+		Self::deserialize_column(&mut reader, count)
 	}
 
 	#[inline]
 	fn deserialize_par(reader: &mut BinReader<'_>) -> BinResult<Vec<T::DeserTarget>> {
-		let count = read_len(reader)?;
+		let mut reader = reader.enter_nested()?;
+		let count = read_len(&mut reader)?;
 		if Self::IS_ZERO_WIRE_WIDTH {
-			ensure_collection_len::<T::DeserTarget>(count, 0, Some(0), 0)?;
+			ensure_collection_len::<T::DeserTarget>(count, 0, WireWidth::Zero, 0)?;
 		}
-		Self::deserialize_column_par(reader, count)
+		Self::deserialize_column_par(&mut reader, count)
 	}
 
 	#[inline]
@@ -737,7 +628,7 @@ pub trait BinarySequenceAlgorithm<T: BinSerialize>:
 	) -> BinResult<T::DeserTarget> {
 		let (count, prefix_len) = read_len_at_with_prefix_len(bytes, offset)?;
 		if Self::IS_ZERO_WIRE_WIDTH {
-			ensure_collection_len::<T::DeserTarget>(count, 0, Some(0), 0)?;
+			ensure_collection_len::<T::DeserTarget>(count, 0, WireWidth::Zero, 0)?;
 		}
 		let col_offset = offset
 			.checked_add(prefix_len)
@@ -761,11 +652,8 @@ pub trait ColumnarSequence: BinSerialize + Sized {
 	}
 
 	#[inline]
-	fn serialize_slice_with_len(
-		values: &[Self],
-		buffer: &mut Vec<u8>,
-	) -> BinResult<()> {
-		let prefix = crate::format::serialized_len_prefix(values.len())?;
+	fn serialize_slice_with_len(values: &[Self], buffer: &mut Vec<u8>) {
+		let prefix = serialized_len_prefix(values.len());
 		if !values.is_empty() {
 			let min_needed = prefix.saturating_add(
 				Self::min_column_bytes(values.len()).unwrap_or(usize::MAX),
@@ -776,19 +664,16 @@ pub trait ColumnarSequence: BinSerialize + Sized {
 				);
 			}
 		}
-		crate::format::write_len(buffer, values.len())?;
+		write_len(buffer, values.len());
 		if !values.is_empty() {
-			Self::serialize_column_slice(values, buffer)?;
+			Self::serialize_column_slice(values, buffer);
 		}
-		Ok(())
 	}
 
-	fn serialize_column_slice(values: &[Self], buffer: &mut Vec<u8>)
-	-> BinResult<()>;
-	fn serialize_column_refs(values: &[&Self], buffer: &mut Vec<u8>)
-	-> BinResult<()>;
-	fn column_serialized_len_slice(values: &[Self]) -> BinResult<usize>;
-	fn column_serialized_len_refs(values: &[&Self]) -> BinResult<usize>;
+	fn serialize_column_slice(values: &[Self], buffer: &mut Vec<u8>);
+	fn serialize_column_refs(values: &[&Self], buffer: &mut Vec<u8>);
+	fn column_serialized_len_slice(values: &[Self]) -> usize;
+	fn column_serialized_len_refs(values: &[&Self]) -> usize;
 	fn column_serialized_len_at(
 		bytes: &[u8],
 		offset: usize,
@@ -810,13 +695,10 @@ pub trait ColumnarSequence: BinSerialize + Sized {
 		count: usize,
 		range: Range<usize>,
 	) -> BinResult<Vec<Self::DeserTarget>> {
-		let bytes = reader.bytes();
-		let offset = reader.position();
-		reader.skip(Self::column_serialized_len_at(bytes, offset, count)?)?;
+		let slice = reader.rest();
+		reader.skip(Self::column_serialized_len_at(slice, 0, count)?)?;
 		range
-			.map(|index| {
-				Self::deserialize_column_element(bytes, offset, count, index)
-			})
+			.map(|index| Self::deserialize_column_element(slice, 0, count, index))
 			.collect()
 	}
 
@@ -828,336 +710,28 @@ pub trait ColumnarSequence: BinSerialize + Sized {
 	) -> BinResult<Self::DeserTarget>;
 }
 
-#[doc(hidden)]
-#[derive(Clone, Copy, Default)]
-pub struct DirectColumnMeasure {
-	pub opt_some_count: usize,
-	pub total_bytes_or_elems: usize,
-	pub len_or: usize,
-	pub extra_prefix_bytes: usize,
-}
-
-/// Safe, disjoint slice of output bytes reserved by [`append_reserved_vec`].
-#[doc(hidden)]
-pub struct OutputRegion<'a> {
-	dst: &'a mut [u8],
-}
-
-impl<'a> OutputRegion<'a> {
-	#[inline]
-	pub fn split(self, len: usize) -> BinResult<(Self, Self)> {
-		let actual = self.dst.len();
-		let (left, right) = self.dst.split_at_mut_checked(len).ok_or(
-			BinError::InvalidRegionLength {
-				expected: len,
-				actual,
-			},
-		)?;
-		Ok((Self { dst: left }, Self { dst: right }))
-	}
-
-	#[inline]
-	pub fn take_prefix(&mut self, len: usize) -> BinResult<Self> {
-		let full = std::mem::take(&mut self.dst);
-		let actual = full.len();
-		let (left, right) =
-			full.split_at_mut_checked(len)
-				.ok_or(BinError::InvalidRegionLength {
-					expected: len,
-					actual,
-				})?;
-		self.dst = right;
-		Ok(Self { dst: left })
-	}
-
-	#[inline]
-	pub fn into_writer(self) -> SliceWriter<'a> {
-		SliceWriter {
-			dst: self.dst,
-			pos: 0,
-		}
-	}
-}
-
-/// Extends `buffer` by `len` bytes, invokes `write` with a splittable
-/// [`OutputRegion`], and truncates `buffer` back to its previous length on
-/// error.
-#[doc(hidden)]
-#[inline]
-pub fn append_reserved_vec(
-	buffer: &mut Vec<u8>,
-	len: usize,
-	write: impl FnOnce(OutputRegion<'_>) -> BinResult<()>,
-) -> BinResult<()> {
-	if len == 0 {
-		return write(OutputRegion { dst: &mut [] });
-	}
-	let start = buffer.len();
-	let end = start
-		.checked_add(len)
-		.ok_or(BinError::LengthOverflow(len as u64))?;
-	buffer.resize(end, 0);
-	let result = write(OutputRegion {
-		dst: &mut buffer[start..end],
-	});
-	if result.is_err() {
-		buffer.truncate(start);
-	}
-	result
-}
-
-#[doc(hidden)]
-pub struct SliceWriter<'a> {
-	dst: &'a mut [u8],
-	pos: usize,
-}
-
-impl<'a> SliceWriter<'a> {
-	#[inline]
-	pub fn empty() -> Self {
-		Self {
-			dst: &mut [],
-			pos: 0,
-		}
-	}
-
-	#[inline(always)]
-	fn reserve_span(&mut self, len: usize) -> BinResult<(usize, usize)> {
-		let pos = self.pos;
-		let Some(end) = pos.checked_add(len) else {
-			return Err(BinError::LengthOverflow(len as u64));
-		};
-		if end > self.dst.len() {
-			return Err(BinError::InvalidRegionLength {
-				expected: self.dst.len(),
-				actual: end,
-			});
-		}
-		Ok((pos, end))
-	}
-
-	#[inline(always)]
-	pub fn write_u8(&mut self, byte: u8) -> BinResult<()> {
-		let pos = self.pos;
-		let Some(slot) = self.dst.get_mut(pos) else {
-			return Err(BinError::InvalidRegionLength {
-				expected: self.dst.len(),
-				actual: pos.saturating_add(1),
-			});
-		};
-		*slot = byte;
-		self.pos = pos + 1;
-		Ok(())
-	}
-
-	#[inline(always)]
-	pub fn write_fixed<const N: usize>(&mut self, bytes: [u8; N]) -> BinResult<()> {
-		let (pos, end) = self.reserve_span(N)?;
-		self.dst[pos..end].copy_from_slice(&bytes);
-		self.pos = end;
-		Ok(())
-	}
-
-	#[inline(always)]
-	pub fn write_bytes(&mut self, src: &[u8]) -> BinResult<()> {
-		let len = src.len();
-		if len == 0 {
-			return Ok(());
-		}
-		let (pos, end) = self.reserve_span(len)?;
-		self.dst[pos..end].copy_from_slice(src);
-		self.pos = end;
-		Ok(())
-	}
-
-	#[inline(always)]
-	fn copy_head_tail<const N: usize>(src: &[u8], dst: &mut [u8]) {
-		if let (Some(sh), Some(dh)) =
-			(src.first_chunk::<N>(), dst.first_chunk_mut::<N>())
-		{
-			*dh = *sh;
-		}
-		if let (Some(st), Some(dt)) =
-			(src.last_chunk::<N>(), dst.last_chunk_mut::<N>())
-		{
-			*dt = *st;
-		}
-	}
-
-	#[inline(always)]
-	pub fn write_short_bytes(&mut self, src: &[u8]) -> BinResult<()> {
-		let len = src.len();
-		let (pos, end) = self.reserve_span(len)?;
-		let dst = &mut self.dst[pos..end];
-		if len >= 16 {
-			let (sc, _) = src.as_chunks::<16>();
-			let (dc, _) = dst.as_chunks_mut::<16>();
-			for (sa, da) in sc.iter().zip(dc.iter_mut()) {
-				*da = *sa;
-			}
-			if let (Some(st), Some(dt)) =
-				(src.last_chunk::<16>(), dst.last_chunk_mut::<16>())
-			{
-				*dt = *st;
-			}
-		} else if len >= 8 {
-			Self::copy_head_tail::<8>(src, dst);
-		} else if len >= 4 {
-			Self::copy_head_tail::<4>(src, dst);
-		} else if len >= 2 {
-			Self::copy_head_tail::<2>(src, dst);
-		} else if let (Some(&b), Some(slot)) = (src.first(), dst.first_mut()) {
-			*slot = b;
-		}
-		self.pos = end;
-		Ok(())
-	}
-
-	#[inline(always)]
-	pub fn write_quic_len(&mut self, len: usize) -> BinResult<()> {
-		let value = len as u64;
-		if value <= 0x3f {
-			self.write_u8(value as u8)
-		} else if value <= 0x3fff {
-			self.write_fixed(((value as u16) | (0b01 << 14)).to_be_bytes())
-		} else if value <= 0x3fff_ffff {
-			self.write_fixed(((value as u32) | (0b10 << 30)).to_be_bytes())
-		} else if value <= crate::format::MAX_QUIC_LEN {
-			self.write_fixed((value | (0b11 << 62)).to_be_bytes())
-		} else {
-			Err(BinError::LengthOverflow(value))
-		}
-	}
-
-	/// Packs `tile_len` booleans LSB-first into `tile_len.div_ceil(8)` bytes and
-	/// returns the number of `true` bits written.
-	#[inline]
-	pub fn write_bitmask_tile(
-		&mut self,
-		mut bits: impl Iterator<Item = bool>,
-		tile_len: usize,
-	) -> BinResult<usize> {
-		let mut ones = 0usize;
-		let mut next_byte = |n: usize| -> u8 {
-			let mut byte = 0u8;
-			for bit in 0..n {
-				byte |= u8::from(bits.next().unwrap_or(false)) << bit;
-			}
-			ones += byte.count_ones() as usize;
-			byte
-		};
-		if tile_len == 64 {
-			let mut out = [0u8; 8];
-			for slot in &mut out {
-				*slot = next_byte(8);
-			}
-			self.write_fixed(out)?;
-		} else {
-			for _ in 0..(tile_len / 8) {
-				self.write_u8(next_byte(8))?;
-			}
-			let rem = tile_len % 8;
-			if rem > 0 {
-				self.write_u8(next_byte(rem))?;
-			}
-		}
-		Ok(ones)
-	}
-
-	#[inline]
-	pub fn write_arrays_iter<T, const N: usize>(
-		&mut self,
-		count: usize,
-		values: impl Iterator<Item = T>,
-		mut to_bytes: impl FnMut(T) -> [u8; N],
-	) -> BinResult<()> {
-		if N == 0 {
-			return Ok(());
-		}
-		let byte_len = count
-			.checked_mul(N)
-			.ok_or(BinError::LengthOverflow(count as u64))?;
-		let (pos, end) = self.reserve_span(byte_len)?;
-		let mut written = 0usize;
-		for (slot, value) in self.dst[pos..end].chunks_exact_mut(N).zip(values) {
-			slot.copy_from_slice(&to_bytes(value));
-			written += N;
-		}
-		if written != byte_len {
-			return Err(BinError::InvalidRegionLength {
-				expected: byte_len,
-				actual: written,
-			});
-		}
-		self.pos = end;
-		Ok(())
-	}
-
-	#[inline]
-	pub fn finish(self) -> BinResult<()> {
-		if self.pos != self.dst.len() {
-			return Err(BinError::InvalidRegionLength {
-				expected: self.dst.len(),
-				actual: self.pos,
-			});
-		}
-		Ok(())
-	}
-}
-
-#[doc(hidden)]
-pub struct DirectColumnWriter<'a> {
-	pub w0: SliceWriter<'a>,
-	pub w1: SliceWriter<'a>,
-	pub w2: SliceWriter<'a>,
-	pub all_1byte: bool,
-}
-
-impl<'a> DirectColumnWriter<'a> {
-	#[inline]
-	pub fn empty() -> Self {
-		Self {
-			w0: SliceWriter::empty(),
-			w1: SliceWriter::empty(),
-			w2: SliceWriter::empty(),
-			all_1byte: true,
-		}
-	}
-
-	#[inline]
-	pub fn single(region: OutputRegion<'a>) -> Self {
-		Self {
-			w0: region.into_writer(),
-			w1: SliceWriter::empty(),
-			w2: SliceWriter::empty(),
-			all_1byte: true,
-		}
-	}
-
-	#[inline]
-	pub fn finish(self) -> BinResult<()> {
-		self.w0.finish()?;
-		self.w1.finish()?;
-		self.w2.finish()
-	}
-}
-
+/// Column interface for unit-only derived enums using stable canonical QUIC
+/// varint discriminant tags.
 #[doc(hidden)]
 pub trait UnitEnumColumn: BinSerialize<DeserTarget = Self> + Sized {
-	const VARIANT_COUNT: usize;
+	/// `true` when every variant's discriminant tag fits in 1 byte (`<= 63`).
+	const ALL_TAGS_1BYTE: bool;
+	/// Highest valid discriminant tag value.
+	const MAX_TAG: u32;
+	/// `true` when valid tags are densely `0..=MAX_TAG` with no gaps.
+	const DENSE_TAGS: bool;
 
-	fn to_dense_tag(&self) -> usize;
-	fn from_dense_tag(tag: usize) -> Option<Self>;
-	fn from_dense_tag_or_first(tag: usize) -> Self;
+	fn to_wire_tag(&self) -> u32;
+	fn from_wire_tag(tag: u32) -> Option<Self>;
 }
 
 #[doc(hidden)]
 #[inline(always)]
 pub fn assert_send<T: Send>() {}
 
-/// Decodes `count` items from a splittable cursor in parallel row chunks when
-/// the `parallel` feature is enabled and the workload exceeds the parallelism
-/// threshold; otherwise decodes sequentially in a single allocation.
+/// Iteratively splits a parallel column cursor into row chunks and decodes them
+/// in parallel when the `parallel` feature is enabled and the workload exceeds
+/// the parallelism threshold; otherwise decodes sequentially in a single allocation.
 #[doc(hidden)]
 #[inline]
 pub fn decode_column_cursor_par<C, T, S, D>(
@@ -1175,52 +749,31 @@ where
 {
 	#[cfg(feature = "parallel")]
 	{
+		use rayon::prelude::*;
+
 		const PAR_MIN_ROWS: usize = 512;
 		const PAR_MIN_BYTES: usize = 128 * 1024;
 		if count >= PAR_MIN_ROWS && wire_bytes >= PAR_MIN_BYTES {
 			let threads = rayon::current_num_threads().max(1);
 			if threads > 1 {
-				let min_chunk = (count / threads).div_ceil(64).max(4) * 64;
-				if count > min_chunk {
-					fn rec<C, T, S, D>(
-						cursor: C,
-						count: usize,
-						min_chunk: usize,
-						split: &S,
-						decode_chunk: &D,
-					) -> BinResult<Vec<Vec<T>>>
-					where
-						C: Send,
-						T: Send,
-						S: Fn(C, usize, usize) -> BinResult<(C, C)> + Sync,
-						D: Fn(C, usize) -> BinResult<Vec<T>> + Sync,
-					{
-						if count <= min_chunk {
-							return Ok(vec![decode_chunk(cursor, count)?]);
-						}
-						let mid = (count / 2) & !63;
-						if mid == 0 || mid >= count {
-							return Ok(vec![decode_chunk(cursor, count)?]);
-						}
-						let (left, right) = split(cursor, mid, count)?;
-						let (l_res, r_res) = rayon::join(
-							|| rec(left, mid, min_chunk, split, decode_chunk),
-							|| {
-								rec(
-									right,
-									count - mid,
-									min_chunk,
-									split,
-									decode_chunk,
-								)
-							},
-						);
-						let mut parts = l_res?;
-						parts.extend(r_res?);
-						Ok(parts)
+				let chunk_size = (count / threads).div_ceil(64).max(4) * 64;
+				if count > chunk_size {
+					let mut chunks = Vec::with_capacity(count.div_ceil(chunk_size));
+					let mut remaining = cursor;
+					let mut rem_count = count;
+					while rem_count > chunk_size {
+						let (left, right) = split(remaining, chunk_size, rem_count)?;
+						chunks.push((left, chunk_size));
+						remaining = right;
+						rem_count -= chunk_size;
 					}
+					chunks.push((remaining, rem_count));
 
-					let parts = rec(cursor, count, min_chunk, &split, &decode_chunk)?;
+					let parts: BinResult<Vec<Vec<T>>> = chunks
+						.into_par_iter()
+						.map(|(c, n)| decode_chunk(c, n))
+						.collect();
+					let parts = parts?;
 					let mut out = Vec::with_capacity(count);
 					for part in parts {
 						out.extend(part);
@@ -1244,13 +797,13 @@ fn column_serialized_len_at_scanning<T: BinSerialize>(
 	ensure_collection_len::<T::DeserTarget>(
 		count,
 		bytes.len() - offset,
-		T::FIXED_WIDTH,
+		T::WIRE_WIDTH,
 		node_overhead,
 	)?;
 	if count == 0 {
 		return Ok(0);
 	}
-	if let Some(width) = T::FIXED_WIDTH {
+	if let Some(width) = T::WIRE_WIDTH.as_fixed() {
 		let total = count
 			.checked_mul(width)
 			.ok_or(BinError::LengthOverflow(count as u64))?;
@@ -1272,16 +825,17 @@ fn deserialize_column_scanning_with<T: BinSerialize>(
 	ensure_collection_len::<T::DeserTarget>(
 		count,
 		reader.remaining(),
-		T::FIXED_WIDTH,
+		T::WIRE_WIDTH,
 		0,
 	)?;
-	let mut items = Vec::with_capacity(crate::format::bounded_capacity_for::<
-		T::DeserTarget,
-	>(count, reader.remaining()));
+	let mut items = Vec::with_capacity(bounded_capacity_for::<T::DeserTarget>(
+		count,
+		reader.remaining(),
+	));
 	for _ in 0..count {
-		let before = reader.position();
+		let before = reader.remaining();
 		items.push(decode(reader)?);
-		ensure_progress::<T>(before, reader.position())?;
+		ensure_progress::<T>(before, reader.remaining())?;
 	}
 	Ok(items)
 }
@@ -1313,14 +867,15 @@ pub(crate) fn deserialize_column_element_scanning<T: BinSerialize>(
 	ensure_collection_len::<T::DeserTarget>(
 		count,
 		bytes.len() - offset,
-		T::FIXED_WIDTH,
+		T::WIRE_WIDTH,
 		0,
 	)?;
 	let value_offset = sequence_value_offset::<T>(bytes, offset, index)?;
 	ensure_len_at(bytes, value_offset, 0)?;
-	let mut reader = BinReader::new(&bytes[value_offset..]);
+	let slice = &bytes[value_offset..];
+	let mut reader = BinReader::new(slice);
 	let item = T::deserialize(&mut reader)?;
-	ensure_progress::<T>(0, reader.position())?;
+	ensure_progress::<T>(slice.len(), reader.remaining())?;
 	Ok(item)
 }
 
@@ -1344,7 +899,7 @@ pub(crate) fn deserialize_column_range_scanning<T: BinSerialize>(
 	ensure_collection_len::<T::DeserTarget>(
 		count,
 		bytes.len() - offset,
-		T::FIXED_WIDTH,
+		T::WIRE_WIDTH,
 		0,
 	)?;
 	if len == 0 {
@@ -1393,23 +948,30 @@ pub(crate) fn split_flat_vec<T>(
 }
 
 /// Selects how a fixed-length array `[T; N]` is encoded and decoded.
-///
-/// The selection belongs to `T`, allowing specialized layouts such as
-/// [`PackedBoolArrayAlgorithm`](crate::PackedBoolArrayAlgorithm) for `[bool; N]`
-/// and [`StringCollectionAlgorithm`](crate::StringCollectionAlgorithm) for
-/// `[String; N]` without overlapping Rust trait implementations.
 pub trait BinaryArrayAlgorithm<T: BinSerialize, const N: usize> {
-	const FIXED_WIDTH: Option<usize>;
+	const WIRE_WIDTH: WireWidth;
 
-	fn serialize(values: &[T; N], buffer: &mut Vec<u8>) -> BinResult<()>;
-	fn serialized_len(values: &[T; N]) -> BinResult<usize>;
+	fn serialize(values: &[T; N], buffer: &mut Vec<u8>);
+	fn serialized_len(values: &[T; N]) -> usize;
 	fn serialized_len_at(bytes: &[u8], offset: usize) -> BinResult<usize>;
 	fn deserialize(reader: &mut BinReader<'_>) -> BinResult<[T::DeserTarget; N]>;
 	fn deserialize_par(reader: &mut BinReader<'_>) -> BinResult<[T::DeserTarget; N]> {
 		Self::deserialize(reader)
 	}
-	fn encode_region(values: &[T; N], destination: &mut [u8]) -> BinResult<()>;
-	fn decode_region(bytes: &[u8]) -> BinResult<[T::DeserTarget; N]>;
+
+	fn encode_region(_values: &[T; N], _destination: &mut [u8]) -> BinResult<()>
+	where
+		T: FixedWidth,
+	{
+		unreachable!("encode_region called on non-fixed array algorithm")
+	}
+
+	fn decode_region(_bytes: &[u8]) -> BinResult<[T::DeserTarget; N]>
+	where
+		T: FixedWidth,
+	{
+		unreachable!("decode_region called on non-fixed array algorithm")
+	}
 }
 
 /// Runtime field/variant metadata and binary field-level get/set access.
@@ -1468,13 +1030,13 @@ pub trait BinVersioned {
 
 /// Serializes `value` into a newly allocated byte vector.
 #[inline]
-pub fn to_bytes<T: BinSerialize + ?Sized>(value: &T) -> BinResult<Vec<u8>> {
-	let mut bytes = match T::FIXED_WIDTH {
+pub fn to_bytes<T: BinSerialize + ?Sized>(value: &T) -> Vec<u8> {
+	let mut bytes = match T::WIRE_WIDTH.as_fixed() {
 		Some(width) => Vec::with_capacity(width),
 		None => Vec::new(),
 	};
-	value.serialize(&mut bytes)?;
-	Ok(bytes)
+	value.serialize(&mut bytes);
+	bytes
 }
 
 /// Deserializes a complete `T` from `bytes`, failing with
@@ -1497,7 +1059,7 @@ pub fn from_bytes_prefix<T: BinSerialize>(
 ) -> BinResult<(T::DeserTarget, usize)> {
 	let mut reader = BinReader::new(bytes);
 	let value = T::deserialize(&mut reader)?;
-	Ok((value, reader.position()))
+	Ok((value, bytes.len() - reader.remaining()))
 }
 
 /// Deserializes a complete `T` from `bytes` using parallel field decoding for
@@ -1513,11 +1075,7 @@ pub fn from_bytes_par<T: BinSerialize>(bytes: &[u8]) -> BinResult<T::DeserTarget
 	Ok(value)
 }
 
-/// Projects element `index` from a serialized `Vec<T>`. Nested vectors
-/// materialize the selected rows only. Locating them can still require
-/// scanning lengths or tags. Manual implementations using the default
-/// [`BinSerialize::serialized_len_at`] may decode values while scanning.
-/// Use [`from_bytes`] to validate the entire message.
+/// Projects element `index` from a serialized `Vec<T>`.
 pub fn deserialize_vec_element<T>(
 	bytes: &[u8],
 	index: usize,
@@ -1548,9 +1106,6 @@ impl<T> std::fmt::Debug for BinDeserializePromise<T> {
 #[cfg(feature = "parallel")]
 impl<T> BinDeserializePromise<T> {
 	/// Non-blocking poll for the deserialized result.
-	///
-	/// Returns `None` while work is still in flight or after the result has
-	/// already been taken.
 	pub fn try_take(&mut self) -> Option<BinResult<T>> {
 		let receiver = self.receiver.as_ref()?;
 		match receiver.try_recv() {
@@ -1567,10 +1122,6 @@ impl<T> BinDeserializePromise<T> {
 	}
 
 	/// Blocks until the background task finishes and returns its result.
-	///
-	/// When called from inside a Rayon thread pool, this drives pending pool
-	/// tasks via `rayon::yield_now` instead of blocking the worker thread,
-	/// avoiding deadlocks in single-worker or saturated pools.
 	pub fn wait(self) -> BinResult<T> {
 		let Some(receiver) = self.receiver else {
 			return Err(BinError::PromiseCanceled);
@@ -1611,14 +1162,6 @@ impl<T> BinDeserializePromise<T> {
 
 /// Spawns deserialization of `&bytes[range]` onto the current Rayon thread pool
 /// (or the global pool when called outside Rayon).
-///
-/// [`BinDeserializePromise::wait`] yields back into the current Rayon pool when
-/// called from a worker thread so spawning and waiting inside a single-worker or
-/// saturated pool does not deadlock.
-///
-/// Invalid ranges (`range.start > range.end` or `range.end > bytes.len()`) do
-/// not panic; instead, the returned [`BinDeserializePromise`] immediately
-/// resolves to [`BinError::IndexOutOfBounds`] or [`BinError::UnexpectedEof`].
 #[cfg(feature = "parallel")]
 pub fn spawn_deserialize_range<T>(
 	bytes: Arc<[u8]>,

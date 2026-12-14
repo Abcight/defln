@@ -45,8 +45,7 @@ impl ReflectArms {
 		});
 		self.get.push(quote! {
 			#field_index => {
-				#crate_path::BinSerialize::serialize(&#access, buffer)
-					.map_err(#crate_path::BinReflectError::Serialize)?;
+				#crate_path::BinSerialize::serialize(&#access, buffer);
 				::std::result::Result::Ok(())
 			}
 		});
@@ -127,10 +126,10 @@ pub(crate) fn expand_bin_reflect(
 				index: usize,
 				buffer: &mut ::std::vec::Vec<u8>,
 			) -> ::std::result::Result<(), #crate_path::BinReflectError> {
-				#crate_path::__private::append_atomic(buffer, |buffer| match index {
+				match index {
 					#(#get_arms,)*
 					_ => ::std::result::Result::Err(#crate_path::BinReflectError::InvalidField { index }),
-				})
+				}
 			}
 
 			fn set_field(
@@ -245,8 +244,7 @@ fn expand_enum_reflect(
 				arms.get.push(quote! {
 					#index => match self {
 						#ident::#variant_ident { #(#field_idents: #bindings),* } => {
-							#(#crate_path::BinSerialize::serialize(#bindings, buffer)
-								.map_err(#crate_path::BinReflectError::Serialize)?;)*
+							#(#crate_path::BinSerialize::serialize(#bindings, buffer);)*
 							::std::result::Result::Ok(())
 						}
 						_ => ::std::result::Result::Err(
@@ -288,8 +286,7 @@ fn expand_enum_reflect(
 				arms.get.push(quote! {
 					#index => match self {
 						#ident::#variant_ident(#(#bindings),*) => {
-							#(#crate_path::BinSerialize::serialize(#bindings, buffer)
-								.map_err(#crate_path::BinReflectError::Serialize)?;)*
+							#(#crate_path::BinSerialize::serialize(#bindings, buffer);)*
 							::std::result::Result::Ok(())
 						}
 						_ => ::std::result::Result::Err(

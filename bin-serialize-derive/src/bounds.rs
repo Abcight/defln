@@ -142,7 +142,7 @@ fn push_non_path_child_types<'a>(ty: &'a Type, out: &mut Vec<&'a Type>) {
 	}
 }
 
-fn type_mentions_param(root: &Type, params: &HashSet<String>) -> bool {
+pub(crate) fn type_mentions_param(root: &Type, params: &HashSet<String>) -> bool {
 	let mut stack = vec![root];
 	let mut children = Vec::new();
 	while let Some(ty) = stack.pop() {
@@ -355,6 +355,12 @@ pub(crate) fn add_serialize_bounds(
 			#target: #crate_path::BinSerialize<DeserTarget = #target>
 		};
 		push_unique_predicate(predicates, &mut seen, predicate);
+		if options.fixed {
+			let predicate: syn::WherePredicate = syn::parse_quote! {
+				#target: #crate_path::FixedWidth
+			};
+			push_unique_predicate(predicates, &mut seen, predicate);
+		}
 		if parallel_struct_enabled {
 			let predicate: syn::WherePredicate = syn::parse_quote! {
 				#target: ::std::marker::Send
@@ -436,7 +442,7 @@ pub(crate) fn fixed_accessor_method_where(
 		syn::punctuated::Punctuated::<syn::WherePredicate, syn::Token![,]>::new();
 	for target in targets {
 		let predicate: syn::WherePredicate = syn::parse_quote! {
-			#target: #crate_path::BinSerialize<DeserTarget = #target>
+			#target: #crate_path::BinSerialize<DeserTarget = #target> + #crate_path::FixedWidth
 		};
 		push_unique_predicate(&mut predicates, &mut seen, predicate);
 	}

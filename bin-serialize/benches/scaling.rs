@@ -4,7 +4,7 @@
 
 mod common;
 
-use bin_serialize::{BinSerialize, from_bytes, to_bytes};
+use bin_serialize::{BinSerialize, FixedWidth, from_bytes, to_bytes};
 use common::*;
 use divan::counter::{BytesCount, ItemsCount};
 use divan::{Bencher, black_box};
@@ -22,7 +22,7 @@ fn main() {
 	print_wire_sizes(
 		"Single SmallPacket (RPC / game frame)",
 		&[
-			("bin-serialize", to_bytes(&pkt).expect("encode").len()),
+			("bin-serialize", to_bytes(&pkt).len()),
 			("bitcode", bitcode::encode(&pkt).len()),
 			(
 				"bincode (fixed)",
@@ -46,7 +46,7 @@ fn main() {
 		"524,288 PodMessage (~8 MiB logical POD)",
 		&[
 			("zerocopy raw", pod_large.as_slice().as_bytes().len()),
-			("bin-serialize", to_bytes(&pod_large).expect("encode").len()),
+			("bin-serialize", to_bytes(&pod_large).len()),
 			("bitcode", bitcode::encode(&pod_large).len()),
 			(
 				"bincode (fixed)",
@@ -72,7 +72,7 @@ mod single_small_packet {
 	#[divan::bench]
 	fn encode_bin_serialize_to_bytes(bencher: Bencher) {
 		let pkt = small_packet();
-		bencher.bench_local(|| to_bytes(black_box(&pkt)).expect("encode"));
+		bencher.bench_local(|| to_bytes(black_box(&pkt)));
 	}
 
 	#[divan::bench]
@@ -80,20 +80,21 @@ mod single_small_packet {
 		let pkt = small_packet();
 		let mut buf = Vec::with_capacity(256);
 		bencher.bench_local(|| {
-			pkt.serialize_into(&mut buf).expect("encode");
+			pkt.serialize_into(&mut buf);
 			black_box(buf.len())
 		});
 	}
 
-	/// `encode_region` on a variable-width struct allocates an internal `Vec`
-	/// via `encode_region_via_serialize` even when writing to a stack slice!
+	/// `FixedWidth::encode_region` writes fixed-width types directly into a stack slice
+	/// with zero heap allocations.
 	#[divan::bench]
 	fn encode_bin_serialize_stack_region(bencher: Bencher) {
-		let pkt = small_packet();
-		let expected = pkt.serialized_len().expect("encode");
-		let mut stack = [0u8; 256];
+		let msg = fixed_messages(1).pop().expect("fixed message");
+		let mut stack = [0u8; FixedMessage::WIDTH];
 		bencher.bench_local(|| {
-			pkt.encode_region(&mut stack[..expected]).expect("encode");
+			black_box(&msg)
+				.encode_region(&mut stack)
+				.expect("encode_region");
 			black_box(stack[0])
 		});
 	}
@@ -146,7 +147,7 @@ mod single_small_packet {
 
 	#[divan::bench]
 	fn decode_bin_serialize(bencher: Bencher) {
-		let bytes = to_bytes(&small_packet()).expect("encode");
+		let bytes = to_bytes(&small_packet());
 		bencher.bench_local(|| {
 			from_bytes::<SmallPacket>(black_box(&bytes)).expect("decode")
 		});
@@ -219,11 +220,11 @@ mod cache_scaling_fixed_message {
 	fn encode_bin_serialize_reused(bencher: Bencher, count: usize) {
 		let data = fixed_messages(count);
 		let logical_bytes = count * 17;
-		let mut buf = Vec::with_capacity(to_bytes(&data).expect("encode").len());
+		let mut buf = Vec::with_capacity(to_bytes(&data).len());
 		bencher
 			.counter(BytesCount::new(logical_bytes))
 			.bench_local(|| {
-				data.serialize_into(&mut buf).expect("encode");
+				data.serialize_into(&mut buf);
 				black_box(buf.len())
 			});
 	}
@@ -283,7 +284,7 @@ mod cache_scaling_fixed_message {
 	fn decode_bin_serialize_two_pass(bencher: Bencher, count: usize) {
 		let data = fixed_messages(count);
 		let logical_bytes = count * 17;
-		let bytes = to_bytes(&data).expect("encode");
+		let bytes = to_bytes(&data);
 		bencher
 			.counter(BytesCount::new(logical_bytes))
 			.bench_local(|| {
@@ -357,11 +358,11 @@ mod cache_scaling_pod {
 	fn encode_bin_serialize_reused(bencher: Bencher, count: usize) {
 		let data = pod_messages(count);
 		let logical_bytes = count * std::mem::size_of::<PodMessage>();
-		let mut buf = Vec::with_capacity(to_bytes(&data).expect("encode").len());
+		let mut buf = Vec::with_capacity(to_bytes(&data).len());
 		bencher
 			.counter(BytesCount::new(logical_bytes))
 			.bench_local(|| {
-				data.serialize_into(&mut buf).expect("encode");
+				data.serialize_into(&mut buf);
 				black_box(buf.len())
 			});
 	}
@@ -436,7 +437,7 @@ mod cache_scaling_pod {
 	fn decode_bin_serialize_infallible(bencher: Bencher, count: usize) {
 		let data = pod_messages(count);
 		let logical_bytes = count * std::mem::size_of::<PodMessage>();
-		let bytes = to_bytes(&data).expect("encode");
+		let bytes = to_bytes(&data);
 		bencher
 			.counter(BytesCount::new(logical_bytes))
 			.bench_local(|| {
@@ -488,7 +489,7 @@ mod prealloc_cap {
 
 	#[divan::bench(args = SIZES)]
 	fn decode_bin_serialize(bencher: Bencher, count: usize) {
-		let bytes = to_bytes(&sparse_records(count)).expect("encode");
+		let bytes = to_bytes(&sparse_records(count));
 		bencher.counter(ItemsCount::new(count)).bench_local(|| {
 			from_bytes::<Vec<SparseRecord>>(black_box(&bytes)).expect("decode")
 		});
@@ -547,7 +548,7 @@ mod bulk_primitives {
 			.collect();
 		let mut buf = Vec::with_capacity(byte_len + 16);
 		bencher.counter(BytesCount::new(byte_len)).bench_local(|| {
-			data.serialize_into(&mut buf).expect("encode");
+			data.serialize_into(&mut buf);
 			black_box(buf.len())
 		});
 	}
@@ -583,7 +584,7 @@ mod bulk_primitives {
 		let data: Vec<u64> = (0..(byte_len / 8) as u64)
 			.map(|i| i.wrapping_mul(0x9e37_79b9_7f4a_7c15))
 			.collect();
-		let bytes = to_bytes(&data).expect("encode");
+		let bytes = to_bytes(&data);
 		bencher.counter(BytesCount::new(byte_len)).bench_local(|| {
 			from_bytes::<Vec<u64>>(black_box(&bytes)).expect("decode")
 		});
@@ -622,7 +623,7 @@ mod bulk_primitives {
 		let data: Vec<f32> = (0..(byte_len / 4)).map(|_| rng.next_f32()).collect();
 		let mut buf = Vec::with_capacity(byte_len + 16);
 		bencher.counter(BytesCount::new(byte_len)).bench_local(|| {
-			data.serialize_into(&mut buf).expect("encode");
+			data.serialize_into(&mut buf);
 			black_box(buf.len())
 		});
 	}
@@ -631,7 +632,7 @@ mod bulk_primitives {
 	fn f32_decode_bin_serialize(bencher: Bencher, byte_len: usize) {
 		let mut rng = SplitMix64::new(0x0f32_0f32);
 		let data: Vec<f32> = (0..(byte_len / 4)).map(|_| rng.next_f32()).collect();
-		let bytes = to_bytes(&data).expect("encode");
+		let bytes = to_bytes(&data);
 		bencher.counter(BytesCount::new(byte_len)).bench_local(|| {
 			from_bytes::<Vec<f32>>(black_box(&bytes)).expect("decode")
 		});
@@ -652,7 +653,7 @@ mod bulk_primitives {
 	#[divan::bench(args = BYTE_SIZES)]
 	fn u8_decode_bin_serialize(bencher: Bencher, byte_len: usize) {
 		let data: Vec<u8> = (0..byte_len).map(|i| (i & 0xff) as u8).collect();
-		let bytes = to_bytes(&data).expect("encode");
+		let bytes = to_bytes(&data);
 		bencher.counter(BytesCount::new(byte_len)).bench_local(|| {
 			from_bytes::<Vec<u8>>(black_box(&bytes)).expect("decode")
 		});

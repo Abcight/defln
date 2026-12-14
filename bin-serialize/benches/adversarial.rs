@@ -163,7 +163,7 @@ where
 	print_wire_sizes(
 		title,
 		&[
-			("bin-serialize", to_bytes(value).expect("encode").len()),
+			("bin-serialize", to_bytes(value).len()),
 			("bitcode", bitcode::encode(value).len()),
 			(
 				"bincode (fixed)",
@@ -257,12 +257,11 @@ macro_rules! bench_wire_trap {
 			#[divan::bench]
 			fn encode_bin_serialize(bencher: Bencher) {
 				let data: $ty = $build;
-				let mut buf =
-					Vec::with_capacity(to_bytes(&data).expect("encode").len());
+				let mut buf = Vec::with_capacity(to_bytes(&data).len());
 				bencher
 					.counter(ItemsCount::new(data.len()))
 					.bench_local(|| {
-						data.serialize_into(&mut buf).expect("encode");
+						data.serialize_into(&mut buf);
 						black_box(buf.len())
 					});
 			}
@@ -319,7 +318,7 @@ macro_rules! bench_wire_trap {
 			#[divan::bench]
 			fn decode_bin_serialize(bencher: Bencher) {
 				let data: $ty = $build;
-				let bytes = to_bytes(&data).expect("encode");
+				let bytes = to_bytes(&data);
 				bencher
 					.counter(ItemsCount::new(data.len()))
 					.bench_local(|| {
@@ -403,9 +402,9 @@ fn encode_zero_width_options_4096(bencher: Bencher, present_per_byte: usize) {
 	let values: Vec<_> = (0..4096)
 		.map(|i| (i % 8 < present_per_byte).then_some(()))
 		.collect();
-	let mut buf = to_bytes(&values).expect("encode");
+	let mut buf = to_bytes(&values);
 	bencher.bench_local(|| {
-		black_box(&values).serialize_into(&mut buf).expect("encode");
+		black_box(&values).serialize_into(&mut buf);
 		black_box(&buf);
 	});
 }
@@ -421,11 +420,11 @@ mod missing_fixed_and_tuples {
 	#[divan::bench]
 	fn encode_marked_fixed_bin_serialize(bencher: Bencher) {
 		let data = fixed_messages(4_096);
-		let mut buf = Vec::with_capacity(to_bytes(&data).expect("encode").len());
+		let mut buf = Vec::with_capacity(to_bytes(&data).len());
 		bencher
 			.counter(ItemsCount::new(data.len()))
 			.bench_local(|| {
-				data.serialize_into(&mut buf).expect("encode");
+				data.serialize_into(&mut buf);
 				black_box(buf.len())
 			});
 	}
@@ -434,11 +433,11 @@ mod missing_fixed_and_tuples {
 	#[divan::bench]
 	fn encode_unmarked_struct_bin_serialize(bencher: Bencher) {
 		let data = unmarked_fixed_messages(4_096);
-		let mut buf = Vec::with_capacity(to_bytes(&data).expect("encode").len());
+		let mut buf = Vec::with_capacity(to_bytes(&data).len());
 		bencher
 			.counter(ItemsCount::new(data.len()))
 			.bench_local(|| {
-				data.serialize_into(&mut buf).expect("encode");
+				data.serialize_into(&mut buf);
 				black_box(buf.len())
 			});
 	}
@@ -447,18 +446,18 @@ mod missing_fixed_and_tuples {
 	#[divan::bench]
 	fn encode_tuple_bin_serialize(bencher: Bencher) {
 		let data = tuple_rows(4_096);
-		let mut buf = Vec::with_capacity(to_bytes(&data).expect("encode").len());
+		let mut buf = Vec::with_capacity(to_bytes(&data).len());
 		bencher
 			.counter(ItemsCount::new(data.len()))
 			.bench_local(|| {
-				data.serialize_into(&mut buf).expect("encode");
+				data.serialize_into(&mut buf);
 				black_box(buf.len())
 			});
 	}
 
 	#[divan::bench]
 	fn decode_marked_fixed_bin_serialize(bencher: Bencher) {
-		let bytes = to_bytes(&fixed_messages(4_096)).expect("encode");
+		let bytes = to_bytes(&fixed_messages(4_096));
 		bencher
 			.counter(ItemsCount::new(4_096usize))
 			.bench_local(|| {
@@ -468,7 +467,7 @@ mod missing_fixed_and_tuples {
 
 	#[divan::bench]
 	fn decode_unmarked_struct_bin_serialize(bencher: Bencher) {
-		let bytes = to_bytes(&unmarked_fixed_messages(4_096)).expect("encode");
+		let bytes = to_bytes(&unmarked_fixed_messages(4_096));
 		bencher
 			.counter(ItemsCount::new(4_096usize))
 			.bench_local(|| {
@@ -479,7 +478,7 @@ mod missing_fixed_and_tuples {
 
 	#[divan::bench]
 	fn decode_tuple_bin_serialize(bencher: Bencher) {
-		let bytes = to_bytes(&tuple_rows(4_096)).expect("encode");
+		let bytes = to_bytes(&tuple_rows(4_096));
 		bencher
 			.counter(ItemsCount::new(4_096usize))
 			.bench_local(|| {
@@ -519,7 +518,7 @@ mod sampling_pathologies {
 	#[divan::bench(sample_count = 10)]
 	fn outlier_at_0_bin_serialize(bencher: Bencher) {
 		let data = outlier_at_zero_blobs();
-		bencher.bench_local(|| to_bytes(black_box(&data)).expect("encode"));
+		bencher.bench_local(|| to_bytes(black_box(&data)));
 	}
 
 	#[divan::bench(sample_count = 10)]
@@ -540,7 +539,7 @@ mod sampling_pathologies {
 	#[divan::bench]
 	fn tiny_vec_huge_items_bin_serialize(bencher: Bencher) {
 		let data = tiny_vec_huge_blobs();
-		bencher.bench_local(|| to_bytes(black_box(&data)).expect("encode"));
+		bencher.bench_local(|| to_bytes(black_box(&data)));
 	}
 
 	#[divan::bench]
@@ -561,7 +560,7 @@ mod sampling_pathologies {
 	#[divan::bench]
 	fn bimodal_tail_bin_serialize(bencher: Bencher) {
 		let data = bimodal_tail_blobs();
-		bencher.bench_local(|| to_bytes(black_box(&data)).expect("encode"));
+		bencher.bench_local(|| to_bytes(black_box(&data)));
 	}
 
 	#[divan::bench]
@@ -592,11 +591,11 @@ mod string_cliffs {
 	#[divan::bench]
 	fn vec_string_all_short_encode(bencher: Bencher) {
 		let data = short_strings(4_096);
-		let mut buf = Vec::with_capacity(to_bytes(&data).expect("encode").len());
+		let mut buf = Vec::with_capacity(to_bytes(&data).len());
 		bencher
 			.counter(ItemsCount::new(data.len()))
 			.bench_local(|| {
-				data.serialize_into(&mut buf).expect("encode");
+				data.serialize_into(&mut buf);
 				black_box(buf.len())
 			});
 	}
@@ -604,18 +603,18 @@ mod string_cliffs {
 	#[divan::bench]
 	fn vec_string_one_64b_outlier_encode(bencher: Bencher) {
 		let data = one_bad_apple_strings(4_096);
-		let mut buf = Vec::with_capacity(to_bytes(&data).expect("encode").len());
+		let mut buf = Vec::with_capacity(to_bytes(&data).len());
 		bencher
 			.counter(ItemsCount::new(data.len()))
 			.bench_local(|| {
-				data.serialize_into(&mut buf).expect("encode");
+				data.serialize_into(&mut buf);
 				black_box(buf.len())
 			});
 	}
 
 	#[divan::bench]
 	fn vec_string_all_short_decode(bencher: Bencher) {
-		let bytes = to_bytes(&short_strings(4_096)).expect("encode");
+		let bytes = to_bytes(&short_strings(4_096));
 		bencher
 			.counter(ItemsCount::new(4_096usize))
 			.bench_local(|| {
@@ -625,7 +624,7 @@ mod string_cliffs {
 
 	#[divan::bench]
 	fn vec_string_one_64b_outlier_decode(bencher: Bencher) {
-		let bytes = to_bytes(&one_bad_apple_strings(4_096)).expect("encode");
+		let bytes = to_bytes(&one_bad_apple_strings(4_096));
 		bencher
 			.counter(ItemsCount::new(4_096usize))
 			.bench_local(|| {
@@ -637,7 +636,7 @@ mod string_cliffs {
 	/// across the `<= 16` NUL-pad fast path and `>= 32` `simd-utf8` threshold.
 	#[divan::bench(args = [0, 8, 16, 17, 31, 32, 64, 512])]
 	fn struct_string_decode_len_sweep(bencher: Bencher, str_len: usize) {
-		let bytes = to_bytes(&single_string_rows(1_024, str_len)).expect("encode");
+		let bytes = to_bytes(&single_string_rows(1_024, str_len));
 		bencher
 			.counter(ItemsCount::new(1_024usize))
 			.bench_local(|| {
@@ -652,7 +651,7 @@ mod string_cliffs {
 		let data = string_string_map(2_048);
 		bencher
 			.counter(ItemsCount::new(data.len()))
-			.bench_local(|| to_bytes(black_box(&data)).expect("encode"));
+			.bench_local(|| to_bytes(black_box(&data)));
 	}
 
 	#[divan::bench]
@@ -678,7 +677,7 @@ mod string_cliffs {
 
 	#[divan::bench]
 	fn hashmap_string_decode_bin_serialize(bencher: Bencher) {
-		let bytes = to_bytes(&string_string_map(2_048)).expect("encode");
+		let bytes = to_bytes(&string_string_map(2_048));
 		bencher
 			.counter(ItemsCount::new(2_048usize))
 			.bench_local(|| {
@@ -776,7 +775,7 @@ mod malformed_rejection {
 	/// `find_first_invalid_region` rescan!
 	#[divan::bench]
 	fn invalid_bool_at_end_bin_serialize(bencher: Bencher) {
-		let mut bytes = to_bytes(&fixed_messages(65_536)).expect("encode");
+		let mut bytes = to_bytes(&fixed_messages(65_536));
 		let last = bytes.len() - 1;
 		bytes[last] = 2;
 		assert!(from_bytes::<Vec<FixedMessage>>(&bytes).is_err());
@@ -831,7 +830,7 @@ mod malformed_rejection {
 	#[divan::bench]
 	fn invalid_utf8_at_end_1mib_bin_serialize(bencher: Bencher) {
 		let s = "a".repeat(1024 * 1024);
-		let mut bytes = to_bytes(&s).expect("encode");
+		let mut bytes = to_bytes(&s);
 		let last = bytes.len() - 1;
 		bytes[last] = 0xff;
 		assert!(from_bytes::<String>(&bytes).is_err());
@@ -901,9 +900,9 @@ mod columnar_wide_fixed_20 {
 	fn encode_bin_serialize_reused(bencher: Bencher, count: usize) {
 		let data = wide_fixed_20(count);
 		let logical = count * std::mem::size_of::<WideFixed20>();
-		let mut buf = Vec::with_capacity(to_bytes(&data).expect("encode").len());
+		let mut buf = Vec::with_capacity(to_bytes(&data).len());
 		bencher.counter(BytesCount::new(logical)).bench_local(|| {
-			data.serialize_into(&mut buf).expect("encode");
+			data.serialize_into(&mut buf);
 			black_box(buf.len())
 		});
 	}
@@ -968,7 +967,7 @@ mod columnar_wide_fixed_20 {
 	fn decode_bin_serialize(bencher: Bencher, count: usize) {
 		let data = wide_fixed_20(count);
 		let logical = count * std::mem::size_of::<WideFixed20>();
-		let bytes = to_bytes(&data).expect("encode");
+		let bytes = to_bytes(&data);
 		bencher.counter(BytesCount::new(logical)).bench_local(|| {
 			from_bytes::<Vec<WideFixed20>>(black_box(&bytes)).expect("decode")
 		});
@@ -1026,17 +1025,17 @@ mod columnar_tiny_nested {
 		let data = nested_tiny_vecs(4_096, inner);
 		bencher
 			.counter(ItemsCount::new(data.len()))
-			.bench_local(|| to_bytes(black_box(&data)).expect("encode"));
+			.bench_local(|| to_bytes(black_box(&data)));
 	}
 
 	#[divan::bench(args = INNER_LENS)]
 	fn encode_bin_serialize_reused(bencher: Bencher, inner: usize) {
 		let data = nested_tiny_vecs(4_096, inner);
-		let mut buf = Vec::with_capacity(to_bytes(&data).expect("encode").len());
+		let mut buf = Vec::with_capacity(to_bytes(&data).len());
 		bencher
 			.counter(ItemsCount::new(data.len()))
 			.bench_local(|| {
-				data.serialize_into(&mut buf).expect("encode");
+				data.serialize_into(&mut buf);
 				black_box(buf.len())
 			});
 	}
@@ -1076,7 +1075,7 @@ mod columnar_tiny_nested {
 
 	#[divan::bench(args = INNER_LENS)]
 	fn decode_bin_serialize(bencher: Bencher, inner: usize) {
-		let bytes = to_bytes(&nested_tiny_vecs(4_096, inner)).expect("encode");
+		let bytes = to_bytes(&nested_tiny_vecs(4_096, inner));
 		bencher
 			.counter(ItemsCount::new(4_096usize))
 			.bench_local(|| {
@@ -1127,17 +1126,17 @@ mod columnar_deep_nested {
 		let data = deep_nested_strings(16, 8, 8);
 		bencher
 			.counter(ItemsCount::new(1_024usize))
-			.bench_local(|| to_bytes(black_box(&data)).expect("encode"));
+			.bench_local(|| to_bytes(black_box(&data)));
 	}
 
 	#[divan::bench]
 	fn encode_bin_serialize_reused(bencher: Bencher) {
 		let data = deep_nested_strings(16, 8, 8);
-		let mut buf = Vec::with_capacity(to_bytes(&data).expect("encode").len());
+		let mut buf = Vec::with_capacity(to_bytes(&data).len());
 		bencher
 			.counter(ItemsCount::new(1_024usize))
 			.bench_local(|| {
-				data.serialize_into(&mut buf).expect("encode");
+				data.serialize_into(&mut buf);
 				black_box(buf.len())
 			});
 	}
@@ -1177,7 +1176,7 @@ mod columnar_deep_nested {
 
 	#[divan::bench]
 	fn decode_bin_serialize(bencher: Bencher) {
-		let bytes = to_bytes(&deep_nested_strings(16, 8, 8)).expect("encode");
+		let bytes = to_bytes(&deep_nested_strings(16, 8, 8));
 		bencher
 			.counter(ItemsCount::new(1_024usize))
 			.bench_local(|| {
@@ -1249,7 +1248,7 @@ mod columnar_fresh_alloc_check {
 		let data = sparse_records(4_096);
 		bencher
 			.counter(ItemsCount::new(data.len()))
-			.bench_local(|| to_bytes(black_box(&data)).expect("encode"));
+			.bench_local(|| to_bytes(black_box(&data)));
 	}
 
 	#[divan::bench]
@@ -1276,7 +1275,7 @@ mod columnar_fresh_alloc_check {
 		let data = wide_structs(512);
 		bencher
 			.counter(ItemsCount::new(data.len()))
-			.bench_local(|| to_bytes(black_box(&data)).expect("encode"));
+			.bench_local(|| to_bytes(black_box(&data)));
 	}
 
 	#[divan::bench]

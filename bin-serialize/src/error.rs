@@ -1,7 +1,7 @@
 use std::error::Error;
 use std::fmt;
 
-/// Result alias returned by binary serialization and deserialization operations.
+/// Result alias returned by binary deserialization and validation operations.
 pub type BinResult<T> = Result<T, BinError>;
 
 /// Error returned when decoding or validating serialized binary data fails.
@@ -14,7 +14,7 @@ pub enum BinError {
 		/// Number of bytes actually available.
 		remaining: usize,
 	},
-	/// A fixed or exact region did not match its expected byte length.
+	/// A fixed-width region did not match its expected byte length.
 	InvalidRegionLength {
 		/// Expected region length in bytes.
 		expected: usize,
@@ -25,7 +25,7 @@ pub enum BinError {
 	InvalidBool(u8),
 	/// Encountered a `u32` that is not a valid Unicode scalar value.
 	InvalidChar(u32),
-	/// Encountered an unknown `u32` enum discriminant tag.
+	/// Encountered an unknown enum discriminant tag.
 	InvalidEnumTag {
 		/// Target enum type name.
 		type_name: &'static str,
@@ -42,7 +42,7 @@ pub enum BinError {
 	},
 	/// Encountered invalid UTF-8 bytes or a string length splitting a UTF-8 codepoint.
 	InvalidUtf8,
-	/// Encountered an overlong (non-canonical) QUIC varint length prefix.
+	/// Encountered an overlong (non-canonical) varint length or tag prefix.
 	NonCanonicalLength(u64),
 	/// A decoded length or offset arithmetic overflowed `usize`.
 	LengthOverflow(u64),
@@ -56,6 +56,9 @@ pub enum BinError {
 		/// Available length.
 		len: usize,
 	},
+	/// Nested container or recursive deserialization exceeded the reader's
+	/// maximum nesting depth.
+	MaxDepthExceeded,
 	/// A background deserialization promise was canceled or already consumed.
 	PromiseCanceled,
 }
@@ -96,6 +99,9 @@ impl fmt::Display for BinError {
 			Self::IndexOutOfBounds { index, len } => {
 				write!(f, "binary index {index} is out of bounds for length {len}")
 			}
+			Self::MaxDepthExceeded => {
+				write!(f, "maximum binary nesting depth exceeded")
+			}
 			Self::PromiseCanceled => {
 				write!(f, "deserialize promise was canceled")
 			}
@@ -113,8 +119,6 @@ pub enum BinReflectError {
 	InvalidField { index: usize },
 	/// Attempted to access an enum variant index that is not currently active.
 	InactiveVariant { index: usize },
-	/// Serializing a reflected field failed.
-	Serialize(BinError),
 	/// Deserializing replacement field bytes failed.
 	Deserialize(BinError),
 }
@@ -134,9 +138,6 @@ impl fmt::Display for BinReflectError {
 			Self::InactiveVariant { index } => {
 				write!(f, "reflected enum variant {index} is not active")
 			}
-			Self::Serialize(_) => {
-				write!(f, "failed to serialize reflected field")
-			}
 			Self::Deserialize(_) => {
 				write!(f, "failed to deserialize reflected field")
 			}
@@ -148,7 +149,7 @@ impl Error for BinReflectError {
 	fn source(&self) -> Option<&(dyn Error + 'static)> {
 		match self {
 			Self::InvalidField { .. } | Self::InactiveVariant { .. } => None,
-			Self::Serialize(error) | Self::Deserialize(error) => Some(error),
+			Self::Deserialize(error) => Some(error),
 		}
 	}
 }

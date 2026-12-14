@@ -190,7 +190,7 @@ where
 			rkyv::api::high::HighValidator<'a, rkyv::rancor::Error>,
 		> + rkyv::Deserialize<T, rkyv::api::high::HighDeserializer<rkyv::rancor::Error>>,
 {
-	let bs = to_bytes(value).expect("bin-serialize encode");
+	let bs = to_bytes(value);
 	assert_eq!(&from_bytes::<T>(&bs).expect("bin-serialize decode"), value);
 
 	let bc = bitcode::encode(value);
@@ -245,7 +245,7 @@ where
 			rkyv::api::high::HighValidator<'a, rkyv::rancor::Error>,
 		> + rkyv::Deserialize<T, rkyv::api::high::HighDeserializer<rkyv::rancor::Error>>,
 {
-	let bs = to_bytes(value).expect("bin-serialize encode");
+	let bs = to_bytes(value);
 	assert_eq!(&from_bytes::<T>(&bs).expect("bin-serialize decode"), value);
 
 	let binc_f = bincode::encode_to_vec(value, BINCODE_FIXED).expect("bincode fix");

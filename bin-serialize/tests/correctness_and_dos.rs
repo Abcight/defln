@@ -7,8 +7,8 @@ use std::sync::Arc;
 
 use bin_serialize::{
 	BinError, BinFormat, BinReader, BinReflect, BinResult, BinSerialize,
-	BinVersioned, FixedSequenceAlgorithm, StandardArrayAlgorithm,
-	deserialize_vec_element, from_bytes, from_bytes_par, to_bytes,
+	BinVersioned, FixedSequenceAlgorithm, FixedWidth, StandardArrayAlgorithm,
+	WireWidth, deserialize_vec_element, from_bytes, from_bytes_par, to_bytes,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -51,10 +51,10 @@ struct AllSkippedFixed {
 
 #[test]
 fn fixed_struct_with_skip_round_trips_consistently() {
-	assert_eq!(FixedWithSkip::FIXED_WIDTH, Some(6));
-	assert_eq!(TupleFixedWithSkip::FIXED_WIDTH, Some(6));
-	assert_eq!(UnitFixed::FIXED_WIDTH, Some(0));
-	assert_eq!(AllSkippedFixed::FIXED_WIDTH, Some(0));
+	assert_eq!(FixedWithSkip::WIRE_WIDTH, WireWidth::fixed(6));
+	assert_eq!(TupleFixedWithSkip::WIRE_WIDTH, WireWidth::fixed(6));
+	assert_eq!(UnitFixed::WIRE_WIDTH, WireWidth::Zero);
+	assert_eq!(AllSkippedFixed::WIRE_WIDTH, WireWidth::Zero);
 
 	let input = FixedWithSkip {
 		id: 0x1122_3344,
@@ -69,9 +69,9 @@ fn fixed_struct_with_skip_round_trips_consistently() {
 		flags: 0x5566,
 	};
 
-	let bytes = to_bytes(&input).unwrap();
+	let bytes = to_bytes(&input);
 	assert_eq!(bytes.len(), 6);
-	assert_eq!(input.serialized_len(), Ok(6));
+	assert_eq!(input.serialized_len(), 6);
 	assert_eq!(FixedWithSkip::serialized_len_at(&bytes, 0), Ok(6));
 	assert_eq!(from_bytes::<FixedWithSkip>(&bytes), Ok(expected.clone()));
 	assert_eq!(
@@ -86,7 +86,7 @@ fn fixed_struct_with_skip_round_trips_consistently() {
 	input.encode_region(&mut region).expect("encode_region");
 	assert_eq!(region, bytes.as_slice());
 
-	let vec_bytes = to_bytes(&vec![input.clone(), input]).unwrap();
+	let vec_bytes = to_bytes(&vec![input.clone(), input]);
 	assert_eq!(
 		from_bytes::<Vec<FixedWithSkip>>(&vec_bytes),
 		Ok(vec![expected.clone(), expected])
@@ -94,7 +94,7 @@ fn fixed_struct_with_skip_round_trips_consistently() {
 
 	let tuple = TupleFixedWithSkip(10, String::from("ignored"), 20);
 	let tuple_expected = TupleFixedWithSkip(10, String::new(), 20);
-	let tuple_bytes = to_bytes(&tuple).unwrap();
+	let tuple_bytes = to_bytes(&tuple);
 	assert_eq!(tuple_bytes.len(), 6);
 	assert_eq!(
 		from_bytes::<TupleFixedWithSkip>(&tuple_bytes),
@@ -105,22 +105,22 @@ fn fixed_struct_with_skip_round_trips_consistently() {
 		Ok(tuple_expected.clone())
 	);
 	assert_eq!(
-		from_bytes::<Vec<TupleFixedWithSkip>>(&to_bytes(&vec![tuple]).unwrap()),
+		from_bytes::<Vec<TupleFixedWithSkip>>(&to_bytes(&vec![tuple])),
 		Ok(vec![tuple_expected])
 	);
 
 	assert_eq!(
-		from_bytes::<UnitFixed>(&to_bytes(&UnitFixed).unwrap()),
+		from_bytes::<UnitFixed>(&to_bytes(&UnitFixed)),
 		Ok(UnitFixed)
 	);
 	assert_eq!(
-		from_bytes_par::<UnitFixed>(&to_bytes(&UnitFixed).unwrap()),
+		from_bytes_par::<UnitFixed>(&to_bytes(&UnitFixed)),
 		Ok(UnitFixed)
 	);
 	let all_skipped = AllSkippedFixed {
 		data: BigSkipped([7; 64]),
 	};
-	assert_eq!(to_bytes(&all_skipped), Ok(Vec::<u8>::new()));
+	assert_eq!(to_bytes(&all_skipped), Vec::<u8>::new());
 	assert_eq!(
 		from_bytes::<AllSkippedFixed>(&[]),
 		Ok(AllSkippedFixed {
@@ -162,7 +162,7 @@ fn parallel_deserialize_respects_reordered_layout_with_skipped_fields() {
 		transient: None,
 		..input.clone()
 	};
-	let bytes = to_bytes(&input).unwrap();
+	let bytes = to_bytes(&input);
 	assert_eq!(
 		from_bytes::<ReorderedWithSkip>(&bytes),
 		Ok(expected.clone())
@@ -182,7 +182,7 @@ fn parallel_deserialize_respects_reordered_layout_with_skipped_fields() {
 		12,
 	);
 	let tuple_expected = TupleReorderedWithSkip(String::from("hello"), 77, None, 12);
-	let tuple_bytes = to_bytes(&tuple).unwrap();
+	let tuple_bytes = to_bytes(&tuple);
 	assert_eq!(
 		from_bytes::<TupleReorderedWithSkip>(&tuple_bytes),
 		Ok(tuple_expected.clone())
@@ -211,8 +211,8 @@ fn enum_discriminants_increment_from_previous_explicit_value() {
 		(MixedDiscriminants::Eleventh(55), 11u32),
 	];
 	for (value, expected_tag) in cases {
-		let bytes = to_bytes(&value).unwrap();
-		assert_eq!(&bytes[..4], &expected_tag.to_le_bytes());
+		let bytes = to_bytes(&value);
+		assert_eq!(bytes[0], expected_tag as u8);
 		assert_eq!(
 			MixedDiscriminants::serialized_len_at(&bytes, 0),
 			Ok(bytes.len())
@@ -246,7 +246,7 @@ fn enum_named_fields_do_not_collide_with_macro_locals() {
 		offset: 7,
 		tag: true,
 	};
-	let encoded = to_bytes(&value).unwrap();
+	let encoded = to_bytes(&value);
 	assert_eq!(from_bytes::<HygieneEnum>(&encoded), Ok(value.clone()));
 	assert_eq!(from_bytes_par::<HygieneEnum>(&encoded), Ok(value.clone()));
 
@@ -317,19 +317,19 @@ fn derives_compile_when_prelude_variants_are_shadowed() {
 		n: 3,
 	};
 	assert_eq!(
-		from_bytes::<shadowed_prelude::VarStruct>(&to_bytes(&v).unwrap()),
+		from_bytes::<shadowed_prelude::VarStruct>(&to_bytes(&v)),
 		Ok(v)
 	);
 
 	let f = shadowed_prelude::FixedStruct { a: 1, b: 2 };
 	assert_eq!(
-		from_bytes::<shadowed_prelude::FixedStruct>(&to_bytes(&f).unwrap()),
+		from_bytes::<shadowed_prelude::FixedStruct>(&to_bytes(&f)),
 		Ok(f)
 	);
 
 	let e = shadowed_prelude::TestEnum::Named { x: 9 };
 	assert_eq!(
-		from_bytes::<shadowed_prelude::TestEnum>(&to_bytes(&e).unwrap()),
+		from_bytes::<shadowed_prelude::TestEnum>(&to_bytes(&e)),
 		Ok(e)
 	);
 
@@ -364,7 +364,7 @@ mod private_fields {
 #[test]
 fn public_struct_with_private_field_type_compiles_and_round_trips() {
 	let outer = private_fields::PublicOuter::new(7, 42);
-	let bytes = to_bytes(&outer).unwrap();
+	let bytes = to_bytes(&outer);
 	assert_eq!(
 		from_bytes::<private_fields::PublicOuter>(&bytes),
 		Ok(outer.clone())
@@ -395,7 +395,7 @@ fn derives_on_recursive_enum_and_generic_recursive_struct() {
 		RecursiveExpr::Lit(1),
 		RecursiveExpr::Neg(Box::new(RecursiveExpr::Lit(2))),
 	]);
-	let expr_bytes = to_bytes(&expr).unwrap();
+	let expr_bytes = to_bytes(&expr);
 	assert_eq!(
 		RecursiveExpr::serialized_len_at(&expr_bytes, 0),
 		Ok(expr_bytes.len())
@@ -410,7 +410,7 @@ fn derives_on_recursive_enum_and_generic_recursive_struct() {
 			children: Vec::new(),
 		}],
 	};
-	let tree_bytes = to_bytes(&tree).unwrap();
+	let tree_bytes = to_bytes(&tree);
 	assert_eq!(
 		from_bytes::<RecursiveTree<String>>(&tree_bytes),
 		Ok(tree.clone())
@@ -441,14 +441,26 @@ struct NonDefaultNonSerialize;
 #[derive(Debug, PartialEq, Eq)]
 struct NonSendValue(std::rc::Rc<u32>);
 
+impl FixedWidth for NonSendValue {
+	const WIDTH: usize = 4;
+
+	fn encode_region(&self, destination: &mut [u8]) -> BinResult<()> {
+		(*self.0).encode_region(destination)
+	}
+
+	fn decode_region(bytes: &[u8]) -> BinResult<Self> {
+		Ok(Self(std::rc::Rc::new(u32::decode_region(bytes)?)))
+	}
+}
+
 impl BinSerialize for NonSendValue {
 	type DeserTarget = Self;
 	type ArrayAlgorithm<const N: usize> = StandardArrayAlgorithm;
 	type SequenceAlgorithm = FixedSequenceAlgorithm;
-	const FIXED_WIDTH: Option<usize> = Some(4);
+	const WIRE_WIDTH: WireWidth = WireWidth::fixed(4);
 
-	fn serialize(&self, buffer: &mut Vec<u8>) -> BinResult<()> {
-		(*self.0).serialize(buffer)
+	fn serialize(&self, buffer: &mut Vec<u8>) {
+		(*self.0).serialize(buffer);
 	}
 
 	fn deserialize(reader: &mut BinReader<'_>) -> BinResult<Self> {
@@ -468,7 +480,7 @@ fn generic_bounds_support_skipped_default_phantom_and_non_send_enums() {
 		cached: String::from("discarded"),
 	};
 	assert_eq!(
-		from_bytes::<GenericWithSkipped<u32, String>>(&to_bytes(&item).unwrap()),
+		from_bytes::<GenericWithSkipped<u32, String>>(&to_bytes(&item)),
 		Ok(GenericWithSkipped {
 			value: 9,
 			cached: String::new(),
@@ -481,7 +493,7 @@ fn generic_bounds_support_skipped_default_phantom_and_non_send_enums() {
 	};
 	assert_eq!(
 		from_bytes::<GenericWithPhantom<NonDefaultNonSerialize>>(
-			&to_bytes(&phantom).unwrap()
+			&to_bytes(&phantom)
 		),
 		Ok(GenericWithPhantom {
 			id: 5,
@@ -491,7 +503,7 @@ fn generic_bounds_support_skipped_default_phantom_and_non_send_enums() {
 
 	let non_send = GenericNonSendEnum::Value(NonSendValue(std::rc::Rc::new(123)));
 	assert_eq!(
-		from_bytes::<GenericNonSendEnum<NonSendValue>>(&to_bytes(&non_send).unwrap()),
+		from_bytes::<GenericNonSendEnum<NonSendValue>>(&to_bytes(&non_send)),
 		Ok(non_send)
 	);
 }
@@ -573,11 +585,11 @@ fn huge_varint_lengths_do_not_oom_or_hang() {
 	// Legitimate zero-width collections and structs containing zero-width fields round-trip cleanly.
 	let units = vec![UnitFixed; 70_000];
 	assert_eq!(
-		from_bytes::<Vec<UnitFixed>>(&to_bytes(&units).unwrap()),
+		from_bytes::<Vec<UnitFixed>>(&to_bytes(&units)),
 		Ok(units)
 	);
 	let tags = vec![Tag; 70_000];
-	assert_eq!(from_bytes::<Vec<Tag>>(&to_bytes(&tags).unwrap()), Ok(tags));
+	assert_eq!(from_bytes::<Vec<Tag>>(&to_bytes(&tags)), Ok(tags));
 	let skipped_items = vec![
 		AllSkippedFixed {
 			data: BigSkipped::default()
@@ -585,7 +597,7 @@ fn huge_varint_lengths_do_not_oom_or_hang() {
 		1_024
 	];
 	assert_eq!(
-		from_bytes::<Vec<AllSkippedFixed>>(&to_bytes(&skipped_items).unwrap()),
+		from_bytes::<Vec<AllSkippedFixed>>(&to_bytes(&skipped_items)),
 		Ok(skipped_items)
 	);
 }
@@ -595,7 +607,7 @@ fn serialized_len_at_rejects_out_of_bounds_offset_without_panicking() {
 	assert_eq!(
 		MixedDiscriminants::serialized_len_at(&[], 5),
 		Err(BinError::UnexpectedEof {
-			needed: 4,
+			needed: 1,
 			remaining: 0,
 		})
 	);
@@ -626,7 +638,7 @@ fn serialized_len_at_rejects_out_of_bounds_offset_without_panicking() {
 #[test]
 fn spawn_deserialize_range_handles_invalid_ranges_and_repoll() {
 	use bin_serialize::spawn_deserialize_range;
-	let encoded: Arc<[u8]> = Arc::from(to_bytes(&0x1234_5678u32).unwrap());
+	let encoded: Arc<[u8]> = Arc::from(to_bytes(&0x1234_5678u32));
 
 	let mut ok_promise = spawn_deserialize_range::<u32>(Arc::clone(&encoded), 0..4);
 	let result = loop {
@@ -668,7 +680,7 @@ fn packed_bool_array_ignores_unused_padding_bits() {
 	assert_eq!(from_bytes::<[bool; 10]>(&clean), Ok(expected));
 	assert_eq!(from_bytes::<[bool; 10]>(&dirty), Ok(expected));
 	assert_eq!(
-		<[bool; 10] as BinSerialize>::decode_region(&dirty),
+		<[bool; 10] as FixedWidth>::decode_region(&dirty),
 		Ok(expected)
 	);
 	assert_eq!(from_bytes::<[bool; 0]>(&[]), Ok([]));
@@ -688,7 +700,7 @@ fn debug_print_on_reordered_struct_round_trips() {
 		label: String::from("check"),
 		id: 7,
 	};
-	let bytes = to_bytes(&value).unwrap();
+	let bytes = to_bytes(&value);
 	assert_eq!(from_bytes::<DebugPrintedReordered>(&bytes), Ok(value));
 }
 
@@ -717,7 +729,7 @@ fn intermediate_zero_width_struct_round_trips_and_supports_accessors() {
 		tag: Tag,
 		marker: PhantomData,
 	};
-	let bytes = to_bytes(&item).unwrap();
+	let bytes = to_bytes(&item);
 	assert_eq!(bytes.len(), 4);
 	assert_eq!(
 		from_bytes::<IntermediateZeroWidth<String>>(&bytes),
@@ -733,7 +745,7 @@ fn intermediate_zero_width_struct_round_trips_and_supports_accessors() {
 	);
 
 	let items = vec![item; 128];
-	let vec_bytes = to_bytes(&items).unwrap();
+	let vec_bytes = to_bytes(&items);
 	assert_eq!(vec_bytes.len(), 2 + 128 * 4);
 	assert_eq!(
 		from_bytes::<Vec<IntermediateZeroWidth<String>>>(&vec_bytes),
@@ -761,7 +773,7 @@ fn generic_fixed_par_and_borrowed_fixed_work() {
 		id: 12,
 		value: 34u64,
 	};
-	let bytes = to_bytes(&value).unwrap();
+	let bytes = to_bytes(&value);
 	assert_eq!(bytes.len(), 12);
 	assert_eq!(
 		from_bytes::<GenericFixedPar<u64>>(&bytes),
@@ -774,7 +786,7 @@ fn generic_fixed_par_and_borrowed_fixed_work() {
 		marker: PhantomData,
 		id: 99,
 	};
-	let bbytes = to_bytes(&borrowed).unwrap();
+	let bbytes = to_bytes(&borrowed);
 	assert_eq!(bbytes.len(), 4);
 	assert_eq!(from_bytes::<BorrowedFixed<'_>>(&bbytes), Ok(borrowed));
 }
@@ -804,7 +816,7 @@ mod custom_crate_and_raw_idents {
 			r#type: 42,
 			r#match: String::from("ok"),
 		};
-		let bytes = custom_bin::to_bytes(&rec).unwrap();
+		let bytes = custom_bin::to_bytes(&rec);
 		assert_eq!(
 			custom_bin::from_bytes::<RawIdentRecord>(&bytes),
 			Ok(rec.clone())
@@ -817,7 +829,7 @@ mod custom_crate_and_raw_idents {
 		assert_eq!(RawIdentRecord::field_name(0), Some("type"));
 		assert_eq!(RawIdentRecord::field_name(1), Some("match"));
 
-		rec.set_field(0, &custom_bin::to_bytes(&77u32).unwrap())
+		rec.set_field(0, &custom_bin::to_bytes(&77u32))
 			.expect("set r#type");
 		assert_eq!(rec.r#type, 77);
 		assert_eq!(RawVersioned::V1(rec.clone()).latest(), rec);
@@ -842,9 +854,35 @@ mod restricted_visibility_check {
 		let bytes = bin_serialize::to_bytes(&inner::SuperStruct {
 			crate_field: 11,
 			super_field: 22,
-		})
-		.unwrap();
+		});
 		assert_eq!(inner::SuperStruct::deserialize_crate_field(&bytes), Ok(11));
 		assert_eq!(inner::SuperStruct::deserialize_super_field(&bytes), Ok(22));
 	}
+}
+
+#[test]
+fn deeply_nested_payloads_return_max_depth_exceeded_instead_of_stack_overflow() {
+	// Construct a deeply nested RecursiveExpr::Neg chain exceeding DEFAULT_MAX_DEPTH (128).
+	// Tag 1 = Neg(Box<RecursiveExpr>), tag 0 = Lit(i32).
+	let mut deep_bytes = vec![1u8; 200];
+	deep_bytes.push(0u8);
+	deep_bytes.extend_from_slice(&42i32.to_le_bytes());
+	assert_eq!(
+		from_bytes::<RecursiveExpr>(&deep_bytes),
+		Err(BinError::MaxDepthExceeded)
+	);
+
+	// Custom max depth via BinReader::with_max_depth works cleanly.
+	let shallow_expr = RecursiveExpr::Neg(Box::new(RecursiveExpr::Neg(Box::new(
+		RecursiveExpr::Lit(7),
+	))));
+	let shallow_bytes = to_bytes(&shallow_expr);
+	let mut tight_reader = BinReader::with_max_depth(&shallow_bytes, 1);
+	assert_eq!(
+		RecursiveExpr::deserialize(&mut tight_reader),
+		Err(BinError::MaxDepthExceeded)
+	);
+	let mut ok_reader = BinReader::with_max_depth(&shallow_bytes, 4);
+	assert_eq!(RecursiveExpr::deserialize(&mut ok_reader), Ok(shallow_expr));
+	assert_eq!(ok_reader.remaining(), 0);
 }

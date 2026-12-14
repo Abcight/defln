@@ -61,7 +61,7 @@ where
 	print_wire_sizes(
 		title,
 		&[
-			("bin-serialize", to_bytes(value).expect("encode").len()),
+			("bin-serialize", to_bytes(value).len()),
 			("bitcode", bitcode::encode(value).len()),
 			(
 				"bincode (fixed)",
@@ -97,7 +97,7 @@ mod fixed_256_encode_fresh {
 		let data = fixed_messages(256);
 		bencher
 			.counter(ItemsCount::new(data.len()))
-			.bench_local(|| to_bytes(black_box(&data)).expect("encode"));
+			.bench_local(|| to_bytes(black_box(&data)));
 	}
 
 	#[divan::bench]
@@ -165,11 +165,11 @@ mod fixed_256_encode_reused {
 	#[divan::bench]
 	fn bin_serialize(bencher: Bencher) {
 		let data = fixed_messages(256);
-		let mut buf = Vec::with_capacity(to_bytes(&data).expect("encode").len());
+		let mut buf = Vec::with_capacity(to_bytes(&data).len());
 		bencher
 			.counter(ItemsCount::new(data.len()))
 			.bench_local(|| {
-				data.serialize_into(&mut buf).expect("encode");
+				data.serialize_into(&mut buf);
 				black_box(buf.as_slice().len())
 			});
 	}
@@ -264,7 +264,7 @@ mod fixed_256_decode {
 	#[divan::bench]
 	fn bin_serialize(bencher: Bencher) {
 		let data = fixed_messages(256);
-		let bytes = to_bytes(&data).expect("encode");
+		let bytes = to_bytes(&data);
 		bencher
 			.counter(ItemsCount::new(data.len()))
 			.bench_local(|| {
@@ -408,12 +408,11 @@ macro_rules! bench_collection_matrix {
 			#[divan::bench]
 			fn encode_bin_serialize_reused(bencher: Bencher) {
 				let data: Vec<$ty> = $build;
-				let mut buf =
-					Vec::with_capacity(to_bytes(&data).expect("encode").len());
+				let mut buf = Vec::with_capacity(to_bytes(&data).len());
 				bencher
 					.counter(ItemsCount::new(data.len()))
 					.bench_local(|| {
-						data.serialize_into(&mut buf).expect("encode");
+						data.serialize_into(&mut buf);
 						black_box(buf.len())
 					});
 			}
@@ -508,7 +507,7 @@ macro_rules! bench_collection_matrix {
 			#[divan::bench]
 			fn decode_bin_serialize(bencher: Bencher) {
 				let data: Vec<$ty> = $build;
-				let bytes = to_bytes(&data).expect("encode");
+				let bytes = to_bytes(&data);
 				bencher
 					.counter(ItemsCount::new(data.len()))
 					.bench_local(|| {

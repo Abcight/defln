@@ -21,8 +21,9 @@ and parallel deserialization.
   fields. These perform partial projection (validating only the requested
   field/column and any preceding fields needed to locate it), not full-message
   validation.
-- **Fixed-width fast paths** — `#[bin_serialize(fixed)]` enforces compile-time
-  fixed widths in declaration order.
+- **Fixed-width fast paths** — `#[bin_serialize(fixed)]` implements
+  `FixedWidth` and enforces fixed-width fields at type-check time in declaration
+  order.
 - **Opt-in parallel decoding** — `#[bin_serialize(par)]` decodes struct fields
   and large columnar batches in parallel via Rayon; `spawn_deserialize_range` /
   `BinDeserializePromise::wait` are worker-aware and safe to call from inside a
@@ -30,14 +31,12 @@ and parallel deserialization.
 - **Reflection & schema migrations** — `#[derive(BinReflect)]` (or
   `#[derive(BinFormat)]` for both) exposes field/variant inspection and
   serialized field updates, and `#[derive(BinVersioned)]` chains `From`
-  migrations. For persistent `Vec<T>` batches, wrap the **entire batch** in an
-  outer versioned enum (e.g. `enum Batch { V1(Vec<RowV1>), V2(Vec<RowV2>) }`)
-  because adding variants to an enum changes the dense tag-column layout of
-  `Vec<Enum>`.
+  migrations. Enum tags use canonical QUIC varints uniformly across single
+  values and `Vec<Enum>`, so appending new variants preserves wire compatibility
+  for both standalone enums and `Vec<VersionedEnum>`.
 - **100% safe Rust** — `#![forbid(unsafe_code)]` across both crates, with
-  explicit zero-width collection limits (`MAX_ZERO_WIDTH_ELEMENTS`,
-  `MAX_ZERO_WIDTH_BYTES`, `max_zero_width_collection_len`) enforced symmetrically
-  at encode and decode time.
+  infallible serialization and decode-time DoS guards (`DEFAULT_MAX_DEPTH`
+  recursion depth limit, `MAX_ZERO_WIDTH_ELEMENTS`, `MAX_ZERO_WIDTH_BYTES`).
 
 ## Quick Start
 
@@ -57,7 +56,7 @@ let packet = Packet {
     flags: [true, false, true, false],
 };
 
-let bytes = packet.to_bytes().unwrap();
+let bytes = packet.to_bytes();
 assert_eq!(from_bytes::<Packet>(&bytes), Ok(packet));
 
 // Fixed-width fields are placed upfront, so generated accessors read them
@@ -66,7 +65,7 @@ assert_eq!(Packet::deserialize_flags(&bytes), Ok([true, false, true, false]));
 
 // Decode a single value from the start of a concatenated stream.
 let mut stream = bytes.clone();
-99u32.serialize(&mut stream).unwrap();
+99u32.serialize(&mut stream);
 let (_, used) = from_bytes_prefix::<Packet>(&stream).unwrap();
 assert_eq!(from_bytes::<u32>(&stream[used..]), Ok(99));
 ```

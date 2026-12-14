@@ -140,7 +140,7 @@ where
 	print_wire_sizes(
 		title,
 		&[
-			("bin-serialize", to_bytes(value).expect("encode").len()),
+			("bin-serialize", to_bytes(value).len()),
 			("bitcode", bitcode::encode(value).len()),
 			(
 				"bincode (fixed)",
@@ -175,7 +175,7 @@ fn main() {
 	verify_recursive_round_trip(&ast);
 
 	let par_bundle = par_heavy_bundle();
-	let par_bytes = to_bytes(&par_bundle).expect("encode");
+	let par_bytes = to_bytes(&par_bundle);
 	assert_eq!(
 		from_bytes_par::<ParHeavyBundle>(&par_bytes).expect("par decode"),
 		par_bundle
@@ -187,7 +187,7 @@ fn main() {
 	print_wire_sizes(
 		"Macro: Recursive JsonValue AST (depth=4, breadth=4; bitcode unsupported)",
 		&[
-			("bin-serialize", to_bytes(&ast).expect("encode").len()),
+			("bin-serialize", to_bytes(&ast).len()),
 			(
 				"bincode (fixed)",
 				bincode::encode_to_vec(&ast, BINCODE_FIXED)
@@ -218,7 +218,7 @@ mod par_best_case {
 
 	#[divan::bench]
 	fn bin_serialize_par(bencher: Bencher) {
-		let bytes = to_bytes(&par_heavy_bundle()).expect("encode");
+		let bytes = to_bytes(&par_heavy_bundle());
 		bencher
 			.counter(BytesCount::of_slice(&bytes))
 			.bench_local(|| {
@@ -228,7 +228,7 @@ mod par_best_case {
 
 	#[divan::bench]
 	fn bin_serialize_seq(bencher: Bencher) {
-		let bytes = to_bytes(&par_heavy_bundle()).expect("encode");
+		let bytes = to_bytes(&par_heavy_bundle());
 		bencher
 			.counter(BytesCount::of_slice(&bytes))
 			.bench_local(|| {
@@ -293,7 +293,7 @@ mod par_adversarial {
 	/// into parallel speedup.
 	#[divan::bench]
 	fn prescan_maps_bin_serialize_par(bencher: Bencher) {
-		let bytes = to_bytes(&par_prescan_heavy_bundle()).expect("encode");
+		let bytes = to_bytes(&par_prescan_heavy_bundle());
 		bencher.bench_local(|| {
 			from_bytes_par::<ParPrescanHeavyBundle>(black_box(&bytes))
 				.expect("decode")
@@ -302,7 +302,7 @@ mod par_adversarial {
 
 	#[divan::bench]
 	fn prescan_maps_bin_serialize_seq(bencher: Bencher) {
-		let bytes = to_bytes(&par_prescan_heavy_bundle()).expect("encode");
+		let bytes = to_bytes(&par_prescan_heavy_bundle());
 		bencher.bench_local(|| {
 			from_bytes::<ParPrescanHeavyBundle>(black_box(&bytes)).expect("decode")
 		});
@@ -312,7 +312,7 @@ mod par_adversarial {
 	/// sequentially and spawns a Rayon scope *inside each element*!
 	#[divan::bench]
 	fn vec_of_par_structs_1024_par(bencher: Bencher) {
-		let bytes = to_bytes(&par_small_records(1_024)).expect("encode");
+		let bytes = to_bytes(&par_small_records(1_024));
 		bencher
 			.counter(ItemsCount::new(1_024usize))
 			.bench_local(|| {
@@ -323,7 +323,7 @@ mod par_adversarial {
 
 	#[divan::bench]
 	fn vec_of_par_structs_1024_seq(bencher: Bencher) {
-		let bytes = to_bytes(&par_small_records(1_024)).expect("encode");
+		let bytes = to_bytes(&par_small_records(1_024));
 		bencher
 			.counter(ItemsCount::new(1_024usize))
 			.bench_local(|| {
@@ -334,7 +334,7 @@ mod par_adversarial {
 	#[cfg(feature = "parallel")]
 	#[divan::bench]
 	fn spawn_4_ranges_parallel(bencher: Bencher) {
-		let chunk = to_bytes(&long_utf8_strings(512)).expect("encode");
+		let chunk = to_bytes(&long_utf8_strings(512));
 		let len = chunk.len();
 		let mut joined = Vec::with_capacity(len * 4);
 		for _ in 0..4 {
@@ -370,7 +370,7 @@ mod par_adversarial {
 	#[cfg(feature = "parallel")]
 	#[divan::bench]
 	fn spawn_4_ranges_sequential_baseline(bencher: Bencher) {
-		let chunk = to_bytes(&long_utf8_strings(512)).expect("encode");
+		let chunk = to_bytes(&long_utf8_strings(512));
 		let len = chunk.len();
 		let mut joined = Vec::with_capacity(len * 4);
 		for _ in 0..4 {
@@ -403,7 +403,7 @@ mod streaming_prefix {
 		let pkt = small_packet();
 		let mut stream = Vec::new();
 		for _ in 0..1_000 {
-			BinSerialize::serialize(&pkt, &mut stream).expect("encode");
+			BinSerialize::serialize(&pkt, &mut stream);
 		}
 		bencher
 			.counter(ItemsCount::new(1_000usize))
@@ -503,7 +503,7 @@ mod reflect_bench {
 		};
 		let mut scratch = Vec::with_capacity(256);
 		bencher.bench_local(|| {
-			pkt.label.serialize_into(&mut scratch).expect("encode");
+			pkt.label.serialize_into(&mut scratch);
 			pkt.label = from_bytes::<String>(black_box(&scratch)).expect("decode");
 			black_box(pkt.label.len())
 		});
@@ -523,10 +523,9 @@ macro_rules! bench_macro_dataset {
 			#[divan::bench]
 			fn encode_bin_serialize_reused(bencher: Bencher) {
 				let data: $ty = $build;
-				let mut buf =
-					Vec::with_capacity(to_bytes(&data).expect("encode").len());
+				let mut buf = Vec::with_capacity(to_bytes(&data).len());
 				bencher.bench_local(|| {
-					data.serialize_into(&mut buf).expect("encode");
+					data.serialize_into(&mut buf);
 					black_box(buf.len())
 				});
 			}
@@ -589,7 +588,7 @@ macro_rules! bench_macro_dataset {
 
 			#[divan::bench]
 			fn decode_bin_serialize(bencher: Bencher) {
-				let bytes = to_bytes(&$build).expect("encode");
+				let bytes = to_bytes(&$build);
 				bencher.bench_local(|| {
 					from_bytes::<$ty>(black_box(&bytes)).expect("decode")
 				});
@@ -669,9 +668,9 @@ mod macro_json_ast {
 	#[divan::bench]
 	fn encode_bin_serialize_reused(bencher: Bencher) {
 		let data = json_ast(4, 4);
-		let mut buf = Vec::with_capacity(to_bytes(&data).expect("encode").len());
+		let mut buf = Vec::with_capacity(to_bytes(&data).len());
 		bencher.bench_local(|| {
-			data.serialize_into(&mut buf).expect("encode");
+			data.serialize_into(&mut buf);
 			black_box(buf.len())
 		});
 	}
@@ -721,7 +720,7 @@ mod macro_json_ast {
 
 	#[divan::bench]
 	fn decode_bin_serialize(bencher: Bencher) {
-		let bytes = to_bytes(&json_ast(4, 4)).expect("encode");
+		let bytes = to_bytes(&json_ast(4, 4));
 		bencher.bench_local(|| {
 			from_bytes::<JsonValue>(black_box(&bytes)).expect("decode")
 		});
@@ -792,9 +791,9 @@ mod macro_mesh {
 	fn encode_bin_serialize(bencher: Bencher) {
 		let data = mesh_triangles(16_384);
 		let raw_len = data.as_slice().as_bytes().len();
-		let mut buf = Vec::with_capacity(to_bytes(&data).expect("encode").len());
+		let mut buf = Vec::with_capacity(to_bytes(&data).len());
 		bencher.counter(BytesCount::new(raw_len)).bench_local(|| {
-			data.serialize_into(&mut buf).expect("encode");
+			data.serialize_into(&mut buf);
 			black_box(buf.len())
 		});
 	}
@@ -874,7 +873,7 @@ mod macro_mesh {
 	fn decode_bin_serialize(bencher: Bencher) {
 		let data = mesh_triangles(16_384);
 		let raw_len = data.as_slice().as_bytes().len();
-		let bytes = to_bytes(&data).expect("encode");
+		let bytes = to_bytes(&data);
 		bencher.counter(BytesCount::new(raw_len)).bench_local(|| {
 			from_bytes::<Vec<MeshTriangle>>(black_box(&bytes)).expect("decode")
 		});
