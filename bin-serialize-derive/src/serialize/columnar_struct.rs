@@ -349,18 +349,6 @@ pub(crate) fn expand_reordered_struct_columnar(
 	let build_from_cursors = construct_self(kind, &cursor_inits);
 	let build_from_par_vals = construct_self(kind, &par_build_inits);
 
-	let min_bytes_check = quote! {
-		let __bin_min_bytes =
-			<Self as #crate_path::__private::ColumnarSequence>::min_column_bytes(count)
-				.ok_or(#crate_path::BinError::LengthOverflow(count as u64))?;
-		if __bin_min_bytes > reader.remaining() {
-			return ::std::result::Result::Err(#crate_path::BinError::UnexpectedEof {
-				needed: __bin_min_bytes,
-				remaining: reader.remaining(),
-			});
-		}
-	};
-
 	let collect_rows = |n_expr: proc_macro2::TokenStream,
 	                    row_expr: &proc_macro2::TokenStream| {
 		quote! {
@@ -400,7 +388,6 @@ pub(crate) fn expand_reordered_struct_columnar(
 		let chunk_loop = collect_rows(quote! { __bin_n }, &row_expr);
 		quote! {
 			#(#par_send_checks)*
-			#min_bytes_check
 			let __bin_start_rem = reader.remaining();
 			#(#par_cursor_decls)*
 			#(#par_cursor_open_fixed)*
@@ -428,7 +415,6 @@ pub(crate) fn expand_reordered_struct_columnar(
 	} else {
 		let seq_loop = collect_rows(quote! { count }, &build_from_cursors);
 		quote! {
-			#min_bytes_check
 			#(#cursor_decls)*
 			#(#cursor_open_seq_par_fixed)*
 			#(#cursor_open_seq_par_var)*
@@ -556,7 +542,6 @@ pub(crate) fn expand_reordered_struct_columnar(
 				count: usize,
 				__bin_range: ::std::ops::Range<usize>,
 			) -> #crate_path::BinResult<::std::vec::Vec<Self>> {
-				#min_bytes_check
 				#(#cursor_decls)*
 				#(#cursor_open_fixed)*
 				#(#cursor_open_var)*

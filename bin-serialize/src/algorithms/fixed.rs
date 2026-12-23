@@ -427,90 +427,11 @@ pub struct ByteSequenceAlgorithm;
 
 impl sealed::Sealed for ByteSequenceAlgorithm {}
 
-#[doc(hidden)]
-#[derive(Default)]
-pub struct ByteDirect;
-
-impl DirectEncode<u8> for ByteDirect {
-	type Writer<'a> = SliceWriter<'a>;
-	const LAYOUT: DirectLayout = DirectLayout::Fixed;
-
-	#[inline(always)]
-	fn measured_len(&self, count: usize) -> usize {
-		count
-	}
-
-	#[inline(always)]
-	fn init_writer<'a>(&self, dst: OutputRegion<'a>, _count: usize) -> SliceWriter<'a> {
-		dst.into_writer()
-	}
-
-	#[inline]
-	fn write_tile<'a>(
-		writer: &mut SliceWriter<'_>,
-		values: impl Iterator<Item = &'a u8> + Clone,
-		tile_len: usize,
-	) where
-		u8: 'a,
-	{
-		let slot = writer.next_slice_mut(tile_len);
-		for (dst, &src) in slot.iter_mut().zip(values) {
-			*dst = src;
-		}
-	}
-
-	#[inline(always)]
-	fn write_one(writer: &mut SliceWriter<'_>, value: &u8) {
-		writer.write_u8(*value);
-	}
-}
-
-#[doc(hidden)]
-pub struct ByteCursor<'a> {
-	bytes: &'a [u8],
-}
-
-impl ColumnCursor for ByteCursor<'_> {
-	type Item = u8;
-
-	#[inline(always)]
-	fn next_item(&mut self) -> BinResult<u8> {
-		let Some((&first, tail)) = self.bytes.split_first() else {
-			return Err(BinError::UnexpectedEof {
-				needed: 1,
-				remaining: 0,
-			});
-		};
-		self.bytes = tail;
-		Ok(first)
-	}
-}
-
-impl ParColumnCursor for ByteCursor<'_> {
-	type Cursor = Self;
-
-	#[inline]
-	fn split_at(self, mid: usize, _total: usize) -> BinResult<(Self, Self)> {
-		let Some((left, right)) = self.bytes.split_at_checked(mid) else {
-			return Err(BinError::UnexpectedEof {
-				needed: mid,
-				remaining: self.bytes.len(),
-			});
-		};
-		Ok((Self { bytes: left }, Self { bytes: right }))
-	}
-
-	#[inline(always)]
-	fn into_cursor(self) -> BinResult<Self> {
-		Ok(self)
-	}
-}
-
 #[allow(private_interfaces)]
 impl SequenceColumnExt<u8> for ByteSequenceAlgorithm {
-	type Cursor<'a> = ByteCursor<'a>;
-	type ParCursor<'a> = ByteCursor<'a>;
-	type Direct = ByteDirect;
+	type Cursor<'a> = FixedCursor<'a, u8>;
+	type ParCursor<'a> = FixedCursor<'a, u8>;
+	type Direct = FixedDirect;
 	type ArraySequenceAlgorithm<const N: usize> = FixedSequenceAlgorithm;
 
 	#[inline]
@@ -518,8 +439,10 @@ impl SequenceColumnExt<u8> for ByteSequenceAlgorithm {
 		reader: &mut BinReader<'a>,
 		count: usize,
 	) -> BinResult<Self::Cursor<'a>> {
-		Ok(ByteCursor {
+		Ok(FixedCursor {
 			bytes: reader.read_exact(count)?,
+			use_par: false,
+			_marker: PhantomData,
 		})
 	}
 

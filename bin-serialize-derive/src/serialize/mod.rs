@@ -1,7 +1,6 @@
 mod accessors;
 mod columnar_struct;
 mod enums;
-mod fixed_struct;
 mod struct_layout;
 
 use quote::quote;
@@ -181,7 +180,7 @@ pub(crate) fn expand_bin_serialize(
 	let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
 
 	let methods = match &input.data {
-		Data::Struct(data) if options.fixed => fixed_struct::expand_fixed_struct(
+		Data::Struct(data) if options.fixed => struct_layout::expand_fixed_struct(
 			crate_path,
 			ident,
 			&generics,

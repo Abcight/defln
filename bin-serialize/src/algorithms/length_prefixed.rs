@@ -140,35 +140,19 @@ pub(crate) fn for_each_quic_len(
 }
 
 /// Scans `count` QUIC varint lengths from `reader`, returning `(encoded_lengths, sum)`.
+#[inline]
 fn scan_lengths<'a>(
 	reader: &mut BinReader<'a>,
 	count: usize,
 ) -> BinResult<(&'a [u8], usize)> {
-	let start_rest = reader.rest();
-	let Some(candidate) = start_rest.get(..count) else {
-		return Err(BinError::UnexpectedEof {
-			needed: count,
-			remaining: start_rest.len(),
-		});
-	};
-	if count <= usize::MAX / 64 && candidate.iter().all(|&byte| byte < 0x40) {
-		let total: usize = candidate.iter().map(|&byte| usize::from(byte)).sum();
-		reader.skip(count)?;
-		return Ok((candidate, total));
-	}
-	let mut total = 0usize;
-	for _ in 0..count {
-		let len = read_len(reader)?;
-		total = total
-			.checked_add(len)
-			.ok_or(BinError::LengthOverflow(len as u64))?;
-	}
-	let lengths_len = start_rest.len() - reader.remaining();
-	Ok((&start_rest[..lengths_len], total))
+	let layout = scan_lengths_at(reader.rest(), 0, count, None)?;
+	let slice = reader.read_exact(layout.payload_offset)?;
+	Ok((slice, layout.total_items))
 }
 
 /// Scans `count` QUIC varint lengths starting at `offset`, optionally recording
 /// the `(prefix_sum, elem_len)` for `target_index`.
+#[inline(always)]
 fn scan_lengths_at(
 	bytes: &[u8],
 	offset: usize,

@@ -322,59 +322,85 @@ fn split_serialize_field_types(
 	}
 }
 
+fn apply_bounds(
+	mut generics: syn::Generics,
+	crate_path: &syn::Path,
+	custom_bounds: &Option<Vec<syn::WherePredicate>>,
+	field_types: &[Type],
+	skipped_types: &[Type],
+	add_fixed: bool,
+	add_send: bool,
+) -> syn::Generics {
+	if let Some(custom) = custom_bounds {
+		return apply_custom_bounds(generics, custom);
+	}
+	let type_params = type_param_names(&generics);
+	if type_params.is_empty() {
+		return generics;
+	}
+	let mut targets = Vec::new();
+	for ty in field_types {
+		collect_bound_targets(ty, &type_params, &mut targets);
+	}
+	let mut skipped_targets = Vec::new();
+	for ty in skipped_types {
+		collect_skipped_default_targets(ty, &type_params, &mut skipped_targets);
+	}
+	if targets.is_empty() && skipped_targets.is_empty() {
+		return generics;
+	}
+	let mut seen = existing_where_keys(&generics);
+	let predicates = &mut generics.make_where_clause().predicates;
+	for target in &targets {
+		push_unique_predicate(
+			predicates,
+			&mut seen,
+			syn::parse_quote! { #target: #crate_path::BinSerialize<DeserTarget = #target> },
+		);
+		if add_fixed {
+			push_unique_predicate(
+				predicates,
+				&mut seen,
+				syn::parse_quote! { #target: #crate_path::FixedWidth },
+			);
+		}
+		if add_send {
+			push_unique_predicate(
+				predicates,
+				&mut seen,
+				syn::parse_quote! { #target: ::std::marker::Send },
+			);
+		}
+	}
+	for target in &skipped_targets {
+		push_unique_predicate(
+			predicates,
+			&mut seen,
+			syn::parse_quote! { #target: ::std::default::Default },
+		);
+	}
+	generics
+}
+
 pub(crate) fn add_serialize_bounds(
 	input: &DeriveInput,
 	options: &SerializeTypeOptions,
 	parallel_struct_enabled: bool,
 ) -> syn::Result<syn::Generics> {
-	let mut generics = input.generics.clone();
-	if let Some(custom_bounds) = &options.custom_bounds {
-		return Ok(apply_custom_bounds(generics, custom_bounds));
-	}
-	let type_params = type_param_names(&input.generics);
-	if type_params.is_empty() {
-		return Ok(generics);
-	}
-	let (serialized, skipped) = split_serialize_field_types(input)?;
-	let mut serialized_targets = Vec::new();
-	for ty in &serialized {
-		collect_bound_targets(ty, &type_params, &mut serialized_targets);
-	}
-	let mut skipped_targets = Vec::new();
-	for ty in &skipped {
-		collect_skipped_default_targets(ty, &type_params, &mut skipped_targets);
-	}
-	if serialized_targets.is_empty() && skipped_targets.is_empty() {
-		return Ok(generics);
-	}
-	let crate_path = &options.crate_path;
-	let mut seen = existing_where_keys(&generics);
-	let predicates = &mut generics.make_where_clause().predicates;
-	for target in &serialized_targets {
-		let predicate: syn::WherePredicate = syn::parse_quote! {
-			#target: #crate_path::BinSerialize<DeserTarget = #target>
-		};
-		push_unique_predicate(predicates, &mut seen, predicate);
-		if options.fixed {
-			let predicate: syn::WherePredicate = syn::parse_quote! {
-				#target: #crate_path::FixedWidth
-			};
-			push_unique_predicate(predicates, &mut seen, predicate);
-		}
-		if parallel_struct_enabled {
-			let predicate: syn::WherePredicate = syn::parse_quote! {
-				#target: ::std::marker::Send
-			};
-			push_unique_predicate(predicates, &mut seen, predicate);
-		}
-	}
-	for target in &skipped_targets {
-		let predicate: syn::WherePredicate = syn::parse_quote! {
-			#target: ::std::default::Default
-		};
-		push_unique_predicate(predicates, &mut seen, predicate);
-	}
-	Ok(generics)
+	let (serialized, skipped) = if options.custom_bounds.is_some() {
+		(Vec::new(), Vec::new())
+	} else {
+		split_serialize_field_types(input)?
+	};
+	Ok(apply_bounds(
+		input.generics.clone(),
+		&options.crate_path,
+		&options.custom_bounds,
+		&serialized,
+		&skipped,
+		options.fixed,
+		parallel_struct_enabled,
+	))
 }
 
 pub(crate) fn add_accessor_bounds(
@@ -382,13 +408,8 @@ pub(crate) fn add_accessor_bounds(
 	options: &SerializeTypeOptions,
 	parallel_struct_enabled: bool,
 ) -> syn::Result<syn::Generics> {
-	let mut generics = input.generics.clone();
-	if let Some(custom_bounds) = &options.custom_bounds {
-		return Ok(apply_custom_bounds(generics, custom_bounds));
-	}
-	let type_params = type_param_names(&input.generics);
-	if type_params.is_empty() {
-		return Ok(generics);
+	if let Some(custom) = &options.custom_bounds {
+		return Ok(apply_custom_bounds(input.generics.clone(), custom));
 	}
 	let (serialized, _) = split_serialize_field_types(input)?;
 	if serialized
@@ -399,23 +420,15 @@ pub(crate) fn add_accessor_bounds(
 		// self-referential fields depends on `Self: BinSerialize` and its full bounds.
 		return add_serialize_bounds(input, options, parallel_struct_enabled);
 	}
-	let mut targets = Vec::new();
-	for ty in &serialized {
-		collect_bound_targets(ty, &type_params, &mut targets);
-	}
-	if targets.is_empty() {
-		return Ok(generics);
-	}
-	let crate_path = &options.crate_path;
-	let mut seen = existing_where_keys(&generics);
-	let predicates = &mut generics.make_where_clause().predicates;
-	for target in &targets {
-		let predicate: syn::WherePredicate = syn::parse_quote! {
-			#target: #crate_path::BinSerialize<DeserTarget = #target>
-		};
-		push_unique_predicate(predicates, &mut seen, predicate);
-	}
-	Ok(generics)
+	Ok(apply_bounds(
+		input.generics.clone(),
+		&options.crate_path,
+		&None,
+		&serialized,
+		&[],
+		false,
+		false,
+	))
 }
 
 /// Builds a per-method `where` clause for a `#[bin_serialize(fixed)]` field accessor,
@@ -457,31 +470,20 @@ pub(crate) fn add_reflect_bounds(
 	input: &DeriveInput,
 	options: &ReflectTypeOptions,
 ) -> syn::Result<syn::Generics> {
-	let mut generics = input.generics.clone();
-	if let Some(custom_bounds) = &options.custom_bounds {
-		return Ok(apply_custom_bounds(generics, custom_bounds));
-	}
-	let type_params = type_param_names(&input.generics);
-	if type_params.is_empty() {
-		return Ok(generics);
-	}
-	let mut targets = Vec::new();
-	for ty in reflect_field_types(input)? {
-		collect_bound_targets(&ty, &type_params, &mut targets);
-	}
-	if targets.is_empty() {
-		return Ok(generics);
-	}
-	let crate_path = &options.crate_path;
-	let mut seen = existing_where_keys(&generics);
-	let predicates = &mut generics.make_where_clause().predicates;
-	for target in &targets {
-		let predicate: syn::WherePredicate = syn::parse_quote! {
-			#target: #crate_path::BinSerialize<DeserTarget = #target>
-		};
-		push_unique_predicate(predicates, &mut seen, predicate);
-	}
-	Ok(generics)
+	let fields = if options.custom_bounds.is_some() {
+		Vec::new()
+	} else {
+		reflect_field_types(input)?
+	};
+	Ok(apply_bounds(
+		input.generics.clone(),
+		&options.crate_path,
+		&options.custom_bounds,
+		&fields,
+		&[],
+		false,
+		false,
+	))
 }
 
 pub(crate) fn add_version_bounds(

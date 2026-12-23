@@ -151,46 +151,26 @@ fn expand_struct_reflect(
 	crate_path: &Path,
 ) -> syn::Result<ReflectArms> {
 	let mut arms = ReflectArms::new();
-	match fields {
-		Fields::Named(fields) => {
-			for field in &fields.named {
-				if field_skip_reflect(field)? {
-					continue;
-				}
-				let field_index = arms.field_name.len();
-				let name = field.ident.as_ref().expect("named field");
-				let name_text = strip_raw_ident(name);
-				let ty = &field.ty;
-				arms.push_struct_field(
-					crate_path,
-					field_index,
-					quote! { #name_text },
-					quote! { ::std::stringify!(#ty) },
-					quote! { self.#name },
-					ty,
-				);
-			}
+	for (raw_idx, field) in fields.iter().enumerate() {
+		if field_skip_reflect(field)? {
+			continue;
 		}
-		Fields::Unnamed(fields) => {
-			for (tuple_field_index, field) in fields.unnamed.iter().enumerate() {
-				if field_skip_reflect(field)? {
-					continue;
-				}
-				let field_index = arms.field_name.len();
-				let tuple_index = syn::Index::from(tuple_field_index);
-				let name_text = tuple_field_index.to_string();
-				let ty = &field.ty;
-				arms.push_struct_field(
-					crate_path,
-					field_index,
-					quote! { #name_text },
-					quote! { ::std::stringify!(#ty) },
-					quote! { self.#tuple_index },
-					ty,
-				);
-			}
-		}
-		Fields::Unit => {}
+		let field_index = arms.field_name.len();
+		let ty = &field.ty;
+		let (name_text, access) = if let Some(name) = &field.ident {
+			(strip_raw_ident(name), quote! { self.#name })
+		} else {
+			let tuple_index = syn::Index::from(raw_idx);
+			(raw_idx.to_string(), quote! { self.#tuple_index })
+		};
+		arms.push_struct_field(
+			crate_path,
+			field_index,
+			quote! { #name_text },
+			quote! { ::std::stringify!(#ty) },
+			access,
+			ty,
+		);
 	}
 	Ok(arms)
 }
@@ -222,124 +202,63 @@ fn expand_enum_reflect(
 			))
 		});
 
-		match &variant.fields {
+		let bindings: Vec<_> = (0..variant.fields.len())
+			.map(|i| format_ident!("__bin_field_{i}"))
+			.collect();
+		let field_types: Vec<_> = variant.fields.iter().map(|f| &f.ty).collect();
+		let (wild_pat, bound_pat) = match &variant.fields {
 			Fields::Named(fields) => {
-				let field_idents = fields
+				let idents: Vec<_> = fields
 					.named
 					.iter()
-					.map(|field| field.ident.as_ref().expect("named field"))
-					.collect::<Vec<_>>();
-				let bindings = (0..fields.named.len())
-					.map(|field_index| format_ident!("__bin_field_{field_index}"))
-					.collect::<Vec<_>>();
-				let field_types = fields
-					.named
-					.iter()
-					.map(|field| &field.ty)
-					.collect::<Vec<_>>();
+					.map(|f| f.ident.as_ref().expect("named field"))
+					.collect();
+				(
+					quote! { #ident::#variant_ident { .. } },
+					quote! { #ident::#variant_ident { #(#idents: #bindings),* } },
+				)
+			}
+			Fields::Unnamed(_) => (
+				quote! { #ident::#variant_ident(..) },
+				quote! { #ident::#variant_ident(#(#bindings),*) },
+			),
+			Fields::Unit => (
+				quote! { #ident::#variant_ident },
+				quote! { #ident::#variant_ident },
+			),
+		};
 
-				active_variant_arms.push(quote! {
-					#ident::#variant_ident { .. } => ::std::option::Option::Some(#index)
-				});
-				arms.get.push(quote! {
-					#index => match self {
-						#ident::#variant_ident { #(#field_idents: #bindings),* } => {
-							#(#crate_path::BinSerialize::serialize(#bindings, buffer);)*
-							::std::result::Result::Ok(())
-						}
-						_ => ::std::result::Result::Err(
-							#crate_path::BinReflectError::InactiveVariant { index: #index },
-						),
-					}
-				});
-				arms.set.push(quote! {
-					#index => {
-						let mut __bin_reader = #crate_path::BinReader::new(data);
-						#(
-							let #bindings = <#field_types as #crate_path::BinSerialize>::deserialize(&mut __bin_reader)?;
-						)*
-						if !__bin_reader.is_empty() {
-							return ::std::result::Result::Err(
-								#crate_path::BinReflectError::Deserialize(
-									#crate_path::BinError::TrailingBytes(__bin_reader.remaining()),
-								),
-							);
-						}
-						*self = #ident::#variant_ident { #(#field_idents: #bindings),* };
-						::std::result::Result::Ok(())
-					}
-				});
+		active_variant_arms.push(quote! {
+			#wild_pat => ::std::option::Option::Some(#index)
+		});
+		arms.get.push(quote! {
+			#index => match self {
+				#bound_pat => {
+					#(#crate_path::BinSerialize::serialize(#bindings, buffer);)*
+					::std::result::Result::Ok(())
+				}
+				_ => ::std::result::Result::Err(
+					#crate_path::BinReflectError::InactiveVariant { index: #index },
+				),
 			}
-			Fields::Unnamed(fields) => {
-				let bindings = (0..fields.unnamed.len())
-					.map(|field_index| format_ident!("__bin_field_{field_index}"))
-					.collect::<Vec<_>>();
-				let field_types = fields
-					.unnamed
-					.iter()
-					.map(|field| &field.ty)
-					.collect::<Vec<_>>();
-
-				active_variant_arms.push(quote! {
-					#ident::#variant_ident(..) => ::std::option::Option::Some(#index)
-				});
-				arms.get.push(quote! {
-					#index => match self {
-						#ident::#variant_ident(#(#bindings),*) => {
-							#(#crate_path::BinSerialize::serialize(#bindings, buffer);)*
-							::std::result::Result::Ok(())
-						}
-						_ => ::std::result::Result::Err(
-							#crate_path::BinReflectError::InactiveVariant { index: #index },
+		});
+		arms.set.push(quote! {
+			#index => {
+				let mut __bin_reader = #crate_path::BinReader::new(data);
+				#(
+					let #bindings = <#field_types as #crate_path::BinSerialize>::deserialize(&mut __bin_reader)?;
+				)*
+				if !__bin_reader.is_empty() {
+					return ::std::result::Result::Err(
+						#crate_path::BinReflectError::Deserialize(
+							#crate_path::BinError::TrailingBytes(__bin_reader.remaining()),
 						),
-					}
-				});
-				arms.set.push(quote! {
-					#index => {
-						let mut __bin_reader = #crate_path::BinReader::new(data);
-						#(
-							let #bindings = <#field_types as #crate_path::BinSerialize>::deserialize(&mut __bin_reader)?;
-						)*
-						if !__bin_reader.is_empty() {
-							return ::std::result::Result::Err(
-								#crate_path::BinReflectError::Deserialize(
-									#crate_path::BinError::TrailingBytes(__bin_reader.remaining()),
-								),
-							);
-						}
-						*self = #ident::#variant_ident(#(#bindings),*);
-						::std::result::Result::Ok(())
-					}
-				});
+					);
+				}
+				*self = #bound_pat;
+				::std::result::Result::Ok(())
 			}
-			Fields::Unit => {
-				active_variant_arms.push(quote! {
-					#ident::#variant_ident => ::std::option::Option::Some(#index)
-				});
-				arms.get.push(quote! {
-					#index => match self {
-						#ident::#variant_ident => ::std::result::Result::Ok(()),
-						_ => ::std::result::Result::Err(
-							#crate_path::BinReflectError::InactiveVariant { index: #index },
-						),
-					}
-				});
-				arms.set.push(quote! {
-					#index => {
-						if data.is_empty() {
-							*self = #ident::#variant_ident;
-							::std::result::Result::Ok(())
-						} else {
-							::std::result::Result::Err(
-								#crate_path::BinReflectError::Deserialize(
-									#crate_path::BinError::TrailingBytes(data.len()),
-								),
-							)
-						}
-					}
-				});
-			}
-		}
+		});
 	}
 
 	Ok((

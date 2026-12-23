@@ -1072,41 +1072,16 @@ pub fn read_enum_tags_and_tally<'a, const V: usize, const ALL_1BYTE: bool>(
 	type_name: &'static str,
 	map_tag: impl Fn(u32) -> Option<usize>,
 ) -> BinResult<(&'a [u8], [usize; V])> {
-	let start_rest = reader.rest();
-	let mut counts = [0usize; V];
-	if ALL_1BYTE {
-		let bytes = reader.read_exact(count)?;
-		for &b in bytes {
-			if b >= 0x40 {
-				return Err(diagnose_invalid_1byte_tag(
-					start_rest, count, type_name, map_tag,
-				));
-			}
-			let Some(idx) = map_tag(u32::from(b)) else {
-				return Err(BinError::InvalidEnumTag {
-					type_name,
-					tag: u32::from(b),
-				});
-			};
-			counts[idx] += 1;
-		}
-		return Ok((bytes, counts));
-	}
-	for _ in 0..count {
-		let tag = read_varint_u32(reader)?;
-		let Some(idx) = map_tag(tag) else {
-			return Err(BinError::InvalidEnumTag { type_name, tag });
-		};
-		counts[idx] += 1;
-	}
-	let consumed = start_rest.len() - reader.remaining();
-	Ok((&start_rest[..consumed], counts))
+	let (consumed, counts, _, _) =
+		scan_enum_tags_at::<V, ALL_1BYTE>(reader.rest(), 0, count, None, type_name, map_tag)?;
+	let bytes = reader.read_exact(consumed)?;
+	Ok((bytes, counts))
 }
 
 /// Scans `count` enum discriminant tags at `offset`, returning
 /// `(end_cursor, variant_counts, target_variant_idx, target_rank)`.
 #[doc(hidden)]
-#[inline]
+#[inline(always)]
 pub fn scan_enum_tags_at<const V: usize, const ALL_1BYTE: bool>(
 	bytes: &[u8],
 	offset: usize,
