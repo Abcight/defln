@@ -2,15 +2,15 @@
 
 This text aims to describe the reasoning behind certain decisions made throughout this repository, as well as the principles I expect prospective maintainers to apply when working with defln code. Be advised that the contents of this document may evolve, reflecting shifts in my perspective.
 
-# False Dichotomies and High Standards
+## False Dichotomies and High Standards
 
-People are taught from an early age that sacrifices have to be made. That you can be a great writer but neglect mathematics. That you can develop fantastic musical ability and skip out on PE. That it's fine for a nerd to be adept at informatics but socially awkward.
+People are taught from an early age that sacrifices have to be made. That you can be a great writer but neglect mathematics. That you can develop fantastic musical ability and skip out on PE. That it's fine for a nerd to be adept at computer science but socially awkward.
 
 Similar ideas bleed into the decision-making process of engineers daily. That we must sacrifice iteration speed for correctness, that robust code can't be simple, that there is always a choice to be made.
 
 In my experience at a certain tech giant, the company would look for engineers who are socially adept, have a strong grasp of informatics, and are willing to learn. Likewise, we'd be expected to perform well in both soft and hard skills. It's never "intention vs. effect": you need to showcase both good intentions and meaningful results (intersection!).
 
-This *"have your cake and eat it too"* mentality is the backbone of my personal projects and should be applied throughout this repository. I don't want complex code that's fast. I don't want simple code that's slow. I want simple code that's fast, robust, and handles edge cases properly. Similarly, I don't wish to work with people who are great engineers but socially inept. I reject the cultural compartmentalization of human ability, and I want to work with maintainers who are well versed in informatics, the arts, and mathematics, and who are great at articulating their thoughts... or, at the very least, are positive and optimistic about growing into that version of themselves over time.
+This *"have your cake and eat it too"* mentality is the backbone of my personal projects and should be applied throughout this repository. I don't want complex code that's fast. I don't want simple code that's slow. I want simple code that's fast, robust, and handles edge cases properly. Similarly, I don't wish to work with people who are great engineers but socially inept. I reject the cultural compartmentalization of human ability, and I want to work with maintainers who are well versed in computer science, the arts, and mathematics, and who are great at articulating their thoughts... or, at the very least, are positive and optimistic about growing into that version of themselves over time.
 
 Keep this in mind, as you will see this logic permeate this repository and your interactions with me, should there be any.
 
@@ -28,27 +28,31 @@ A simplfied breakdown of the styles is as such
 | **Typical trade-off** | Boilerplate or sharp edges in user code | Heavier internals, slower adoption, harder evolution |
 | **Classic examples** | Unix, C, TCP/IP, x86 | Lisp machines, Multics, formal/heavyweight stacks |
 
-To me, this split is another false dichotomy, and I propose an "eat your cake and have it too" approach, or shortly, "Defln Style":
+To me, this split is another false dichotomy. More importantly, I deliberately refuse the vocabulary of "trade-offs." I use the word *tension* instead. The moment you label something a trade-off, you give yourself permission to stop looking for the design that dissolves it. Treating apparent trade-offs as *unsolved problems* is how you push ambitious ideas forward.
 
-| Dimension | Defln Style ("Eat your cake and have it too") |
+So I propose a "have your cake and eat it too" approach, or simply, **Defln Style**:
+
+| Dimension | Defln Style ("Have your cake and eat it too") |
 | :--- | :--- |
 | **Core priority** | The simplest *correct* implementation; quickly ship simple internals, clean interfaces, with semantics designed upfront while still allowing evolution |
 | **Correctness & consistency** | Strict correctness and consistency are non-negotiable |
 | **Completeness** | Covers all foreseeable cases cleanly, with no boilerplate or sharp edges leaked into user code |
-| **Typical trade-off** | Higher upfront thought and relentless refactoring; compromises are shipped only when reconciliation isn't yet found, and are never treated as settled |
+| **Demands** | Higher upfront thought and relentless refactoring; compromises are shipped only when reconciliation isn't yet found, and are never treated as settled |
 | **Classic examples** | Your future work under this repository |
 
-Why? It's not the early 2000s anymore, and I fully believe that the Software Engineering space has matured enough to support this exact philosophy. As the tooling gets better, so does our code, and as the combined knowledge and experience of the developers grows, so does our ability to produce better systems.
+Why? It's not the 90's anymore, and I fully believe that the Software Engineering space has matured enough to support this exact philosophy. As the tooling gets better, so does our code, and as the combined knowledge and experience of the developers grows, so does our ability to produce better systems.
 
 I believe these rules are more than reasonable by today's standards, and I expect them to be upheld.
 
 ## Nothing Is Ever Finished: Eventual Compliance
 
+Refusing to accept trade-offs sounds like a recipe for never shipping, unless you pair it with the right model of progress.
+
 In systems design, we sometimes speak of systems that are "eventually consistent." This usually means that, in the absence of further updates, a system will eventually converge on a consistent state. For example, a backend service backed by a replicated database may show different results to different users at a given moment due to routing, but once replication catches up, the results should be consistent for everyone.
 
 Similarly, I think the rules pertaining to this repository should follow the same principle. I don't think it's possible to ever achieve a "right" state of the code. Rather, a "right" state can be thought of as a limit that we approach ever more closely without necessarily reaching it. I don't expect you to get things right immediately, but I want this repository *converging* on that state, endlessly.
 
-This flexibility is what allows the high standard described in the previous section thrive, instead of suffocating your progress.
+This flexibility is what allows the high standard described in the previous section to thrive, instead of suffocating progress.
 
 > [!IMPORTANT]
 > **Hard rule:** While it may be fine for a given branch, including master, to be left in a dirty "working on convergence" state, any *release* commit/tag must be clean, meaning, as close to "right" as feasible. Concretely, the *release* version must not deliberately surface any apparent "convergence debt" to the user. It is fine to make a mistake and fix it later, but it is *never* fine to plan deficiencies.
@@ -112,7 +116,7 @@ fn sum(n: &Option<Box<Node>>) -> i64 {
 struct Node { val: i32, left: Option<Box<Node>>, right: Option<Box<Node>> }
 ```
 
-On the same device, this takes about **5.06 seconds**. Both snippets are idiomatic and implement the same algorithm.
+On the same device, in release mode, this takes about **5.06 seconds**. Both snippets are idiomatic and implement the same algorithm.
 
 Why is Rust slower here? Because this particular workload happens to lend itself exceptionally well to generational garbage collection. Indeed, let's take advantage of our knowledge of the lifetimes of these objects and switch to, say, bump allocation:
 
