@@ -24,9 +24,9 @@ use syn::{DeriveInput, parse_macro_input};
 /// - **`#[bin_serialize(fixed)]` structs**: every active field must have a fixed
 ///   width; fields serialize strictly in declaration order and `Vec<Self>` uses
 ///   `FixedSequenceAlgorithm`.
-/// - **Enums**: serialize a 4-byte little-endian `u32` tag (starting at `0` and
-///   honoring explicit `u32` discriminants) followed by variant fields in
-///   declaration order.
+/// - **Enums**: serialize a canonical QUIC varint discriminant tag (`1` byte
+///   for tags `0..=63`, starting at `0` and honoring explicit `u32`
+///   discriminants) followed by variant fields in declaration order.
 ///
 /// # Attributes
 ///
@@ -105,13 +105,12 @@ pub fn derive_bin_format(input: TokenStream) -> TokenStream {
 ///
 /// # Batch / Sequence Versioning
 ///
-/// Because `Vec<Enum>` uses a dense variant-index column whose tag width
-/// depends on the enum's total variant count (0 bytes for 1 variant, bit-packed
-/// for 2 variants, `u8` for `3..=256`, etc.), adding variants to a versioned
-/// enum changes the wire layout of `Vec<VersionedEnum>`. For persistent
-/// sequences, wrap the **entire batch** in a single versioned enum (e.g.
-/// `enum Batch { V1(Vec<RowV1>), V2(Vec<RowV2>) }`) rather than storing
-/// `Vec<VersionedRow>`.
+/// Both single values and `Vec<Enum>` encode each variant's discriminant tag as
+/// a canonical QUIC varint (`1` byte for tags `0..=63`), so appending new
+/// variants preserves wire compatibility for both standalone enums and
+/// `Vec<VersionedEnum>`. Wrapping an entire batch in a versioned enum
+/// (e.g. `enum Batch { V1(Vec<RowV1>), V2(Vec<RowV2>) }`) is also supported
+/// when a schema change affects batch-level framing.
 #[proc_macro_derive(BinVersioned, attributes(bin_versioned))]
 pub fn derive_bin_versioned(input: TokenStream) -> TokenStream {
 	let input = parse_macro_input!(input as DeriveInput);

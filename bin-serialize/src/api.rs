@@ -267,86 +267,7 @@ pub(crate) fn serialized_len_of_sequence<T: BinSerialize>(
 }
 
 pub(crate) mod sealed {
-	use super::*;
-
 	pub trait Sealed {}
-
-	pub trait SequenceInternalExt<T: BinSerialize>:
-		Sealed + SequenceColumnExt<T>
-	{
-		type ArraySequenceAlgorithm<const N: usize>: BinarySequenceAlgorithm<[T; N]>
-		where
-			T: Sized;
-
-		fn serialize_refs(values: &[&T], buffer: &mut Vec<u8>) {
-			Self::serialize_column(values.iter().copied(), values.len(), buffer);
-		}
-
-		fn serialize_flattened_slices<'a, I>(
-			slices: I,
-			total_elems: usize,
-			buffer: &mut Vec<u8>,
-		) where
-			T: 'a,
-			I: Iterator<Item = &'a [T]> + Clone,
-		{
-			if total_elems == 0 {
-				return;
-			}
-			let mut refs = Vec::with_capacity(total_elems);
-			for slice in slices {
-				refs.extend(slice.iter());
-			}
-			Self::serialize_refs(&refs, buffer);
-		}
-
-		fn column_serialized_len_refs(values: &[&T]) -> usize {
-			Self::column_serialized_len(values.iter().copied(), values.len())
-		}
-
-		fn column_serialized_len_flattened_slices<'a, I>(
-			slices: I,
-			total_elems: usize,
-		) -> usize
-		where
-			T: 'a,
-			I: Iterator<Item = &'a [T]> + Clone,
-		{
-			if total_elems == 0 {
-				return 0;
-			}
-			let mut refs = Vec::with_capacity(total_elems);
-			for slice in slices {
-				refs.extend(slice.iter());
-			}
-			Self::column_serialized_len_refs(&refs)
-		}
-
-		fn deserialize_flattened_slices(
-			reader: &mut BinReader<'_>,
-			lengths_bytes: &[u8],
-			count: usize,
-			total_elems: usize,
-		) -> BinResult<Vec<Vec<T::DeserTarget>>> {
-			let flat = Self::deserialize_column(reader, total_elems)?;
-			split_flat_vec(flat, lengths_bytes, count)
-		}
-
-		fn deserialize_flattened_slices_par(
-			reader: &mut BinReader<'_>,
-			lengths_bytes: &[u8],
-			count: usize,
-			total_elems: usize,
-		) -> BinResult<Vec<Vec<T::DeserTarget>>> {
-			let flat = Self::deserialize_column_par(reader, total_elems)?;
-			split_flat_vec(flat, lengths_bytes, count)
-		}
-
-		#[inline]
-		fn direct_write_slice(_writer: &mut SliceWriter<'_>, _values: &[T]) {
-			unreachable!("direct_write_slice called on non-fixed-slice algorithm")
-		}
-	}
 }
 
 /// Validated wire-slice cursor decoding one column element at a time.
@@ -417,6 +338,9 @@ pub trait SequenceColumnExt<T: BinSerialize>: sealed::Sealed {
 	type Cursor<'a>: ColumnCursor<Item = T::DeserTarget>;
 	type ParCursor<'a>: ParColumnCursor<Cursor = Self::Cursor<'a>>;
 	type Direct: DirectEncode<T>;
+	type ArraySequenceAlgorithm<const N: usize>: BinarySequenceAlgorithm<[T; N]>
+	where
+		T: Sized;
 	const IS_ZERO_WIRE_WIDTH: bool = false;
 
 	fn open_cursor<'a>(
@@ -456,6 +380,24 @@ pub trait SequenceColumnExt<T: BinSerialize>: sealed::Sealed {
 		}
 	}
 
+	fn serialize_flattened_slices<'a, I>(
+		slices: I,
+		total_elems: usize,
+		buffer: &mut Vec<u8>,
+	) where
+		T: 'a,
+		I: Iterator<Item = &'a [T]> + Clone,
+	{
+		if total_elems == 0 {
+			return;
+		}
+		Self::serialize_column(
+			slices.flat_map(|slice| slice.iter()),
+			total_elems,
+			buffer,
+		);
+	}
+
 	fn column_serialized_len<'a, I>(values: I, _count: usize) -> usize
 	where
 		T: 'a,
@@ -466,6 +408,23 @@ pub trait SequenceColumnExt<T: BinSerialize>: sealed::Sealed {
 			total += value.serialized_len();
 		}
 		total
+	}
+
+	fn column_serialized_len_flattened_slices<'a, I>(
+		slices: I,
+		total_elems: usize,
+	) -> usize
+	where
+		T: 'a,
+		I: Iterator<Item = &'a [T]> + Clone,
+	{
+		if total_elems == 0 {
+			return 0;
+		}
+		Self::column_serialized_len(
+			slices.flat_map(|slice| slice.iter()),
+			total_elems,
+		)
 	}
 
 	fn column_serialized_len_at(
@@ -490,6 +449,26 @@ pub trait SequenceColumnExt<T: BinSerialize>: sealed::Sealed {
 		Self::deserialize_column(reader, count)
 	}
 
+	fn deserialize_flattened_slices(
+		reader: &mut BinReader<'_>,
+		lengths_bytes: &[u8],
+		count: usize,
+		total_elems: usize,
+	) -> BinResult<Vec<Vec<T::DeserTarget>>> {
+		let flat = Self::deserialize_column(reader, total_elems)?;
+		split_flat_vec(flat, lengths_bytes, count)
+	}
+
+	fn deserialize_flattened_slices_par(
+		reader: &mut BinReader<'_>,
+		lengths_bytes: &[u8],
+		count: usize,
+		total_elems: usize,
+	) -> BinResult<Vec<Vec<T::DeserTarget>>> {
+		let flat = Self::deserialize_column_par(reader, total_elems)?;
+		split_flat_vec(flat, lengths_bytes, count)
+	}
+
 	fn deserialize_column_element(
 		bytes: &[u8],
 		offset: usize,
@@ -497,6 +476,24 @@ pub trait SequenceColumnExt<T: BinSerialize>: sealed::Sealed {
 		index: usize,
 	) -> BinResult<T::DeserTarget> {
 		deserialize_column_element_scanning::<T>(bytes, offset, count, index)
+	}
+
+	/// Projects element `index` and returns the column's total byte length in a
+	/// single pass where supported.
+	fn deserialize_column_element_with_len(
+		bytes: &[u8],
+		offset: usize,
+		count: usize,
+		index: usize,
+	) -> BinResult<(T::DeserTarget, usize)> {
+		let elem = Self::deserialize_column_element(bytes, offset, count, index)?;
+		let len = Self::column_serialized_len_at(bytes, offset, count)?;
+		Ok((elem, len))
+	}
+
+	#[inline]
+	fn direct_write_slice(_writer: &mut SliceWriter<'_>, _values: &[T]) {
+		unreachable!("direct_write_slice called on non-fixed-slice algorithm")
 	}
 
 	fn deserialize_column_range(
@@ -538,6 +535,7 @@ pub trait SequenceColumnExt<T: BinSerialize>: sealed::Sealed {
 		let mut out = Vec::with_capacity(len);
 		for _ in 0..len {
 			let item = cursor.next_item()?;
+			// Safe-Rust hint: proves `out.len() < out.capacity()` so LLVM elides `Vec::grow_one`.
 			if out.len() == out.capacity() {
 				return Err(BinError::LengthOverflow(len as u64));
 			}
@@ -570,9 +568,7 @@ pub trait SequenceColumnExt<T: BinSerialize>: sealed::Sealed {
 
 /// Selects how a `Vec<T>` or `[T]` is encoded and decoded.
 #[allow(private_bounds)]
-pub trait BinarySequenceAlgorithm<T: BinSerialize>:
-	sealed::SequenceInternalExt<T>
-{
+pub trait BinarySequenceAlgorithm<T: BinSerialize>: SequenceColumnExt<T> {
 	#[inline]
 	fn serialize(values: &[T], buffer: &mut Vec<u8>) {
 		write_len(buffer, values.len());

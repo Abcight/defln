@@ -238,7 +238,7 @@ mod par_best_case {
 
 	#[divan::bench]
 	fn bincode_fixed(bencher: Bencher) {
-		let bytes = bincode::encode_to_vec(&par_heavy_bundle(), BINCODE_FIXED)
+		let bytes = bincode::encode_to_vec(par_heavy_bundle(), BINCODE_FIXED)
 			.expect("encode");
 		bencher
 			.counter(BytesCount::of_slice(&bytes))
@@ -729,7 +729,7 @@ mod macro_json_ast {
 	#[divan::bench]
 	fn decode_bincode_fixed(bencher: Bencher) {
 		let bytes =
-			bincode::encode_to_vec(&json_ast(4, 4), BINCODE_FIXED).expect("encode");
+			bincode::encode_to_vec(json_ast(4, 4), BINCODE_FIXED).expect("encode");
 		bencher.bench_local(|| {
 			bincode::decode_from_slice::<JsonValue, _>(
 				black_box(&bytes),

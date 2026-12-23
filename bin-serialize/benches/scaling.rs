@@ -156,7 +156,7 @@ mod single_small_packet {
 	#[divan::bench]
 	fn decode_bincode_fixed(bencher: Bencher) {
 		let bytes =
-			bincode::encode_to_vec(&small_packet(), BINCODE_FIXED).expect("encode");
+			bincode::encode_to_vec(small_packet(), BINCODE_FIXED).expect("encode");
 		bencher.bench_local(|| {
 			bincode::decode_from_slice::<SmallPacket, _>(
 				black_box(&bytes),
@@ -497,7 +497,7 @@ mod prealloc_cap {
 
 	#[divan::bench(args = SIZES)]
 	fn decode_bincode_fixed(bencher: Bencher, count: usize) {
-		let bytes = bincode::encode_to_vec(&sparse_records(count), BINCODE_FIXED)
+		let bytes = bincode::encode_to_vec(sparse_records(count), BINCODE_FIXED)
 			.expect("encode");
 		bencher.counter(ItemsCount::new(count)).bench_local(|| {
 			bincode::decode_from_slice::<Vec<SparseRecord>, _>(

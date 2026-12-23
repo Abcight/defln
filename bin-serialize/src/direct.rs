@@ -129,6 +129,9 @@ impl<'a> SliceWriter<'a> {
 		}
 	}
 
+	/// Copies short slices (`<= 63` bytes) using fixed-width overlapping chunk
+	/// loads/stores to avoid variable-length `memcpy` call overhead on hot
+	/// short-string columns.
 	#[inline(always)]
 	pub fn write_short_bytes(&mut self, src: &[u8]) {
 		let len = src.len();

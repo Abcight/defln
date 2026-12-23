@@ -1150,11 +1150,11 @@ pub fn wide_struct_at(index: u64) -> WideStruct {
 		f1: 202 + index,
 		f2: 303 + index as u32,
 		f3: 404 + index as u32,
-		f4: 3.141_592_65 + index as f64,
-		f5: 2.718_28 + index as f32,
+		f4: std::f64::consts::PI + index as f64,
+		f5: std::f32::consts::E + index as f32,
 		f6: (606 + index) as u16,
 		f7: (7 + index) as u8,
-		f8: index % 2 == 0,
+		f8: index.is_multiple_of(2),
 		f9: [true, false, true, true, false, false, true, false],
 		s0: format!("service-gateway-eu-central-{}", index % 8),
 		s1: format!("request-id-{index:08}-4d3e-11ef-8a9b"),
@@ -1166,8 +1166,10 @@ pub fn wide_struct_at(index: u64) -> WideStruct {
 		v2: (0..128)
 			.map(|v| ((v + index as usize) & 0xff) as u8)
 			.collect(),
-		opt0: (index % 2 == 0).then_some(9_001 + index),
-		opt1: (index % 4 == 0).then(|| format!("optional-annotation-{index}")),
+		opt0: index.is_multiple_of(2).then_some(9_001 + index),
+		opt1: index
+			.is_multiple_of(4)
+			.then(|| format!("optional-annotation-{index}")),
 		tail_a: format!("tail-alpha-marker-{index}"),
 		tail_b: format!("tail-beta-marker-{index}"),
 	}
@@ -1426,7 +1428,7 @@ pub fn json_ast(depth: usize, breadth: usize) -> JsonValue {
 				_ => JsonValue::Str(rng.next_ascii_string(12)),
 			};
 		}
-		if depth % 2 == 0 {
+		if depth.is_multiple_of(2) {
 			let mut map = BTreeMap::new();
 			for i in 0..breadth {
 				map.insert(format!("k{depth}_{i}"), build(depth - 1, breadth, rng));

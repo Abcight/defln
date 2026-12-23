@@ -15,9 +15,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::algorithms::{
-	ColumnarOptionAlgorithm, ColumnarResultAlgorithm, ColumnarSequenceAlgorithm,
-	ColumnarVecAlgorithm, FixedSequenceAlgorithm, PackedBoolArrayAlgorithm,
-	PackedBoolSequenceAlgorithm, PrimitiveSequenceAlgorithm,
+	ByteSequenceAlgorithm, ColumnarOptionAlgorithm, ColumnarResultAlgorithm,
+	ColumnarSequenceAlgorithm, ColumnarVecAlgorithm, FixedSequenceAlgorithm,
+	PackedBoolArrayAlgorithm, PackedBoolSequenceAlgorithm,
 	ScanningSequenceAlgorithm, StandardArrayAlgorithm, StringCollectionAlgorithm,
 	decode_owned_utf8, validate_utf8,
 };
@@ -26,7 +26,7 @@ use crate::api::{
 	ColumnarSequence, F32_SIZE, F64_SIZE, FixedWidth, I8_SIZE, I16_SIZE, I32_SIZE,
 	I64_SIZE, I128_SIZE, ParColumnCursor, SequenceColumnExt, U8_SIZE, U16_SIZE,
 	U32_SIZE, U64_SIZE, U128_SIZE, advance_by_value, ensure_progress,
-	sealed::SequenceInternalExt, serialized_len_of_sequence,
+	serialized_len_of_sequence,
 };
 use crate::direct::{DirectEncode, Finish, append_reserved_vec};
 use crate::error::{BinError, BinResult};
@@ -102,12 +102,12 @@ impl_zero_width!(
 );
 
 macro_rules! impl_fixed_number {
-	($($ty:ty => $size:ident),* $(,)?) => {
+	($($ty:ty => ($size:ident, $seq:ident)),* $(,)?) => {
 		$(
 			impl BinSerialize for $ty {
 				type DeserTarget = Self;
 				type ArrayAlgorithm<const N: usize> = StandardArrayAlgorithm;
-				type SequenceAlgorithm = PrimitiveSequenceAlgorithm;
+				type SequenceAlgorithm = $seq;
 				const WIRE_WIDTH: WireWidth = WireWidth::fixed($size);
 
 				#[inline]
@@ -135,14 +135,14 @@ macro_rules! impl_fixed_number {
 			impl FixedWidth for $ty {
 				const WIDTH: usize = $size;
 
-				#[inline]
+				#[inline(always)]
 				fn encode_region(&self, destination: &mut [u8]) -> BinResult<()> {
 					ensure_region_len(destination, $size)?;
 					destination.copy_from_slice(&self.to_le_bytes());
 					Ok(())
 				}
 
-				#[inline]
+				#[inline(always)]
 				fn decode_region(bytes: &[u8]) -> BinResult<$ty> {
 					let array: [u8; $size] = bytes.try_into().map_err(|_| {
 						BinError::InvalidRegionLength {
@@ -158,18 +158,18 @@ macro_rules! impl_fixed_number {
 }
 
 impl_fixed_number!(
-	u8 => U8_SIZE,
-	u16 => U16_SIZE,
-	u32 => U32_SIZE,
-	u64 => U64_SIZE,
-	u128 => U128_SIZE,
-	i8 => I8_SIZE,
-	i16 => I16_SIZE,
-	i32 => I32_SIZE,
-	i64 => I64_SIZE,
-	i128 => I128_SIZE,
-	f32 => F32_SIZE,
-	f64 => F64_SIZE,
+	u8 => (U8_SIZE, ByteSequenceAlgorithm),
+	u16 => (U16_SIZE, FixedSequenceAlgorithm),
+	u32 => (U32_SIZE, FixedSequenceAlgorithm),
+	u64 => (U64_SIZE, FixedSequenceAlgorithm),
+	u128 => (U128_SIZE, FixedSequenceAlgorithm),
+	i8 => (I8_SIZE, FixedSequenceAlgorithm),
+	i16 => (I16_SIZE, FixedSequenceAlgorithm),
+	i32 => (I32_SIZE, FixedSequenceAlgorithm),
+	i64 => (I64_SIZE, FixedSequenceAlgorithm),
+	i128 => (I128_SIZE, FixedSequenceAlgorithm),
+	f32 => (F32_SIZE, FixedSequenceAlgorithm),
+	f64 => (F64_SIZE, FixedSequenceAlgorithm),
 );
 
 macro_rules! impl_pointer_int {
@@ -552,7 +552,7 @@ where
 	type DeserTarget = [T::DeserTarget; N];
 	type ArrayAlgorithm<const M: usize> = StandardArrayAlgorithm;
 	type SequenceAlgorithm =
-		<T::SequenceAlgorithm as SequenceInternalExt<T>>::ArraySequenceAlgorithm<N>;
+		<T::SequenceAlgorithm as SequenceColumnExt<T>>::ArraySequenceAlgorithm<N>;
 	const WIRE_WIDTH: WireWidth =
 		<T::ArrayAlgorithm<N> as BinaryArrayAlgorithm<T, N>>::WIRE_WIDTH;
 
@@ -1986,11 +1986,8 @@ macro_rules! impl_tuple {
 			) -> BinResult<Self::DeserTarget> {
 				let mut cursor = offset;
 				$(
-					let $name = <$name::SequenceAlgorithm as SequenceColumnExt<$name>>::deserialize_column_element(
+					let ($name, len) = <$name::SequenceAlgorithm as SequenceColumnExt<$name>>::deserialize_column_element_with_len(
 						bytes, cursor, count, index,
-					)?;
-					let len = <$name::SequenceAlgorithm as SequenceColumnExt<$name>>::column_serialized_len_at(
-						bytes, cursor, count,
 					)?;
 					cursor = cursor
 						.checked_add(len)
@@ -2113,6 +2110,7 @@ macro_rules! impl_tuple {
 				let mut out = Vec::with_capacity(range.len());
 				for _ in range {
 					let item = ($($name.next_item()?,)+);
+					// Safe-Rust hint: proves `out.len() < out.capacity()` so LLVM elides `Vec::grow_one`.
 					if out.len() == out.capacity() {
 						return Err(BinError::LengthOverflow(count as u64));
 					}

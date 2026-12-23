@@ -1,9 +1,8 @@
 use bin_serialize::{
 	BinError, BinReader, BinReflect, BinReflectError, BinResult, BinSerialize,
 	BinarySequenceAlgorithm, ByteSequenceAlgorithm, FixedSequenceAlgorithm,
-	FixedWidth, ScanningSequenceAlgorithm, StringCollectionAlgorithm, WireWidth,
-	deserialize_vec_element, from_bytes, from_bytes_par, from_bytes_prefix,
-	to_bytes,
+	FixedWidth, ScanningSequenceAlgorithm, WireWidth, deserialize_vec_element,
+	from_bytes, from_bytes_par, from_bytes_prefix, to_bytes,
 };
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, LinkedList, VecDeque};
@@ -976,9 +975,7 @@ fn deserialize_vec_element_across_all_sequence_algorithms() {
 	let str_vec = vec![String::from("zero"), String::from("one")];
 	let str_bytes = str_vec.to_bytes();
 	assert_eq!(
-		<StringCollectionAlgorithm as BinarySequenceAlgorithm<String>>::deserialize_element(
-			&str_bytes, 0, 1
-		),
+		deserialize_vec_element::<String>(&str_bytes, 1),
 		Ok(String::from("one"))
 	);
 }
@@ -2504,7 +2501,8 @@ fn tiled_direct_scatter_encode_tile_boundaries_and_nested_refs() {
 		assert_roundtrip_with_len(&opt_rows);
 
 		// Exercise tiled direct tuple encode across tile boundaries.
-		let tuples: Vec<(u64, bool, String, Option<String>, Vec<u16>)> = rows
+		type TiledTuple = (u64, bool, String, Option<String>, Vec<u16>);
+		let tuples: Vec<TiledTuple> = rows
 			.into_iter()
 			.map(|r| (r.id, r.flag, r.text, r.opt_text, r.nums))
 			.collect();
@@ -2752,8 +2750,8 @@ fn flattened_columnar_nested_vecs_round_trip_and_drop_safety() {
 					seq += 1;
 					DirectRow {
 						id: i,
-						flag: (i % 3) == 0,
-						opt: (i % 4 == 0).then_some(i as u16),
+						flag: i.is_multiple_of(3),
+						opt: i.is_multiple_of(4).then_some(i as u16),
 						label: format!("row-{i}"),
 					}
 				})

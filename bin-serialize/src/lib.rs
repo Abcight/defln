@@ -73,11 +73,8 @@ mod impls;
 mod reader;
 
 pub use algorithms::{
-	ByteSequenceAlgorithm, ColumnarOptionAlgorithm, ColumnarResultAlgorithm,
-	ColumnarSequenceAlgorithm, ColumnarVecAlgorithm, FixedSequenceAlgorithm,
-	PackedBoolArrayAlgorithm, PackedBoolSequenceAlgorithm,
-	PrimitiveSequenceAlgorithm, ScanningSequenceAlgorithm, StandardArrayAlgorithm,
-	StringCollectionAlgorithm, UnitEnumSequenceAlgorithm,
+	ByteSequenceAlgorithm, FixedSequenceAlgorithm, ScanningSequenceAlgorithm,
+	StandardArrayAlgorithm,
 };
 #[cfg(feature = "parallel")]
 pub use api::{BinDeserializePromise, spawn_deserialize_range};
@@ -96,7 +93,12 @@ pub use reader::{BinReader, DEFAULT_MAX_DEPTH, DepthGuard, SafeCount};
 
 #[doc(hidden)]
 pub mod __private {
-	pub use crate::algorithms::{count_bitmap_ones, read_bit_at, write_bitmask_iter};
+	pub use crate::algorithms::{
+		ColumnarOptionAlgorithm, ColumnarResultAlgorithm, ColumnarSequenceAlgorithm,
+		ColumnarVecAlgorithm, PackedBoolArrayAlgorithm, PackedBoolSequenceAlgorithm,
+		StringCollectionAlgorithm, UnitEnumSequenceAlgorithm, count_bitmap_ones,
+		read_bit_at, write_bitmask_iter,
+	};
 	pub use crate::api::{
 		ColumnCursor, ColumnarSequence, ParColumnCursor, SequenceColumnExt,
 		UnitEnumColumn, VecDequeCursor, assert_send, decode_column_cursor_par,
