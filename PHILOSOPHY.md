@@ -32,10 +32,10 @@ To me, this split is another false dichotomy, and I propose an "eat your cake an
 
 | Dimension | Defln Style ("Eat your cake and have it too") |
 | :--- | :--- |
-| **Core priority** | The simplest *correct* implementation; ship clean interfaces fast and iterate, get semantics right upfront, but allow their evolution |
+| **Core priority** | The simplest *correct* implementation; quickly ship simple internals, clean interfaces, with semantics designed upfront while still allowing evolution |
 | **Correctness & consistency** | Strict correctness and consistency are non-negotiable |
-| **Completeness** | Aims to cover all foreseeable cases cleanly |
-| **Typical trade-off** | No boilerplate and no sharp edges in user code, simple internals, fast adoption, evolution-focused mindset |
+| **Completeness** | Covers all foreseeable cases cleanly, with no boilerplate or sharp edges leaked into user code |
+| **Typical trade-off** | Higher upfront thought and relentless refactoring; compromises are shipped only when reconciliation isn't yet found, and are never treated as settled |
 | **Classic examples** | Your future work under this repository |
 
 Why? It's not the early 2000s anymore, and I fully believe that the Software Engineering space has matured enough to support this exact philosophy. As the tooling gets better, so does our code, and as the combined knowledge and experience of the developers grows, so does our ability to produce better systems.
