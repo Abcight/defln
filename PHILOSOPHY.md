@@ -1,6 +1,6 @@
 # Defln Monorepo Philosophy
 
-This text aims to describe the reasoning behind certain decisions made throughout this repository, as well as the principles I expect prospective maintainers to apply when working with defln code.
+This text aims to describe the reasoning behind certain decisions made throughout this repository, as well as the principles I expect prospective maintainers to apply when working with defln code. Be advised that the contents of this document may evolve, reflecting shifts in my perspective.
 
 # False Dichotomies and High Standards
 
