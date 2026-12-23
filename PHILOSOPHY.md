@@ -166,3 +166,15 @@ And yet, the better you understand these assumptions, the less constrained you a
 I suggest keeping this whole section in mind. If you ever catch yourself thinking, "Java would be a better fit for this workload...", please, hold on to that thought. Why is that? What is it about Java that makes it well suited? Could the same benefits be achieved in Rust, as in the Bumpalo example?
 
 These are important questions. Please don't dismiss them simply because the choice of programming language has already been made.
+
+## On Disagreement and Authority
+
+You most likely gathered by now that I have strong opinions about how software should be built. Similarly, I'm selective when it comes to my peers.
+
+I expect maintainers to exercise independent judgment, challenge decisions, and articulate disagreements. This extends to decisions I've made myself. I have no interest in surrounding myself with people who agree with me out of convenience.
+
+That said, this repository is an expression of a particular engineering philosophy, and I intend to preserve it. While I'm open to being convinced otherwise on virtually any technical matter, I reserve the final say on its direction.
+
+I expect disagreements to be approached in good faith. I also expect choices to be respected once made, though, the arrival of new evidence is always a good reason to revisit an old conclusion.
+
+You don't need to agree with every decision I've made to contribute here. You should, however, find yourself broadly aligned with what I'm trying to accomplish.
