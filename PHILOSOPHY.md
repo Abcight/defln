@@ -50,7 +50,8 @@ Similarly, I think the rules pertaining to this repository should follow the sam
 
 This flexibility is what allows the high standard described in the previous section thrive, instead of suffocating your progress.
 
-**Hard rule:** While it may be fine for a given branch, including master, to be left in a dirty "working on convergence" state, any *release* commit/tag must be clean, meaning, as close to "right" as feasible. Concretely, the *release* version must not deliberately surface any apparent "convergence debt" to the user. It is fine to make a mistake and fix it later, but it is *never* fine to plan deficiencies.
+> [!IMPORTANT]
+> **Hard rule:** While it may be fine for a given branch, including master, to be left in a dirty "working on convergence" state, any *release* commit/tag must be clean, meaning, as close to "right" as feasible. Concretely, the *release* version must not deliberately surface any apparent "convergence debt" to the user. It is fine to make a mistake and fix it later, but it is *never* fine to plan deficiencies.
 
 ## The Language Does Matter, So It Doesn't
 
@@ -155,7 +156,8 @@ A programming language is more than "just a tool." Every programming language co
 
 And yet, the better you understand these assumptions, the less constrained you are by them. In a sense, the more you understand why the language matters, the less the language matters.
 
-**Hard rule:** Rust is the primary language of this repository and should be used wherever possible. This uniformity simplifies architectural reasoning, code reuse, and allows any maintainer to confidently work on any crate they want to.
+> [!IMPORTANT]
+> **Hard rule:** Rust is the primary language of this repository and should be used wherever possible. This uniformity simplifies architectural reasoning, code reuse, and allows any maintainer to confidently work on any crate they want to.
 
 I suggest keeping this whole section in mind. If you ever catch yourself thinking, "Java would be a better fit for this workload...", please, hold on to that thought. Why is that? What is it about Java that makes it well suited? Could the same benefits be achieved in Rust, as in the Bumpalo example?
 
