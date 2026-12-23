@@ -45,8 +45,7 @@ pub(crate) fn expand_reordered_struct_columnar(
 	let mut writer_decls = Vec::new();
 	let mut fixed_writer_inits = Vec::new();
 	let mut var_writer_inits = Vec::new();
-	let mut all_tile_writes_slice = Vec::new();
-	let mut all_tile_writes_refs = Vec::new();
+	let mut all_tile_writes = Vec::new();
 	let mut all_writer_finishes = Vec::new();
 	let mut fixed_ser = Vec::new();
 	let mut var_ser = Vec::new();
@@ -174,17 +173,13 @@ pub(crate) fn expand_reordered_struct_columnar(
 		};
 		fixed_writer_inits.push(make_writer_init(fixed.clone()));
 		var_writer_inits.push(make_writer_init(quote! { !#fixed }));
-		all_tile_writes_slice.push(quote! {
+		all_tile_writes.push(quote! {
 			<#direct_ty as #crate_path::__private::DirectEncode<#ty>>::write_tile(
 				&mut #w_ident,
-				__bin_chunk.iter().map(|__bin_item| &#access_item),
-				__bin_tile_len,
-			);
-		});
-		all_tile_writes_refs.push(quote! {
-			<#direct_ty as #crate_path::__private::DirectEncode<#ty>>::write_tile(
-				&mut #w_ident,
-				__bin_chunk.iter().copied().map(|__bin_item| &#access_item),
+				__bin_chunk.iter().map(|__bin_raw| {
+					let __bin_item: &Self = ::std::borrow::Borrow::borrow(__bin_raw);
+					&#access_item
+				}),
 				__bin_tile_len,
 			);
 		});
@@ -200,7 +195,10 @@ pub(crate) fn expand_reordered_struct_columnar(
 		all_hints.push(quote! {
 			__bin_total_hint = __bin_total_hint.saturating_add(
 				<#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::column_size_hint(
-					__bin_iter.clone().map(|__bin_item| &#access_item),
+					values.iter().map(|__bin_raw| {
+						let __bin_item: &Self = ::std::borrow::Borrow::borrow(__bin_raw);
+						&#access_item
+					}),
 					__bin_count,
 				),
 			);
@@ -208,14 +206,20 @@ pub(crate) fn expand_reordered_struct_columnar(
 
 		let ser_step = quote! {
 			<#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::serialize_column(
-				__bin_iter.clone().map(|__bin_item| &#access_item),
+				values.iter().map(|__bin_raw| {
+					let __bin_item: &Self = ::std::borrow::Borrow::borrow(__bin_raw);
+					&#access_item
+				}),
 				__bin_count,
 				buffer,
 			);
 		};
 		let len_step = quote! {
 			__bin_total += <#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::column_serialized_len(
-				__bin_iter.clone().map(|__bin_item| &#access_item),
+				values.iter().map(|__bin_raw| {
+					let __bin_item: &Self = ::std::borrow::Borrow::borrow(__bin_raw);
+					&#access_item
+				}),
 				__bin_count,
 			);
 		};
@@ -357,99 +361,16 @@ pub(crate) fn expand_reordered_struct_columnar(
 		}
 	};
 
-	let deser_par_body = if parallel_struct_enabled {
-		let split_fn = quote! {
-			|(#(#cursor_idents,)*), __bin_mid, __bin_total| {
-				#(#par_split_steps)*
-				::std::result::Result::Ok((
-					(#(#par_left_idents,)*),
-					(#(#par_right_idents,)*),
-				))
-			}
-		};
-		if !has_skipped {
-			quote! {
-				#(#par_send_checks)*
-				#min_bytes_check
-				let __bin_start_rem = reader.remaining();
-				#(#par_cursor_decls)*
-				#(#par_cursor_open_fixed)*
-				#(#par_cursor_open_var)*
-				let __bin_wire_bytes = __bin_start_rem - reader.remaining();
-				#(#cursor_unwraps)*
-				#crate_path::__private::decode_column_cursor_par(
-					(#(#cursor_idents,)*),
-					count,
-					__bin_wire_bytes,
-					#split_fn,
-					|(#(#cursor_idents,)*), __bin_n| {
-						#(#par_into_cursors)*
-						let mut __bin_out = ::std::vec::Vec::with_capacity(__bin_n);
-						for _ in 0..__bin_n {
-							let __bin_val = #build_from_cursors;
-							// Safe-Rust hint: proves `len < capacity` so LLVM elides `Vec::grow_one`.
-							if __bin_out.len() == __bin_out.capacity() {
-								return ::std::result::Result::Err(
-									#crate_path::BinError::LengthOverflow(__bin_n as u64),
-								);
-							}
-							__bin_out.push(__bin_val);
-						}
-						::std::result::Result::Ok(__bin_out)
-					},
-				)
-			}
-		} else {
-			quote! {
-				#(#par_send_checks)*
-				#min_bytes_check
-				let __bin_start_rem = reader.remaining();
-				#(#par_cursor_decls)*
-				#(#par_cursor_open_fixed)*
-				#(#par_cursor_open_var)*
-				let __bin_wire_bytes = __bin_start_rem - reader.remaining();
-				#(#cursor_unwraps)*
-				let __bin_rows = #crate_path::__private::decode_column_cursor_par(
-					(#(#cursor_idents,)*),
-					count,
-					__bin_wire_bytes,
-					#split_fn,
-					|(#(#cursor_idents,)*), __bin_n| {
-						#(#par_into_cursors)*
-						let mut __bin_out = ::std::vec::Vec::with_capacity(__bin_n);
-						for _ in 0..__bin_n {
-							let __bin_row = (#(#par_active_nexts,)*);
-							if __bin_out.len() == __bin_out.capacity() {
-								return ::std::result::Result::Err(
-									#crate_path::BinError::LengthOverflow(__bin_n as u64),
-								);
-							}
-							__bin_out.push(__bin_row);
-						}
-						::std::result::Result::Ok(__bin_out)
-					},
-				)?;
-				::std::result::Result::Ok(
-					__bin_rows
-						.into_iter()
-						.map(|(#(#par_active_val_idents,)*)| #build_from_par_vals)
-						.collect(),
-				)
-			}
-		}
-	} else {
+	let collect_rows = |n_expr: proc_macro2::TokenStream,
+	                    row_expr: &proc_macro2::TokenStream| {
 		quote! {
-			#min_bytes_check
-			#(#cursor_decls)*
-			#(#cursor_open_seq_par_fixed)*
-			#(#cursor_open_seq_par_var)*
-			#(#cursor_unwraps)*
-			let mut __bin_out = ::std::vec::Vec::with_capacity(count);
-			for _ in 0..count {
-				let __bin_val = #build_from_cursors;
+			let mut __bin_out = ::std::vec::Vec::with_capacity(#n_expr);
+			for _ in 0..#n_expr {
+				let __bin_val = #row_expr;
+				// Safe-Rust hint: proves `len < capacity` so LLVM elides `Vec::grow_one`.
 				if __bin_out.len() == __bin_out.capacity() {
 					return ::std::result::Result::Err(
-						#crate_path::BinError::LengthOverflow(count as u64),
+						#crate_path::BinError::LengthOverflow(#n_expr as u64),
 					);
 				}
 				__bin_out.push(__bin_val);
@@ -458,95 +379,64 @@ pub(crate) fn expand_reordered_struct_columnar(
 		}
 	};
 
-	let make_serialize_body =
-		|with_len: bool, is_refs: bool| -> proc_macro2::TokenStream {
-			let item_pat = if is_refs {
-				quote! { &__bin_item }
-			} else {
-				quote! { __bin_item }
-			};
-			let iter_init = if is_refs {
-				quote! { let __bin_iter = values.iter().copied(); }
-			} else {
-				quote! { let __bin_iter = values.iter(); }
-			};
-			let tile_writes = if is_refs {
-				&all_tile_writes_refs
-			} else {
-				&all_tile_writes_slice
-			};
-			let direct_prefix = if with_len {
-				quote! {
-					let __bin_prefix = #crate_path::__private::serialized_len_prefix(__bin_count);
-					buffer.reserve(__bin_prefix + __bin_total);
-					#crate_path::__private::write_len(buffer, __bin_count);
-				}
-			} else {
-				quote! {}
-			};
-			let fallback_prefix = if with_len {
-				quote! {
-					let __bin_prefix = #crate_path::__private::serialized_len_prefix(__bin_count);
-					let __bin_min_needed = __bin_prefix.saturating_add(
-						<Self as #crate_path::__private::ColumnarSequence>::min_column_bytes(__bin_count)
-							.unwrap_or(usize::MAX),
-					);
-					if buffer.capacity() - buffer.len() < __bin_min_needed {
-						let mut __bin_total_hint = 0usize;
-						#(#all_hints)*
-						buffer.reserve(__bin_prefix.saturating_add(__bin_total_hint));
-					}
-					#crate_path::__private::write_len(buffer, __bin_count);
-				}
-			} else {
-				quote! {
-					let __bin_min_hint =
-						<Self as #crate_path::__private::ColumnarSequence>::min_column_bytes(__bin_count)
-							.unwrap_or(usize::MAX);
-					if buffer.capacity() - buffer.len() < __bin_min_hint {
-						let mut __bin_total_hint = 0usize;
-						#(#all_hints)*
-						buffer.reserve(__bin_total_hint);
-					}
-				}
-			};
-			quote! {
-				if const { true #(#all_direct_checks)* } {
-					#(#measure_decls)*
-					if const { false #(#needs_measure_checks)* } {
-						for #item_pat in values {
-							#(#measure_steps)*
-						}
-					}
-					let mut __bin_total = 0usize;
-					#(#measured_len_decls)*
-					#direct_prefix
-					#crate_path::__private::append_reserved_vec(
-						buffer,
-						__bin_total,
-						|mut __bin_region| {
-							#(#writer_decls)*
-							#(#fixed_writer_inits)*
-							#(#var_writer_inits)*
-							for __bin_chunk in values.chunks(64) {
-								let __bin_tile_len = __bin_chunk.len();
-								#(#tile_writes)*
-							}
-							#(#all_writer_finishes)*
-						},
-					);
-					return;
-				}
-				#iter_init
-				#fallback_prefix
-				#(#fixed_ser)*
-				#(#var_ser)*
-			}
+	let deser_par_body = if parallel_struct_enabled {
+		let row_expr = if has_skipped {
+			quote! { (#(#par_active_nexts,)*) }
+		} else {
+			build_from_cursors.clone()
 		};
-
-	let ser_slice_with_len = make_serialize_body(true, false);
-	let ser_slice = make_serialize_body(false, false);
-	let ser_refs = make_serialize_body(false, true);
+		let finish_rows = if has_skipped {
+			quote! {
+				::std::result::Result::Ok(
+					__bin_rows?
+						.into_iter()
+						.map(|(#(#par_active_val_idents,)*)| #build_from_par_vals)
+						.collect(),
+				)
+			}
+		} else {
+			quote! { __bin_rows }
+		};
+		let chunk_loop = collect_rows(quote! { __bin_n }, &row_expr);
+		quote! {
+			#(#par_send_checks)*
+			#min_bytes_check
+			let __bin_start_rem = reader.remaining();
+			#(#par_cursor_decls)*
+			#(#par_cursor_open_fixed)*
+			#(#par_cursor_open_var)*
+			let __bin_wire_bytes = __bin_start_rem - reader.remaining();
+			#(#cursor_unwraps)*
+			let __bin_rows = #crate_path::__private::decode_column_cursor_par(
+				(#(#cursor_idents,)*),
+				count,
+				__bin_wire_bytes,
+				|(#(#cursor_idents,)*), __bin_mid, __bin_total| {
+					#(#par_split_steps)*
+					::std::result::Result::Ok((
+						(#(#par_left_idents,)*),
+						(#(#par_right_idents,)*),
+					))
+				},
+				|(#(#cursor_idents,)*), __bin_n| {
+					#(#par_into_cursors)*
+					#chunk_loop
+				},
+			);
+			#finish_rows
+		}
+	} else {
+		let seq_loop = collect_rows(quote! { count }, &build_from_cursors);
+		quote! {
+			#min_bytes_check
+			#(#cursor_decls)*
+			#(#cursor_open_seq_par_fixed)*
+			#(#cursor_open_seq_par_var)*
+			#(#cursor_unwraps)*
+			#seq_loop
+		}
+	};
+	let range_loop = collect_rows(quote! { __bin_range.len() }, &build_from_cursors);
 
 	let has_zero_wire_width_terms = active.iter().map(|f| {
 		let ty = &f.ty;
@@ -567,53 +457,73 @@ pub(crate) fn expand_reordered_struct_columnar(
 				::std::option::Option::Some(__bin_min)
 			}
 
-			fn column_size_hint_slice(values: &[Self]) -> usize {
-				let __bin_iter = values.iter();
-				let __bin_count = values.len();
-				let mut __bin_total_hint = 0usize;
-				#(#all_hints)*
-				__bin_total_hint
-			}
-
-			fn serialize_slice_with_len(
-				values: &[Self],
+			fn serialize_column_items<__BinS: ::std::borrow::Borrow<Self>>(
+				values: &[__BinS],
+				with_len: bool,
 				buffer: &mut ::std::vec::Vec<u8>,
 			) {
 				let __bin_count = values.len();
 				if __bin_count == 0 {
-					#crate_path::__private::write_len(buffer, 0);
+					if with_len {
+						#crate_path::__private::write_len(buffer, 0);
+					}
 					return;
 				}
-				#ser_slice_with_len
+				if const { true #(#all_direct_checks)* } {
+					#(#measure_decls)*
+					if const { false #(#needs_measure_checks)* } {
+						for __bin_raw in values {
+							let __bin_item: &Self = ::std::borrow::Borrow::borrow(__bin_raw);
+							#(#measure_steps)*
+						}
+					}
+					let mut __bin_total = 0usize;
+					#(#measured_len_decls)*
+					if with_len {
+						let __bin_prefix = #crate_path::__private::serialized_len_prefix(__bin_count);
+						buffer.reserve(__bin_prefix + __bin_total);
+						#crate_path::__private::write_len(buffer, __bin_count);
+					}
+					#crate_path::__private::append_reserved_vec(
+						buffer,
+						__bin_total,
+						|mut __bin_region| {
+							#(#writer_decls)*
+							#(#fixed_writer_inits)*
+							#(#var_writer_inits)*
+							for __bin_chunk in values.chunks(64) {
+								let __bin_tile_len = __bin_chunk.len();
+								#(#all_tile_writes)*
+							}
+							#(#all_writer_finishes)*
+						},
+					);
+					return;
+				}
+				let __bin_prefix = if with_len {
+					#crate_path::__private::serialized_len_prefix(__bin_count)
+				} else {
+					0usize
+				};
+				let __bin_min_needed = __bin_prefix.saturating_add(
+					<Self as #crate_path::__private::ColumnarSequence>::min_column_bytes(__bin_count)
+						.unwrap_or(usize::MAX),
+				);
+				if buffer.capacity() - buffer.len() < __bin_min_needed {
+					let mut __bin_total_hint = 0usize;
+					#(#all_hints)*
+					buffer.reserve(__bin_prefix.saturating_add(__bin_total_hint));
+				}
+				if with_len {
+					#crate_path::__private::write_len(buffer, __bin_count);
+				}
+				#(#fixed_ser)*
+				#(#var_ser)*
 			}
 
-			fn serialize_column_slice(
-				values: &[Self],
-				buffer: &mut ::std::vec::Vec<u8>,
-			) {
-				let __bin_count = values.len();
-				#ser_slice
-			}
-
-			fn serialize_column_refs(
-				values: &[&Self],
-				buffer: &mut ::std::vec::Vec<u8>,
-			) {
-				let __bin_count = values.len();
-				#ser_refs
-			}
-
-			fn column_serialized_len_slice(values: &[Self]) -> usize {
-				let __bin_iter = values.iter();
-				let __bin_count = values.len();
-				let mut __bin_total = 0usize;
-				#(#fixed_len)*
-				#(#var_len)*
-				__bin_total
-			}
-
-			fn column_serialized_len_refs(values: &[&Self]) -> usize {
-				let __bin_iter = values.iter().copied();
+			fn column_serialized_len_items<__BinS: ::std::borrow::Borrow<Self>>(
+				values: &[__BinS],
+			) -> usize {
 				let __bin_count = values.len();
 				let mut __bin_total = 0usize;
 				#(#fixed_len)*
@@ -651,17 +561,7 @@ pub(crate) fn expand_reordered_struct_columnar(
 				#(#cursor_open_fixed)*
 				#(#cursor_open_var)*
 				#(#cursor_unwraps)*
-				let mut __bin_out = ::std::vec::Vec::with_capacity(__bin_range.len());
-				for _ in __bin_range {
-					let __bin_val = #build_from_cursors;
-					if __bin_out.len() == __bin_out.capacity() {
-						return ::std::result::Result::Err(
-							#crate_path::BinError::LengthOverflow(count as u64),
-						);
-					}
-					__bin_out.push(__bin_val);
-				}
-				::std::result::Result::Ok(__bin_out)
+				#range_loop
 			}
 
 			fn deserialize_column_par(
@@ -705,18 +605,18 @@ fn expand_empty_struct_columnar(
 		impl #impl_generics #crate_path::__private::ColumnarSequence for #type_ident #ty_generics #where_clause {
 			const HAS_ZERO_WIRE_WIDTH: bool = true;
 
-			fn serialize_column_slice(
-				_values: &[Self],
-				_buffer: &mut ::std::vec::Vec<u8>,
-			) {}
-			fn serialize_column_refs(
-				_values: &[&Self],
-				_buffer: &mut ::std::vec::Vec<u8>,
-			) {}
-			fn column_serialized_len_slice(_values: &[Self]) -> usize {
-				0
+			fn serialize_column_items<__BinS: ::std::borrow::Borrow<Self>>(
+				values: &[__BinS],
+				with_len: bool,
+				buffer: &mut ::std::vec::Vec<u8>,
+			) {
+				if with_len {
+					#crate_path::__private::write_len(buffer, values.len());
+				}
 			}
-			fn column_serialized_len_refs(_values: &[&Self]) -> usize {
+			fn column_serialized_len_items<__BinS: ::std::borrow::Borrow<Self>>(
+				_values: &[__BinS],
+			) -> usize {
 				0
 			}
 			fn column_serialized_len_at(
@@ -736,12 +636,6 @@ fn expand_empty_struct_columnar(
 					out.push(#default_self);
 				}
 				::std::result::Result::Ok(out)
-			}
-			fn deserialize_column_par(
-				reader: &mut #crate_path::BinReader<'_>,
-				count: usize,
-			) -> #crate_path::BinResult<::std::vec::Vec<Self>> {
-				Self::deserialize_column(reader, count)
 			}
 			fn deserialize_column_element(
 				bytes: &[u8],

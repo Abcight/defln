@@ -32,6 +32,64 @@ fn parse_crate_path(input: syn::parse::ParseStream<'_>) -> syn::Result<syn::Path
 	}
 }
 
+fn parse_flag(meta: &syn::meta::ParseNestedMeta<'_>, expected: &str) -> syn::Result<()> {
+	if meta.input.peek(syn::Token![=]) || meta.input.peek(syn::token::Paren) {
+		return Err(meta.error(expected));
+	}
+	Ok(())
+}
+
+fn parse_attr_lists(
+	attrs: &[syn::Attribute],
+	attr_name: &str,
+	expected_msg: &str,
+	mut on_meta: impl FnMut(&syn::meta::ParseNestedMeta<'_>) -> syn::Result<()>,
+) -> syn::Result<()> {
+	for attr in attrs {
+		if !attr.path().is_ident(attr_name) {
+			continue;
+		}
+		let Meta::List(list) = &attr.meta else {
+			return Err(syn::Error::new_spanned(attr, expected_msg));
+		};
+		let mut found_in_attr = false;
+		list.parse_nested_meta(|meta| {
+			on_meta(&meta)?;
+			found_in_attr = true;
+			Ok(())
+		})?;
+		if !found_in_attr {
+			return Err(syn::Error::new_spanned(attr, expected_msg));
+		}
+	}
+	Ok(())
+}
+
+fn parse_bound_or_crate(
+	meta: &syn::meta::ParseNestedMeta<'_>,
+	attr_name: &str,
+	custom_bounds: &mut Option<Vec<syn::WherePredicate>>,
+	crate_path: &mut syn::Path,
+	saw_crate: &mut bool,
+) -> syn::Result<bool> {
+	if meta.path.is_ident("bound") {
+		let lit: syn::LitStr = meta.value()?.parse()?;
+		custom_bounds
+			.get_or_insert_with(Vec::new)
+			.extend(parse_where_predicates_lit(&lit)?);
+		return Ok(true);
+	}
+	if meta.path.is_ident("crate") {
+		if *saw_crate {
+			return Err(meta.error(format!("duplicate {attr_name}(crate = ...)")));
+		}
+		*crate_path = parse_crate_path(meta.value()?)?;
+		*saw_crate = true;
+		return Ok(true);
+	}
+	Ok(false)
+}
+
 pub(crate) fn reject_enum_field_attrs(
 	variant: &syn::Variant,
 	attr_name: &str,
@@ -51,39 +109,6 @@ pub(crate) fn reject_enum_field_attrs(
 	Ok(())
 }
 
-fn field_skip_attr(field: &syn::Field, attr_name: &str) -> syn::Result<bool> {
-	let expected_msg = format!("expected #[{attr_name}(skip)]");
-	let unsupported_msg = format!("unsupported {attr_name} attribute");
-	let mut skip = false;
-	for attr in &field.attrs {
-		if !attr.path().is_ident(attr_name) {
-			continue;
-		}
-		let Meta::List(list) = &attr.meta else {
-			return Err(syn::Error::new_spanned(attr, &expected_msg));
-		};
-		let mut found_in_attr = false;
-		list.parse_nested_meta(|meta| {
-			if meta.path.is_ident("skip") {
-				if meta.input.peek(syn::Token![=])
-					|| meta.input.peek(syn::token::Paren)
-				{
-					return Err(meta.error(&expected_msg));
-				}
-				skip = true;
-				found_in_attr = true;
-				Ok(())
-			} else {
-				Err(meta.error(&unsupported_msg))
-			}
-		})?;
-		if !found_in_attr {
-			return Err(syn::Error::new_spanned(attr, &expected_msg));
-		}
-	}
-	Ok(skip)
-}
-
 pub(crate) struct SerializeFieldOptions {
 	pub(crate) skip: bool,
 	pub(crate) no_accessor: bool,
@@ -91,49 +116,47 @@ pub(crate) struct SerializeFieldOptions {
 }
 
 pub(crate) fn field_skip_reflect(field: &syn::Field) -> syn::Result<bool> {
-	field_skip_attr(field, "bin_reflect")
+	let mut skip = false;
+	parse_attr_lists(
+		&field.attrs,
+		"bin_reflect",
+		"expected #[bin_reflect(skip)]",
+		|meta| {
+			if meta.path.is_ident("skip") {
+				parse_flag(meta, "expected #[bin_reflect(skip)]")?;
+				skip = true;
+				Ok(())
+			} else {
+				Err(meta.error("unsupported bin_reflect attribute"))
+			}
+		},
+	)?;
+	Ok(skip)
 }
 
 pub(crate) fn serialize_field_options(
 	field: &syn::Field,
 ) -> syn::Result<SerializeFieldOptions> {
-	let expected_msg =
-		r#"expected #[bin_serialize(skip | no_accessor | accessor = "...")]"#;
 	let mut options = SerializeFieldOptions {
 		skip: false,
 		no_accessor: false,
 		accessor: None,
 	};
-	for attr in &field.attrs {
-		if !attr.path().is_ident("bin_serialize") {
-			continue;
-		}
-		let Meta::List(list) = &attr.meta else {
-			return Err(syn::Error::new_spanned(attr, expected_msg));
-		};
-		let mut found_in_attr = false;
-		list.parse_nested_meta(|meta| {
+	parse_attr_lists(
+		&field.attrs,
+		"bin_serialize",
+		r#"expected #[bin_serialize(skip | no_accessor | accessor = "...")]"#,
+		|meta| {
 			if meta.path.is_ident("skip") {
-				if meta.input.peek(syn::Token![=])
-					|| meta.input.peek(syn::token::Paren)
-				{
-					return Err(meta.error("expected #[bin_serialize(skip)]"));
-				}
+				parse_flag(meta, "expected #[bin_serialize(skip)]")?;
 				options.skip = true;
-				found_in_attr = true;
 				Ok(())
 			} else if meta.path.is_ident("no_accessor") {
-				if meta.input.peek(syn::Token![=])
-					|| meta.input.peek(syn::token::Paren)
-				{
-					return Err(meta.error("expected #[bin_serialize(no_accessor)]"));
-				}
+				parse_flag(meta, "expected #[bin_serialize(no_accessor)]")?;
 				options.no_accessor = true;
-				found_in_attr = true;
 				Ok(())
 			} else if meta.path.is_ident("accessor") {
-				let value = meta.value()?;
-				let lit: syn::LitStr = value.parse()?;
+				let lit: syn::LitStr = meta.value()?.parse()?;
 				let ident =
 					syn::parse_str::<syn::Ident>(&lit.value()).map_err(|_| {
 						syn::Error::new(
@@ -147,16 +170,12 @@ pub(crate) fn serialize_field_options(
 						meta.error("duplicate #[bin_serialize(accessor = ...)]")
 					);
 				}
-				found_in_attr = true;
 				Ok(())
 			} else {
 				Err(meta.error("unsupported bin_serialize attribute"))
 			}
-		})?;
-		if !found_in_attr {
-			return Err(syn::Error::new_spanned(attr, expected_msg));
-		}
-	}
+		},
+	)?;
 	if options.no_accessor
 		&& let Some(ref ident) = options.accessor
 	{
@@ -208,75 +227,36 @@ pub(crate) fn serialize_type_options(
 		crate_path: default_crate_path(),
 	};
 	let mut saw_crate = false;
-	for attr in &input.attrs {
-		if !attr.path().is_ident("bin_serialize") {
-			continue;
-		}
-		let Meta::List(list) = &attr.meta else {
-			return Err(syn::Error::new_spanned(
-				attr,
-				r#"expected #[bin_serialize(debug_print | fixed | par | bound = "..." | crate = path)]"#,
-			));
-		};
-		let mut found_in_attr = false;
-		list.parse_nested_meta(|meta| {
+	parse_attr_lists(
+		&input.attrs,
+		"bin_serialize",
+		r#"expected #[bin_serialize(debug_print | fixed | par | bound = "..." | crate = path)]"#,
+		|meta| {
 			if meta.path.is_ident("debug_print") {
-				if meta.input.peek(syn::Token![=])
-					|| meta.input.peek(syn::token::Paren)
-				{
-					return Err(meta.error("expected #[bin_serialize(debug_print)]"));
-				}
+				parse_flag(meta, "expected #[bin_serialize(debug_print)]")?;
 				options.debug_print = true;
-				found_in_attr = true;
 				Ok(())
 			} else if meta.path.is_ident("fixed") {
-				if meta.input.peek(syn::Token![=])
-					|| meta.input.peek(syn::token::Paren)
-				{
-					return Err(meta.error("expected #[bin_serialize(fixed)]"));
-				}
+				parse_flag(meta, "expected #[bin_serialize(fixed)]")?;
 				options.fixed = true;
-				found_in_attr = true;
 				Ok(())
 			} else if meta.path.is_ident("par") {
-				if meta.input.peek(syn::Token![=])
-					|| meta.input.peek(syn::token::Paren)
-				{
-					return Err(meta.error("expected #[bin_serialize(par)]"));
-				}
+				parse_flag(meta, "expected #[bin_serialize(par)]")?;
 				options.par = true;
-				found_in_attr = true;
 				Ok(())
-			} else if meta.path.is_ident("bound") {
-				let value = meta.value()?;
-				let lit: syn::LitStr = value.parse()?;
-				let preds = parse_where_predicates_lit(&lit)?;
-				options
-					.custom_bounds
-					.get_or_insert_with(Vec::new)
-					.extend(preds);
-				found_in_attr = true;
-				Ok(())
-			} else if meta.path.is_ident("crate") {
-				if saw_crate {
-					return Err(meta.error("duplicate bin_serialize(crate = ...)"));
-				}
-				let value = meta.value()?;
-				options.crate_path = parse_crate_path(value)?;
-				saw_crate = true;
-				found_in_attr = true;
+			} else if parse_bound_or_crate(
+				meta,
+				"bin_serialize",
+				&mut options.custom_bounds,
+				&mut options.crate_path,
+				&mut saw_crate,
+			)? {
 				Ok(())
 			} else {
 				Err(meta.error("unsupported bin_serialize attribute"))
 			}
-		})?;
-		if !found_in_attr {
-			return Err(syn::Error::new_spanned(
-				attr,
-				r#"expected #[bin_serialize(debug_print | fixed | par | bound = "..." | crate = path)]"#,
-			));
-		}
-	}
+		},
+	)?;
 	Ok(options)
 }
 
@@ -288,48 +268,24 @@ pub(crate) fn reflect_type_options(
 		crate_path: default_crate_path(),
 	};
 	let mut saw_crate = false;
-	for attr in &input.attrs {
-		if !attr.path().is_ident("bin_reflect") {
-			continue;
-		}
-		let Meta::List(list) = &attr.meta else {
-			return Err(syn::Error::new_spanned(
-				attr,
-				r#"expected #[bin_reflect(bound = "..." | crate = path)]"#,
-			));
-		};
-		let mut found_in_attr = false;
-		list.parse_nested_meta(|meta| {
-			if meta.path.is_ident("bound") {
-				let value = meta.value()?;
-				let lit: syn::LitStr = value.parse()?;
-				let preds = parse_where_predicates_lit(&lit)?;
-				options
-					.custom_bounds
-					.get_or_insert_with(Vec::new)
-					.extend(preds);
-				found_in_attr = true;
-				Ok(())
-			} else if meta.path.is_ident("crate") {
-				if saw_crate {
-					return Err(meta.error("duplicate bin_reflect(crate = ...)"));
-				}
-				let value = meta.value()?;
-				options.crate_path = parse_crate_path(value)?;
-				saw_crate = true;
-				found_in_attr = true;
+	parse_attr_lists(
+		&input.attrs,
+		"bin_reflect",
+		r#"expected #[bin_reflect(bound = "..." | crate = path)]"#,
+		|meta| {
+			if parse_bound_or_crate(
+				meta,
+				"bin_reflect",
+				&mut options.custom_bounds,
+				&mut options.crate_path,
+				&mut saw_crate,
+			)? {
 				Ok(())
 			} else {
 				Err(meta.error("unsupported bin_reflect attribute"))
 			}
-		})?;
-		if !found_in_attr {
-			return Err(syn::Error::new_spanned(
-				attr,
-				r#"expected #[bin_reflect(bound = "..." | crate = path)]"#,
-			));
-		}
-	}
+		},
+	)?;
 	Ok(options)
 }
 
@@ -340,53 +296,30 @@ pub(crate) fn parse_versioned_options(
 	let mut custom_bounds: Option<Vec<syn::WherePredicate>> = None;
 	let mut crate_path = default_crate_path();
 	let mut saw_crate = false;
-	for attr in &input.attrs {
-		if !attr.path().is_ident("bin_versioned") {
-			continue;
-		}
-		let Meta::List(list) = &attr.meta else {
-			return Err(syn::Error::new_spanned(
-				attr,
-				"expected #[bin_versioned(latest = Type)]",
-			));
-		};
-		let mut found_in_attr = false;
-		list.parse_nested_meta(|meta| {
+	parse_attr_lists(
+		&input.attrs,
+		"bin_versioned",
+		"expected #[bin_versioned(latest = Type)]",
+		|meta| {
 			if meta.path.is_ident("latest") {
 				if latest.is_some() {
 					return Err(meta.error("duplicate bin_versioned(latest = ...)"));
 				}
-				let value = meta.value()?;
-				latest = Some(value.parse::<Type>()?);
-				found_in_attr = true;
+				latest = Some(meta.value()?.parse::<Type>()?);
 				Ok(())
-			} else if meta.path.is_ident("bound") {
-				let value = meta.value()?;
-				let lit: syn::LitStr = value.parse()?;
-				let preds = parse_where_predicates_lit(&lit)?;
-				custom_bounds.get_or_insert_with(Vec::new).extend(preds);
-				found_in_attr = true;
-				Ok(())
-			} else if meta.path.is_ident("crate") {
-				if saw_crate {
-					return Err(meta.error("duplicate bin_versioned(crate = ...)"));
-				}
-				let value = meta.value()?;
-				crate_path = parse_crate_path(value)?;
-				saw_crate = true;
-				found_in_attr = true;
+			} else if parse_bound_or_crate(
+				meta,
+				"bin_versioned",
+				&mut custom_bounds,
+				&mut crate_path,
+				&mut saw_crate,
+			)? {
 				Ok(())
 			} else {
 				Err(meta.error("unsupported bin_versioned attribute"))
 			}
-		})?;
-		if !found_in_attr {
-			return Err(syn::Error::new_spanned(
-				attr,
-				"expected #[bin_versioned(latest = Type)]",
-			));
-		}
-	}
+		},
+	)?;
 	let latest = latest.ok_or_else(|| {
 		syn::Error::new_spanned(input, "missing #[bin_versioned(latest = Type)]")
 	})?;

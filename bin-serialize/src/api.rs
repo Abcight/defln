@@ -1,3 +1,4 @@
+use std::borrow::Borrow;
 use std::collections::VecDeque;
 use std::ops::Range;
 #[cfg(feature = "parallel")]
@@ -10,19 +11,6 @@ use crate::format::{
 	read_len_at_with_prefix_len, serialized_len_prefix, write_len,
 };
 use crate::reader::{BinReader, SafeCount};
-
-pub(crate) const U8_SIZE: usize = std::mem::size_of::<u8>();
-pub(crate) const U16_SIZE: usize = std::mem::size_of::<u16>();
-pub(crate) const U32_SIZE: usize = std::mem::size_of::<u32>();
-pub(crate) const U64_SIZE: usize = std::mem::size_of::<u64>();
-pub(crate) const U128_SIZE: usize = std::mem::size_of::<u128>();
-pub(crate) const I8_SIZE: usize = std::mem::size_of::<i8>();
-pub(crate) const I16_SIZE: usize = std::mem::size_of::<i16>();
-pub(crate) const I32_SIZE: usize = std::mem::size_of::<i32>();
-pub(crate) const I64_SIZE: usize = std::mem::size_of::<i64>();
-pub(crate) const I128_SIZE: usize = std::mem::size_of::<i128>();
-pub(crate) const F32_SIZE: usize = std::mem::size_of::<f32>();
-pub(crate) const F64_SIZE: usize = std::mem::size_of::<f64>();
 
 /// Binary serialization and deserialization trait.
 ///
@@ -63,6 +51,7 @@ pub trait BinSerialize {
 	}
 
 	/// Returns the exact number of bytes [`Self::serialize`] will write.
+	#[inline]
 	fn serialized_len(&self) -> usize {
 		if let Some(width) = Self::WIRE_WIDTH.as_fixed() {
 			return width;
@@ -74,6 +63,7 @@ pub trait BinSerialize {
 
 	/// Returns the serialized byte length of the value starting at `offset` in
 	/// `bytes` without fully materializing it where possible.
+	#[inline]
 	fn serialized_len_at(bytes: &[u8], offset: usize) -> BinResult<usize> {
 		if let Some(width) = Self::WIRE_WIDTH.as_fixed() {
 			ensure_len_at(bytes, offset, width)?;
@@ -280,6 +270,24 @@ pub trait ColumnCursor: Sized {
 	type Item;
 
 	fn next_item(&mut self) -> BinResult<Self::Item>;
+}
+
+/// Drains `count` items from a validated [`ColumnCursor`] into a pre-sized `Vec`.
+#[inline]
+pub(crate) fn collect_cursor<C: ColumnCursor>(
+	cursor: &mut C,
+	count: usize,
+) -> BinResult<Vec<C::Item>> {
+	let mut out = Vec::with_capacity(count);
+	for _ in 0..count {
+		let item = cursor.next_item()?;
+		// Safe-Rust hint: proves `out.len() < out.capacity()` so LLVM elides `Vec::grow_one`.
+		if out.len() == out.capacity() {
+			return Err(BinError::LengthOverflow(count as u64));
+		}
+		out.push(item);
+	}
+	Ok(out)
 }
 
 /// Splittable column handle used for parallel row-chunk decoding and range
@@ -532,16 +540,7 @@ pub trait SequenceColumnExt<T: BinSerialize>: sealed::Sealed {
 		}
 		let len = range.len();
 		let mut cursor = Self::open_cursor_range(reader, count, range)?;
-		let mut out = Vec::with_capacity(len);
-		for _ in 0..len {
-			let item = cursor.next_item()?;
-			// Safe-Rust hint: proves `out.len() < out.capacity()` so LLVM elides `Vec::grow_one`.
-			if out.len() == out.capacity() {
-				return Err(BinError::LengthOverflow(len as u64));
-			}
-			out.push(item);
-		}
-		Ok(out)
+		collect_cursor(&mut cursor, len)
 	}
 
 	#[inline]
@@ -566,6 +565,34 @@ pub trait SequenceColumnExt<T: BinSerialize>: sealed::Sealed {
 	}
 }
 
+#[inline]
+fn read_seq_count_at<T: BinSerialize>(
+	bytes: &[u8],
+	offset: usize,
+	is_zero_width: bool,
+) -> BinResult<(usize, usize, usize)> {
+	let (count, prefix_len) = read_len_at_with_prefix_len(bytes, offset)?;
+	if is_zero_width {
+		ensure_collection_len::<T::DeserTarget>(count, 0, WireWidth::Zero, 0)?;
+	}
+	let col_offset = offset
+		.checked_add(prefix_len)
+		.ok_or(BinError::LengthOverflow(prefix_len as u64))?;
+	Ok((count, prefix_len, col_offset))
+}
+
+#[inline]
+fn read_seq_count<T: BinSerialize>(
+	reader: &mut BinReader<'_>,
+	is_zero_width: bool,
+) -> BinResult<usize> {
+	let count = read_len(reader)?;
+	if is_zero_width {
+		ensure_collection_len::<T::DeserTarget>(count, 0, WireWidth::Zero, 0)?;
+	}
+	Ok(count)
+}
+
 /// Selects how a `Vec<T>` or `[T]` is encoded and decoded.
 #[allow(private_bounds)]
 pub trait BinarySequenceAlgorithm<T: BinSerialize>: SequenceColumnExt<T> {
@@ -583,13 +610,8 @@ pub trait BinarySequenceAlgorithm<T: BinSerialize>: SequenceColumnExt<T> {
 
 	#[inline]
 	fn serialized_len_at(bytes: &[u8], offset: usize) -> BinResult<usize> {
-		let (count, prefix_len) = read_len_at_with_prefix_len(bytes, offset)?;
-		if Self::IS_ZERO_WIRE_WIDTH {
-			ensure_collection_len::<T::DeserTarget>(count, 0, WireWidth::Zero, 0)?;
-		}
-		let col_offset = offset
-			.checked_add(prefix_len)
-			.ok_or(BinError::LengthOverflow(prefix_len as u64))?;
+		let (count, prefix_len, col_offset) =
+			read_seq_count_at::<T>(bytes, offset, Self::IS_ZERO_WIRE_WIDTH)?;
 		let col_len = Self::column_serialized_len_at(bytes, col_offset, count)?;
 		prefix_len
 			.checked_add(col_len)
@@ -599,20 +621,14 @@ pub trait BinarySequenceAlgorithm<T: BinSerialize>: SequenceColumnExt<T> {
 	#[inline]
 	fn deserialize(reader: &mut BinReader<'_>) -> BinResult<Vec<T::DeserTarget>> {
 		let mut reader = reader.enter_nested()?;
-		let count = read_len(&mut reader)?;
-		if Self::IS_ZERO_WIRE_WIDTH {
-			ensure_collection_len::<T::DeserTarget>(count, 0, WireWidth::Zero, 0)?;
-		}
+		let count = read_seq_count::<T>(&mut reader, Self::IS_ZERO_WIRE_WIDTH)?;
 		Self::deserialize_column(&mut reader, count)
 	}
 
 	#[inline]
 	fn deserialize_par(reader: &mut BinReader<'_>) -> BinResult<Vec<T::DeserTarget>> {
 		let mut reader = reader.enter_nested()?;
-		let count = read_len(&mut reader)?;
-		if Self::IS_ZERO_WIRE_WIDTH {
-			ensure_collection_len::<T::DeserTarget>(count, 0, WireWidth::Zero, 0)?;
-		}
+		let count = read_seq_count::<T>(&mut reader, Self::IS_ZERO_WIRE_WIDTH)?;
 		Self::deserialize_column_par(&mut reader, count)
 	}
 
@@ -622,13 +638,8 @@ pub trait BinarySequenceAlgorithm<T: BinSerialize>: SequenceColumnExt<T> {
 		offset: usize,
 		index: usize,
 	) -> BinResult<T::DeserTarget> {
-		let (count, prefix_len) = read_len_at_with_prefix_len(bytes, offset)?;
-		if Self::IS_ZERO_WIRE_WIDTH {
-			ensure_collection_len::<T::DeserTarget>(count, 0, WireWidth::Zero, 0)?;
-		}
-		let col_offset = offset
-			.checked_add(prefix_len)
-			.ok_or(BinError::LengthOverflow(prefix_len as u64))?;
+		let (count, _, col_offset) =
+			read_seq_count_at::<T>(bytes, offset, Self::IS_ZERO_WIRE_WIDTH)?;
 		Self::deserialize_column_element(bytes, col_offset, count, index)
 	}
 }
@@ -642,34 +653,14 @@ pub trait ColumnarSequence: BinSerialize + Sized {
 		Some(0)
 	}
 
-	#[inline]
-	fn column_size_hint_slice(values: &[Self]) -> usize {
-		Self::min_column_bytes(values.len()).unwrap_or(usize::MAX)
-	}
+	fn serialize_column_items<S: Borrow<Self>>(
+		values: &[S],
+		with_len: bool,
+		buffer: &mut Vec<u8>,
+	);
 
-	#[inline]
-	fn serialize_slice_with_len(values: &[Self], buffer: &mut Vec<u8>) {
-		let prefix = serialized_len_prefix(values.len());
-		if !values.is_empty() {
-			let min_needed = prefix.saturating_add(
-				Self::min_column_bytes(values.len()).unwrap_or(usize::MAX),
-			);
-			if buffer.capacity() - buffer.len() < min_needed {
-				buffer.reserve(
-					prefix.saturating_add(Self::column_size_hint_slice(values)),
-				);
-			}
-		}
-		write_len(buffer, values.len());
-		if !values.is_empty() {
-			Self::serialize_column_slice(values, buffer);
-		}
-	}
+	fn column_serialized_len_items<S: Borrow<Self>>(values: &[S]) -> usize;
 
-	fn serialize_column_slice(values: &[Self], buffer: &mut Vec<u8>);
-	fn serialize_column_refs(values: &[&Self], buffer: &mut Vec<u8>);
-	fn column_serialized_len_slice(values: &[Self]) -> usize;
-	fn column_serialized_len_refs(values: &[&Self]) -> usize;
 	fn column_serialized_len_at(
 		bytes: &[u8],
 		offset: usize,
@@ -873,38 +864,6 @@ pub(crate) fn deserialize_column_element_scanning<T: BinSerialize>(
 	let item = T::deserialize(&mut reader)?;
 	ensure_progress::<T>(slice.len(), reader.remaining())?;
 	Ok(item)
-}
-
-pub(crate) fn deserialize_column_range_scanning<T: BinSerialize>(
-	bytes: &[u8],
-	offset: usize,
-	count: usize,
-	start: usize,
-	len: usize,
-) -> BinResult<Vec<T::DeserTarget>> {
-	let end = start
-		.checked_add(len)
-		.ok_or(BinError::LengthOverflow(len as u64))?;
-	if end > count {
-		return Err(BinError::IndexOutOfBounds {
-			index: end.saturating_sub(1),
-			len: count,
-		});
-	}
-	ensure_len_at(bytes, offset, 0)?;
-	ensure_collection_len::<T::DeserTarget>(
-		count,
-		bytes.len() - offset,
-		T::WIRE_WIDTH,
-		0,
-	)?;
-	if len == 0 {
-		return Ok(Vec::new());
-	}
-	let start_offset = sequence_value_offset::<T>(bytes, offset, start)?;
-	ensure_len_at(bytes, start_offset, 0)?;
-	let mut reader = BinReader::new(&bytes[start_offset..]);
-	deserialize_column_scanning::<T>(&mut reader, len)
 }
 
 pub(crate) fn split_flat_vec<T>(

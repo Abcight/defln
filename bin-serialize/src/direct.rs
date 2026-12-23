@@ -272,11 +272,6 @@ impl DirectLayout {
 	pub const fn is_fixed(self) -> bool {
 		matches!(self, Self::Fixed)
 	}
-
-	#[inline(always)]
-	pub const fn unmeasured(self) -> bool {
-		matches!(self, Self::Fixed | Self::Bitmap)
-	}
 }
 
 /// Marker trait for typed direct-column writers that verify exact fill in debug builds.

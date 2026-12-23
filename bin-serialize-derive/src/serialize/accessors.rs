@@ -204,53 +204,28 @@ pub(crate) fn expand_field_accessors_impl(
 			});
 		} else {
 			let target_fixed = field_is_fixed(crate_path, ty);
-			let fixed_preceding = fields
-				.named
-				.iter()
-				.enumerate()
-				.take(index)
-				.filter(|(i, _)| active_flags[*i])
-				.map(|(_, field)| {
-					let preceding_ty = &field.ty;
-					let preceding_fixed = field_is_fixed(crate_path, preceding_ty);
-					let advance = checked_advance_cursor(crate_path, preceding_ty);
-					quote! {
-						if #preceding_fixed {
-							#advance
-						}
-					}
-				});
-			let all_fixed = fields
-				.named
-				.iter()
-				.enumerate()
-				.filter(|(i, _)| active_flags[*i])
-				.map(|(_, field)| {
-					let preceding_ty = &field.ty;
-					let preceding_fixed = field_is_fixed(crate_path, preceding_ty);
-					let advance = checked_advance_cursor(crate_path, preceding_ty);
-					quote! {
-						if #preceding_fixed {
-							#advance
-						}
-					}
-				});
-			let variable_preceding = fields
-				.named
-				.iter()
-				.enumerate()
-				.take(index)
-				.filter(|(i, _)| active_flags[*i])
-				.map(|(_, field)| {
-					let preceding_ty = &field.ty;
-					let preceding_fixed = field_is_fixed(crate_path, preceding_ty);
-					let advance = checked_advance_cursor(crate_path, preceding_ty);
-					quote! {
-						if !#preceding_fixed {
-							#advance
-						}
-					}
-				});
+			let make_scalar_advance = |pred: bool, limit: usize| {
+				fields
+					.named
+					.iter()
+					.enumerate()
+					.take(limit)
+					.filter(|(i, _)| active_flags[*i])
+					.map(move |(_, field)| {
+						let preceding_ty = &field.ty;
+						let preceding_fixed = field_is_fixed(crate_path, preceding_ty);
+						let cond = if pred {
+							preceding_fixed
+						} else {
+							quote! { !#preceding_fixed }
+						};
+						let advance = checked_advance_cursor(crate_path, preceding_ty);
+						quote! { if #cond { #advance } }
+					})
+			};
+			let fixed_preceding = make_scalar_advance(true, index);
+			let all_fixed = make_scalar_advance(true, fields.named.len());
+			let variable_preceding = make_scalar_advance(false, index);
 			let col_method = format_ident!(
 				"deserialize_column_{accessor_suffix}",
 				span = accessor_span

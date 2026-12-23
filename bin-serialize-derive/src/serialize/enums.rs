@@ -331,217 +331,28 @@ fn expand_enum_columnar(
 		.iter()
 		.enumerate()
 		.map(|(v_idx, &wire_tag)| {
-			quote! { #wire_tag => #v_idx }
+			quote! { #wire_tag => ::std::option::Option::Some(#v_idx) }
 		})
 		.collect();
 
-	let map_wire_tag_expr = |tag_expr: proc_macro2::TokenStream| {
-		if tags_are_identity {
-			quote! {
-				{
-					let __bin_t: u32 = #tag_expr;
-					let __bin_idx = __bin_t as usize;
-					if __bin_idx >= #variant_count {
-						return ::std::result::Result::Err(#crate_path::BinError::InvalidEnumTag {
-							type_name: ::std::any::type_name::<Self>(),
-							tag: __bin_t,
-						});
-					}
-					__bin_idx
-				}
-			}
-		} else {
-			quote! {
-				match #tag_expr {
-					#(#wire_tag_to_vidx_arms,)*
-					__bin_other => return ::std::result::Result::Err(#crate_path::BinError::InvalidEnumTag {
-						type_name: ::std::any::type_name::<Self>(),
-						tag: __bin_other,
-					}),
+	let map_tag_fn = if tags_are_identity {
+		quote! {
+			|__bin_t: u32| {
+				let __bin_idx = __bin_t as usize;
+				if __bin_idx < #variant_count {
+					::std::option::Option::Some(__bin_idx)
+				} else {
+					::std::option::Option::None
 				}
 			}
 		}
-	};
-
-	let map_1byte_tag = map_wire_tag_expr(quote! { u32::from(__bin_b) });
-	let map_varint_tag = map_wire_tag_expr(quote! { __bin_tag_u32 });
-
-	let (
-		tag_serialize,
-		tag_len_tally_and_expr,
-		tag_read_and_tally,
-		tag_at_and_tally,
-		tag_elem_and_rank,
-		tag_reconstruct_loop_head,
-		tag_reconstruct_vidx,
-	) = if all_tags_1byte {
-		let max_tag_u8 = variant_tags.iter().copied().max().unwrap_or(0) as u8;
-		let validate_1byte_error = quote! {
-			let mut __bin_err_reader = #crate_path::BinReader::new(__bin_err_slice);
-			for _ in 0..count {
-				let __bin_tag_u32 = #crate_path::__private::read_varint_u32(&mut __bin_err_reader)?;
-				let _ = #map_varint_tag;
-			}
-			return ::std::result::Result::Err(#crate_path::BinError::InvalidEnumTag {
-				type_name: ::std::any::type_name::<Self>(),
-				tag: #max_tag_u8 as u32 + 1,
-			});
-		};
-		let tally_1byte = if tags_are_identity {
-			quote! {
-				let mut __bin_counts = [0usize; #variant_count];
-				for &__bin_b in __bin_tag_bytes {
-					if __bin_b >= #variant_count as u8 {
-						#validate_1byte_error
-					}
-					__bin_counts[usize::from(__bin_b)] += 1;
-				}
-			}
-		} else {
-			quote! {
-				let mut __bin_counts = [0usize; #variant_count];
-				for &__bin_b in __bin_tag_bytes {
-					if __bin_b >= 0x40 {
-						#validate_1byte_error
-					}
-					let __bin_idx = #map_1byte_tag;
-					__bin_counts[__bin_idx] += 1;
-				}
-			}
-		};
-		let recon_vidx = if tags_are_identity {
-			quote! { usize::from(__bin_b) }
-		} else {
-			quote! { #map_1byte_tag }
-		};
-		(
-			quote! {
-				buffer.reserve(__bin_count);
-				for __bin_item in __bin_iter.clone() {
-					let (__bin_idx, __bin_wire_tag) = match __bin_item { #(#item_to_vidx_and_tag_arms,)* };
-					__bin_counts[__bin_idx] += 1;
-					buffer.push(__bin_wire_tag as u8);
-				}
-			},
-			quote! {
-				let mut __bin_counts = [0usize; #variant_count];
-				for __bin_item in __bin_iter.clone() {
-					let (__bin_idx, _) = match __bin_item { #(#item_to_vidx_and_tag_arms,)* };
-					__bin_counts[__bin_idx] += 1;
-				}
-				let mut __bin_total: usize = __bin_count;
-			},
-			quote! {
-				let __bin_err_slice = reader.rest();
-				let __bin_tag_bytes = reader.read_exact(count)?;
-				#tally_1byte
-			},
-			quote! {
-				#crate_path::__private::ensure_len_at(bytes, offset, count)?;
-				let __bin_err_slice = &bytes[offset..];
-				let __bin_tag_bytes = &bytes[offset..offset + count];
-				#tally_1byte
-				let mut __bin_cursor = offset
-					.checked_add(count)
-					.ok_or(#crate_path::BinError::LengthOverflow(count as u64))?;
-			},
-			quote! {
-				#crate_path::__private::ensure_len_at(bytes, offset, count)?;
-				let __bin_err_slice = &bytes[offset..];
-				let __bin_tag_bytes = &bytes[offset..offset + count];
-				let mut __bin_counts = [0usize; #variant_count];
-				let mut __bin_target_tag = 0usize;
-				let mut __bin_target_rank = 0usize;
-				for (__bin_i, &__bin_b) in __bin_tag_bytes.iter().enumerate() {
-					if __bin_b >= 0x40 {
-						#validate_1byte_error
-					}
-					let __bin_idx = #map_1byte_tag;
-					if __bin_i == index {
-						__bin_target_tag = __bin_idx;
-						__bin_target_rank = __bin_counts[__bin_idx];
-					}
-					__bin_counts[__bin_idx] += 1;
-				}
-				let mut __bin_cursor = offset
-					.checked_add(count)
-					.ok_or(#crate_path::BinError::LengthOverflow(count as u64))?;
-			},
-			quote! { for &__bin_b in __bin_tag_bytes },
-			recon_vidx,
-		)
 	} else {
-		(
-			quote! {
-				buffer.reserve(__bin_count);
-				for __bin_item in __bin_iter.clone() {
-					let (__bin_idx, __bin_wire_tag) = match __bin_item { #(#item_to_vidx_and_tag_arms,)* };
-					__bin_counts[__bin_idx] += 1;
-					#crate_path::__private::write_varint_u64(buffer, u64::from(__bin_wire_tag));
-				}
-			},
-			quote! {
-				let mut __bin_counts = [0usize; #variant_count];
-				let mut __bin_total: usize = 0;
-				for __bin_item in __bin_iter.clone() {
-					let (__bin_idx, __bin_wire_tag) = match __bin_item { #(#item_to_vidx_and_tag_arms,)* };
-					__bin_counts[__bin_idx] += 1;
-					__bin_total += #crate_path::__private::serialized_varint_u64_len(u64::from(__bin_wire_tag));
-				}
-			},
-			quote! {
-				let __bin_start_rest = reader.rest();
-				let mut __bin_counts = [0usize; #variant_count];
-				for _ in 0..count {
-					let __bin_tag_u32 = #crate_path::__private::read_varint_u32(reader)?;
-					let __bin_idx = #map_varint_tag;
-					__bin_counts[__bin_idx] += 1;
-				}
-				let __bin_tag_bytes = &__bin_start_rest[..__bin_start_rest.len() - reader.remaining()];
-				let mut __bin_tag_reader = #crate_path::BinReader::new(__bin_tag_bytes);
-			},
-			quote! {
-				#crate_path::__private::ensure_len_at(bytes, offset, count)?;
-				let mut __bin_cursor = offset;
-				let mut __bin_counts = [0usize; #variant_count];
-				for _ in 0..count {
-					let (__bin_tag_u32, __bin_plen) =
-						#crate_path::__private::read_varint_u32_at_with_prefix_len(bytes, __bin_cursor)?;
-					let __bin_idx = #map_varint_tag;
-					__bin_counts[__bin_idx] += 1;
-					__bin_cursor = __bin_cursor
-						.checked_add(__bin_plen)
-						.ok_or(#crate_path::BinError::LengthOverflow(__bin_plen as u64))?;
-				}
-			},
-			quote! {
-				#crate_path::__private::ensure_len_at(bytes, offset, count)?;
-				let mut __bin_cursor = offset;
-				let mut __bin_counts = [0usize; #variant_count];
-				let mut __bin_target_tag = 0usize;
-				let mut __bin_target_rank = 0usize;
-				for __bin_i in 0..count {
-					let (__bin_tag_u32, __bin_plen) =
-						#crate_path::__private::read_varint_u32_at_with_prefix_len(bytes, __bin_cursor)?;
-					let __bin_idx = #map_varint_tag;
-					if __bin_i == index {
-						__bin_target_tag = __bin_idx;
-						__bin_target_rank = __bin_counts[__bin_idx];
-					}
-					__bin_counts[__bin_idx] += 1;
-					__bin_cursor = __bin_cursor
-						.checked_add(__bin_plen)
-						.ok_or(#crate_path::BinError::LengthOverflow(__bin_plen as u64))?;
-				}
-			},
-			quote! { for _ in 0..count },
-			quote! {
-				{
-					let __bin_tag_u32 = #crate_path::__private::read_varint_u32(&mut __bin_tag_reader)?;
-					#map_varint_tag
-				}
-			},
-		)
+		quote! {
+			|__bin_t: u32| match __bin_t {
+				#(#wire_tag_to_vidx_arms,)*
+				_ => ::std::option::Option::None,
+			}
+		}
 	};
 
 	let mut variant_ser_blocks = Vec::new();
@@ -628,12 +439,11 @@ fn expand_enum_columnar(
 					direct_measure_decls.push(quote! {
 						let mut #m_ident = <#direct_ty as ::std::default::Default>::default();
 					});
-					let bind_pat = if let Some(f_ident) = &field.ident {
+					direct_pat_fields.push(if let Some(f_ident) = &field.ident {
 						quote! { #f_ident: #f_bind }
 					} else {
 						quote! { #f_bind }
-					};
-					direct_pat_fields.push(bind_pat);
+					});
 					direct_measure_steps.push(quote! {
 						if <#direct_ty as #crate_path::__private::DirectEncode<#ty>>::LAYOUT.needs_measure() {
 							#crate_path::__private::DirectEncode::<#ty>::measure(
@@ -678,7 +488,7 @@ fn expand_enum_columnar(
 
 					field_ser.push(quote! {
 						<#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::serialize_column(
-							__bin_iter.clone().filter_map(|__bin_item| match __bin_item {
+							values.iter().filter_map(|__bin_raw| match ::std::borrow::Borrow::borrow(__bin_raw) {
 								#pat => ::std::option::Option::Some(__bin_val),
 								_ => ::std::option::Option::None,
 							}),
@@ -688,7 +498,7 @@ fn expand_enum_columnar(
 					});
 					field_len.push(quote! {
 						__bin_total += <#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::column_serialized_len(
-							__bin_iter.clone().filter_map(|__bin_item| match __bin_item {
+							values.iter().filter_map(|__bin_raw| match ::std::borrow::Borrow::borrow(__bin_raw) {
 								#pat => ::std::option::Option::Some(__bin_val),
 								_ => ::std::option::Option::None,
 							}),
@@ -748,7 +558,6 @@ fn expand_enum_columnar(
 								.ok_or(#crate_path::BinError::LengthOverflow(__bin_len as u64))?;
 						});
 					} else {
-						// Final field of the target variant: no need to advance `__bin_cursor`.
 						field_elem_decode.push(quote! {
 							let #elem_var = <#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::deserialize_column_element(
 								bytes, __bin_cursor, __bin_vcount, __bin_target_rank,
@@ -816,92 +625,39 @@ fn expand_enum_columnar(
 		}
 	}
 
-	let enum_ser_body = quote! {
-		let mut __bin_counts = [0usize; #variant_count];
-		#tag_serialize
-		#(#variant_ser_blocks)*
-	};
-
-	let direct_pass1 = if all_tags_1byte {
-		quote! {
-			for __bin_item in __bin_iter.clone() {
-				let (__bin_idx, _) = match __bin_item { #(#item_to_vidx_and_tag_arms,)* };
-				__bin_counts[__bin_idx] += 1;
-				#(#direct_measure_ifs)*
-			}
-			let __bin_tag_len: usize = __bin_count;
-		}
-	} else {
-		quote! {
-			let mut __bin_tag_len: usize = 0;
-			for __bin_item in __bin_iter.clone() {
-				let (__bin_idx, __bin_wire_tag) = match __bin_item { #(#item_to_vidx_and_tag_arms,)* };
-				__bin_counts[__bin_idx] += 1;
-				__bin_tag_len += #crate_path::__private::serialized_varint_u64_len(u64::from(__bin_wire_tag));
-				#(#direct_measure_ifs)*
+	let build_reconstruct_val = quote! {
+		match __bin_tag {
+			#(#reconstruct_arms,)*
+			__bin_other => {
+				return ::std::result::Result::Err(#crate_path::BinError::InvalidEnumTag {
+					type_name: ::std::any::type_name::<Self>(),
+					tag: __bin_other as u32,
+				});
 			}
 		}
 	};
-
-	let make_direct_block = |with_len_prefix: bool| -> proc_macro2::TokenStream {
-		let reserve_and_prefix = if with_len_prefix {
-			quote! {
-				let __bin_prefix = #crate_path::__private::serialized_len_prefix(__bin_count);
-				buffer.reserve(__bin_prefix + __bin_total);
-				#crate_path::__private::write_len(buffer, __bin_count);
-			}
-		} else {
-			quote! {}
-		};
-		quote! {
-			if const { true #(#direct_field_checks)* } {
-				let mut __bin_counts = [0usize; #variant_count];
-				#(#direct_measure_decls)*
-				#direct_pass1
-				let mut __bin_total: usize = __bin_tag_len;
-				#(#direct_len_decls)*
-				#reserve_and_prefix
-				#crate_path::__private::append_reserved_vec(
-					buffer,
-					__bin_total,
-					|mut __bin_region| {
-						let mut __bin_tag_writer =
-							__bin_region.take_prefix(__bin_tag_len).into_writer();
-						#(#direct_writer_inits)*
-						for __bin_item in __bin_iter {
-							match __bin_item {
-								#(#direct_scatter_arms,)*
-							}
-						}
-						__bin_tag_writer.finish();
-						#(#direct_writer_finishes)*
-					},
-				);
-				return;
-			}
-		}
-	};
-
-	let direct_slice_with_len = make_direct_block(true);
-	let direct_col = make_direct_block(false);
-
 	let make_deser_body = |blocks: &[proc_macro2::TokenStream]| {
 		quote! {
-			#tag_read_and_tally
+			let __bin_map_tag = #map_tag_fn;
+			let (__bin_tag_bytes, __bin_counts) =
+				#crate_path::__private::read_enum_tags_and_tally::<#variant_count, #all_tags_1byte>(
+					reader,
+					count,
+					::std::any::type_name::<Self>(),
+					__bin_map_tag,
+				)?;
 			#(#blocks)*
 			let mut __bin_out = ::std::vec::Vec::with_capacity(count);
-			#tag_reconstruct_loop_head {
-				let __bin_tag = #tag_reconstruct_vidx;
-				let __bin_val = match __bin_tag {
-					#(#reconstruct_arms,)*
-					__bin_other => {
-						return ::std::result::Result::Err(#crate_path::BinError::InvalidEnumTag {
-							type_name: ::std::any::type_name::<Self>(),
-							tag: __bin_other as u32,
-						});
-					}
-				};
-				__bin_out.push(__bin_val);
+			let mut __bin_tags =
+				#crate_path::__private::EnumTagIter::<#all_tags_1byte>::new(__bin_tag_bytes, count);
+			while let ::std::option::Option::Some(__bin_wire_tag) = __bin_tags.next_tag()? {
+				let __bin_tag = __bin_map_tag(__bin_wire_tag).ok_or(
+					#crate_path::BinError::InvalidEnumTag {
+						type_name: ::std::any::type_name::<Self>(),
+						tag: __bin_wire_tag,
+					},
+				)?;
+				__bin_out.push(#build_reconstruct_val);
 			}
 			::std::result::Result::Ok(__bin_out)
 		}
@@ -919,65 +675,95 @@ fn expand_enum_columnar(
 				::std::option::Option::Some(count)
 			}
 
-			fn serialize_slice_with_len(
-				values: &[Self],
+			fn serialize_column_items<__BinS: ::std::borrow::Borrow<Self>>(
+				values: &[__BinS],
+				with_len: bool,
 				buffer: &mut ::std::vec::Vec<u8>,
 			) {
 				let __bin_count = values.len();
 				if __bin_count == 0 {
-					#crate_path::__private::write_len(buffer, 0);
+					if with_len {
+						#crate_path::__private::write_len(buffer, 0);
+					}
 					return;
 				}
-				let __bin_iter = values.iter();
-				#direct_slice_with_len
-				let __bin_prefix = #crate_path::__private::serialized_len_prefix(__bin_count);
-				let __bin_min_needed = __bin_prefix.saturating_add(
-					<Self as #crate_path::__private::ColumnarSequence>::min_column_bytes(__bin_count)
-						.unwrap_or(usize::MAX),
-				);
-				if buffer.capacity() - buffer.len() < __bin_min_needed {
-					buffer.reserve(
-						__bin_prefix.saturating_add(
-							<Self as #crate_path::__private::ColumnarSequence>::column_size_hint_slice(values),
-						),
+				if const { true #(#direct_field_checks)* } {
+					let mut __bin_counts = [0usize; #variant_count];
+					#(#direct_measure_decls)*
+					let mut __bin_tag_len: usize = if #all_tags_1byte { __bin_count } else { 0 };
+					for __bin_raw in values {
+						let __bin_item: &Self = ::std::borrow::Borrow::borrow(__bin_raw);
+						let (__bin_idx, __bin_wire_tag) = match __bin_item { #(#item_to_vidx_and_tag_arms,)* };
+						__bin_counts[__bin_idx] += 1;
+						if !#all_tags_1byte {
+							__bin_tag_len += #crate_path::__private::serialized_varint_u64_len(u64::from(__bin_wire_tag));
+						}
+						#(#direct_measure_ifs)*
+					}
+					let mut __bin_total: usize = __bin_tag_len;
+					#(#direct_len_decls)*
+					if with_len {
+						let __bin_prefix = #crate_path::__private::serialized_len_prefix(__bin_count);
+						buffer.reserve(__bin_prefix + __bin_total);
+						#crate_path::__private::write_len(buffer, __bin_count);
+					}
+					#crate_path::__private::append_reserved_vec(
+						buffer,
+						__bin_total,
+						|mut __bin_region| {
+							let mut __bin_tag_writer =
+								__bin_region.take_prefix(__bin_tag_len).into_writer();
+							#(#direct_writer_inits)*
+							for __bin_raw in values {
+								match ::std::borrow::Borrow::borrow(__bin_raw) {
+									#(#direct_scatter_arms,)*
+								}
+							}
+							__bin_tag_writer.finish();
+							#(#direct_writer_finishes)*
+						},
 					);
+					return;
 				}
-				#crate_path::__private::write_len(buffer, __bin_count);
-				<Self as #crate_path::__private::ColumnarSequence>::serialize_column_slice(values, buffer);
+				if with_len {
+					buffer.reserve(
+						#crate_path::__private::serialized_len_prefix(__bin_count)
+							.saturating_add(__bin_count),
+					);
+					#crate_path::__private::write_len(buffer, __bin_count);
+				} else {
+					buffer.reserve(__bin_count);
+				}
+				let mut __bin_counts = [0usize; #variant_count];
+				for __bin_raw in values {
+					let (__bin_idx, __bin_wire_tag) = match ::std::borrow::Borrow::borrow(__bin_raw) {
+						#(#item_to_vidx_and_tag_arms,)*
+					};
+					__bin_counts[__bin_idx] += 1;
+					if #all_tags_1byte {
+						buffer.push(__bin_wire_tag as u8);
+					} else {
+						#crate_path::__private::write_varint_u64(buffer, u64::from(__bin_wire_tag));
+					}
+				}
+				#(#variant_ser_blocks)*
 			}
 
-			fn serialize_column_slice(
-				values: &[Self],
-				buffer: &mut ::std::vec::Vec<u8>,
-			) {
-				let __bin_iter = values.iter();
+			fn column_serialized_len_items<__BinS: ::std::borrow::Borrow<Self>>(
+				values: &[__BinS],
+			) -> usize {
 				let __bin_count = values.len();
-				#direct_col
-				#enum_ser_body
-			}
-
-			fn serialize_column_refs(
-				values: &[&Self],
-				buffer: &mut ::std::vec::Vec<u8>,
-			) {
-				let __bin_iter = values.iter().copied();
-				let __bin_count = values.len();
-				#direct_col
-				#enum_ser_body
-			}
-
-			fn column_serialized_len_slice(values: &[Self]) -> usize {
-				let __bin_iter = values.iter();
-				let __bin_count = values.len();
-				#tag_len_tally_and_expr
-				#(#variant_len_blocks)*
-				__bin_total
-			}
-
-			fn column_serialized_len_refs(values: &[&Self]) -> usize {
-				let __bin_iter = values.iter().copied();
-				let __bin_count = values.len();
-				#tag_len_tally_and_expr
+				let mut __bin_counts = [0usize; #variant_count];
+				let mut __bin_total: usize = if #all_tags_1byte { __bin_count } else { 0 };
+				for __bin_raw in values {
+					let (__bin_idx, __bin_wire_tag) = match ::std::borrow::Borrow::borrow(__bin_raw) {
+						#(#item_to_vidx_and_tag_arms,)*
+					};
+					__bin_counts[__bin_idx] += 1;
+					if !#all_tags_1byte {
+						__bin_total += #crate_path::__private::serialized_varint_u64_len(u64::from(__bin_wire_tag));
+					}
+				}
 				#(#variant_len_blocks)*
 				__bin_total
 			}
@@ -987,7 +773,15 @@ fn expand_enum_columnar(
 				offset: usize,
 				count: usize,
 			) -> #crate_path::BinResult<usize> {
-				#tag_at_and_tally
+				let (mut __bin_cursor, __bin_counts, _, _) =
+					#crate_path::__private::scan_enum_tags_at::<#variant_count, #all_tags_1byte>(
+						bytes,
+						offset,
+						count,
+						::std::option::Option::None,
+						::std::any::type_name::<Self>(),
+						#map_tag_fn,
+					)?;
 				#(#variant_len_at_blocks)*
 				::std::result::Result::Ok(__bin_cursor - offset)
 			}
@@ -1011,34 +805,42 @@ fn expand_enum_columnar(
 				count: usize,
 				range: ::std::ops::Range<usize>,
 			) -> #crate_path::BinResult<::std::vec::Vec<Self>> {
-				#tag_read_and_tally
+				let __bin_map_tag = #map_tag_fn;
+				let (__bin_tag_bytes, __bin_counts) =
+					#crate_path::__private::read_enum_tags_and_tally::<#variant_count, #all_tags_1byte>(
+						reader,
+						count,
+						::std::any::type_name::<Self>(),
+						__bin_map_tag,
+					)?;
 				let mut __bin_ranges = [const { 0usize..0usize }; #variant_count];
-				let mut __bin_tags = ::std::vec::Vec::with_capacity(range.len());
+				let mut __bin_selected_tags = ::std::vec::Vec::with_capacity(range.len());
+				let mut __bin_tags =
+					#crate_path::__private::EnumTagIter::<#all_tags_1byte>::new(__bin_tag_bytes, count);
 				let mut __bin_row = 0usize;
-				#tag_reconstruct_loop_head {
+				while let ::std::option::Option::Some(__bin_wire_tag) = __bin_tags.next_tag()? {
 					if __bin_row == range.end {
 						break;
 					}
-					let __bin_tag = #tag_reconstruct_vidx;
+					let __bin_tag = __bin_map_tag(__bin_wire_tag).ok_or(
+						#crate_path::BinError::InvalidEnumTag {
+							type_name: ::std::any::type_name::<Self>(),
+							tag: __bin_wire_tag,
+						},
+					)?;
 					let bucket = &mut __bin_ranges[__bin_tag];
 					if __bin_row < range.start {
 						bucket.start += 1;
 					} else {
-						__bin_tags.push(__bin_tag);
+						__bin_selected_tags.push(__bin_tag);
 					}
 					bucket.end += 1;
 					__bin_row += 1;
 				}
 				#(#range_fields)*
 				let mut __bin_out = ::std::vec::Vec::with_capacity(range.len());
-				for __bin_tag in __bin_tags {
-					__bin_out.push(match __bin_tag {
-						#(#reconstruct_arms,)*
-						__bin_other => return ::std::result::Result::Err(#crate_path::BinError::InvalidEnumTag {
-							type_name: ::std::any::type_name::<Self>(),
-							tag: __bin_other as u32,
-						}),
-					});
+				for __bin_tag in __bin_selected_tags {
+					__bin_out.push(#build_reconstruct_val);
 				}
 				::std::result::Result::Ok(__bin_out)
 			}
@@ -1049,7 +851,15 @@ fn expand_enum_columnar(
 				count: usize,
 				index: usize,
 			) -> #crate_path::BinResult<Self> {
-				#tag_elem_and_rank
+				let (mut __bin_cursor, __bin_counts, __bin_target_tag, __bin_target_rank) =
+					#crate_path::__private::scan_enum_tags_at::<#variant_count, #all_tags_1byte>(
+						bytes,
+						offset,
+						count,
+						::std::option::Option::Some(index),
+						::std::any::type_name::<Self>(),
+						#map_tag_fn,
+					)?;
 				#(#elem_blocks)*
 				::std::result::Result::Err(#crate_path::BinError::InvalidEnumTag {
 					type_name: ::std::any::type_name::<Self>(),
@@ -1069,18 +879,18 @@ fn expand_empty_enum_columnar(
 	quote! {
 		#[allow(unused_variables, unused_mut)]
 		impl #impl_generics #crate_path::__private::ColumnarSequence for #type_ident #ty_generics #where_clause {
-			fn serialize_column_slice(
-				_values: &[Self],
-				_buffer: &mut ::std::vec::Vec<u8>,
-			) {}
-			fn serialize_column_refs(
-				_values: &[&Self],
-				_buffer: &mut ::std::vec::Vec<u8>,
-			) {}
-			fn column_serialized_len_slice(_values: &[Self]) -> usize {
-				0
+			fn serialize_column_items<__BinS: ::std::borrow::Borrow<Self>>(
+				values: &[__BinS],
+				with_len: bool,
+				buffer: &mut ::std::vec::Vec<u8>,
+			) {
+				if with_len {
+					#crate_path::__private::write_len(buffer, values.len());
+				}
 			}
-			fn column_serialized_len_refs(_values: &[&Self]) -> usize {
+			fn column_serialized_len_items<__BinS: ::std::borrow::Borrow<Self>>(
+				_values: &[__BinS],
+			) -> usize {
 				0
 			}
 			fn column_serialized_len_at(

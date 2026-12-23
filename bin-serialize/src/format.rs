@@ -238,45 +238,31 @@ pub const fn serialized_varint_u64_len(value: u64) -> usize {
 }
 
 #[inline]
-pub fn read_len(reader: &mut BinReader<'_>) -> BinResult<usize> {
+pub fn read_varint_u64(reader: &mut BinReader<'_>) -> BinResult<u64> {
 	let first = reader.read_u8()?;
 	if first < 0x40 {
-		return Ok(usize::from(first));
+		return Ok(u64::from(first));
 	}
 	if first < 0x80 {
 		let second = reader.read_u8()?;
-		let value = (usize::from(first & 0x3f) << 8) | usize::from(second);
+		let value = (u64::from(first & 0x3f) << 8) | u64::from(second);
 		if value < 0x40 {
-			return Err(non_canonical_length(value as u64));
+			return Err(non_canonical_length(value));
 		}
 		return Ok(value);
 	}
-	read_len_multibyte(reader, first)
+	read_varint_u64_multibyte(reader, first)
+}
+
+#[inline]
+pub fn read_len(reader: &mut BinReader<'_>) -> BinResult<usize> {
+	let value = read_varint_u64(reader)?;
+	usize::try_from(value).map_err(|_| length_overflow(value))
 }
 
 #[inline]
 pub fn read_varint_u32(reader: &mut BinReader<'_>) -> BinResult<u32> {
-	let first = reader.read_u8()?;
-	if first < 0x40 {
-		return Ok(u32::from(first));
-	}
-	if first < 0x80 {
-		let second = reader.read_u8()?;
-		let value = (u32::from(first & 0x3f) << 8) | u32::from(second);
-		if value < 0x40 {
-			return Err(non_canonical_length(u64::from(value)));
-		}
-		return Ok(value);
-	}
-	read_varint_u32_multibyte(reader, first)
-}
-
-#[cold]
-fn read_varint_u32_multibyte(
-	reader: &mut BinReader<'_>,
-	first: u8,
-) -> BinResult<u32> {
-	let value = read_varint_u64_multibyte(reader, first)?;
+	let value = read_varint_u64(reader)?;
 	u32::try_from(value).map_err(|_| length_overflow(value))
 }
 
@@ -302,10 +288,24 @@ fn read_varint_u64_multibyte(
 	validate_varint_u64(value, tag)
 }
 
-#[cold]
-fn read_len_multibyte(reader: &mut BinReader<'_>, first: u8) -> BinResult<usize> {
-	let value = read_varint_u64_multibyte(reader, first)?;
-	usize::try_from(value).map_err(|_| length_overflow(value))
+#[inline]
+fn read_varint_u64_at_with_prefix_len(
+	bytes: &[u8],
+	offset: usize,
+) -> BinResult<(u64, usize)> {
+	let first = read_u8_at(bytes, offset)?;
+	if first < 0x40 {
+		return Ok((u64::from(first), 1));
+	}
+	if first < 0x80 {
+		let second = read_u8_at(bytes, offset + 1)?;
+		let value = (u64::from(first & 0x3f) << 8) | u64::from(second);
+		if value < 0x40 {
+			return Err(non_canonical_length(value));
+		}
+		return Ok((value, 2));
+	}
+	read_varint_u64_at_multibyte(bytes, offset, first)
 }
 
 #[inline]
@@ -313,19 +313,9 @@ pub fn read_len_at_with_prefix_len(
 	bytes: &[u8],
 	offset: usize,
 ) -> BinResult<(usize, usize)> {
-	let first = read_u8_at(bytes, offset)?;
-	if first < 0x40 {
-		return Ok((usize::from(first), 1));
-	}
-	if first < 0x80 {
-		let second = read_u8_at(bytes, offset + 1)?;
-		let value = (usize::from(first & 0x3f) << 8) | usize::from(second);
-		if value < 0x40 {
-			return Err(non_canonical_length(value as u64));
-		}
-		return Ok((value, 2));
-	}
-	read_len_at_multibyte(bytes, offset, first)
+	let (value, prefix_len) = read_varint_u64_at_with_prefix_len(bytes, offset)?;
+	let len = usize::try_from(value).map_err(|_| length_overflow(value))?;
+	Ok((len, prefix_len))
 }
 
 #[inline]
@@ -333,20 +323,8 @@ pub fn read_varint_u32_at_with_prefix_len(
 	bytes: &[u8],
 	offset: usize,
 ) -> BinResult<(u32, usize)> {
-	let first = read_u8_at(bytes, offset)?;
-	if first < 0x40 {
-		return Ok((u32::from(first), 1));
-	}
-	if first < 0x80 {
-		let second = read_u8_at(bytes, offset + 1)?;
-		let value = (u32::from(first & 0x3f) << 8) | u32::from(second);
-		if value < 0x40 {
-			return Err(non_canonical_length(u64::from(value)));
-		}
-		return Ok((value, 2));
-	}
-	let (val, prefix_len) = read_varint_u64_at_multibyte(bytes, offset, first)?;
-	let val = u32::try_from(val).map_err(|_| length_overflow(val))?;
+	let (value, prefix_len) = read_varint_u64_at_with_prefix_len(bytes, offset)?;
+	let val = u32::try_from(value).map_err(|_| length_overflow(value))?;
 	Ok((val, prefix_len))
 }
 
@@ -374,17 +352,6 @@ fn read_varint_u64_at_multibyte(
 		value = (value << 8) | u64::from(*byte);
 	}
 	Ok((validate_varint_u64(value, tag)?, prefix_len))
-}
-
-#[cold]
-fn read_len_at_multibyte(
-	bytes: &[u8],
-	offset: usize,
-	first: u8,
-) -> BinResult<(usize, usize)> {
-	let (value, prefix_len) = read_varint_u64_at_multibyte(bytes, offset, first)?;
-	let len = usize::try_from(value).map_err(|_| length_overflow(value))?;
-	Ok((len, prefix_len))
 }
 
 #[inline]

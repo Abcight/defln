@@ -95,9 +95,10 @@ pub use reader::{BinReader, DEFAULT_MAX_DEPTH, DepthGuard, SafeCount};
 pub mod __private {
 	pub use crate::algorithms::{
 		ColumnarOptionAlgorithm, ColumnarResultAlgorithm, ColumnarSequenceAlgorithm,
-		ColumnarVecAlgorithm, PackedBoolArrayAlgorithm, PackedBoolSequenceAlgorithm,
-		StringCollectionAlgorithm, UnitEnumSequenceAlgorithm, count_bitmap_ones,
-		read_bit_at, write_bitmask_iter,
+		ColumnarVecAlgorithm, EnumTagIter, PackedBoolArrayAlgorithm,
+		PackedBoolSequenceAlgorithm, StringCollectionAlgorithm,
+		UnitEnumSequenceAlgorithm, count_bitmap_ones, read_bit_at,
+		read_enum_tags_and_tally, scan_enum_tags_at, write_bitmask_iter,
 	};
 	pub use crate::api::{
 		ColumnCursor, ColumnarSequence, ParColumnCursor, SequenceColumnExt,
