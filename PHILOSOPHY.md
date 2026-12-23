@@ -38,7 +38,7 @@ To me, this split is another false dichotomy, and I propose an "eat your cake an
 | **Typical trade-off** | No boilerplate and no sharp edges in user code, simple internals, fast adoption, evolution-focused mindset |
 | **Classic examples** | Your future work under this repository |
 
-Why? It's not the early 2000s anymore, and I fully believe that the Software Engineering space has matured deeply enough to support this exact philosophy. As the tooling gets better, so does our code, and as the combined knowledge and experience of the developers grows, so does our ability to produce better systems.
+Why? It's not the early 2000s anymore, and I fully believe that the Software Engineering space has matured enough to support this exact philosophy. As the tooling gets better, so does our code, and as the combined knowledge and experience of the developers grows, so does our ability to produce better systems.
 
 I believe these rules are more than reasonable by today's standards, and I expect them to be upheld.
 
@@ -50,5 +50,113 @@ Similarly, I think the rules pertaining to this repository should follow the sam
 
 This flexibility is what allows the high standard described in the previous section thrive, instead of suffocating your progress.
 
-**Hard rule:** While it may be fine for a given branch, including master, to be left in a dirty "working on convergence" state, any *release* commit/tag must be clean, meaning, as close to "right" as feasible.
+**Hard rule:** While it may be fine for a given branch, including master, to be left in a dirty "working on convergence" state, any *release* commit/tag must be clean, meaning, as close to "right" as feasible. Concretely, the *release* version must not deliberately surface any apparent "convergence debt" to the user. It is fine to make a mistake and fix it later, but it is *never* fine to plan deficiencies.
 
+## The Language Does Matter, So It Doesn't
+
+Software engineers will confidently proclaim that a programming language is merely a tool of expression and that it doesn't matter which one you choose, because software engineering goes deeper than such superficial choices.
+
+I think this is a truism, but not for the reasons most claim. Consider this snippet written in C#.
+
+```cs
+using System.Diagnostics;
+
+var timer = Stopwatch.StartNew();
+long total = 0;
+
+for (int i = 0; i < 100_000; i++) {
+    Node? head = null;
+
+    for (int j = 0; j < 1_000; j++)
+        head = new Node(j, head);
+
+    while (head != null) {
+        total += head.Value;
+        head = head.Next;
+    }
+}
+
+Console.WriteLine($"{total} in {timer.ElapsedMilliseconds} ms");
+
+record Node(int Value, Node? Next);
+```
+
+On my reference device, this takes about **0.68 seconds**. Here's the same algorithm in Rust.
+
+```rs
+use std::time::Instant;
+
+struct Node {
+    value: i32,
+    next: Option<Box<Node>>,
+}
+
+fn main() {
+    let timer = Instant::now();
+    let mut total = 0i64;
+
+    for _ in 0..100_000 {
+        let mut head = None;
+
+        for value in 0..1_000 {
+            head = Some(Box::new(Node { value, next: head }));
+        }
+
+        while let Some(node) = head {
+            total += node.value as i64;
+            head = node.next;
+        }
+    }
+
+    println!("{total} in {} ms", timer.elapsed().as_millis());
+}
+```
+
+On the same device, this takes about **3.8 seconds**. Both snippets are idiomatic and implement the same algorithm.
+
+Why is Rust slower here? Because this particular workload happens to lend itself exceptionally well to generational garbage collection. Indeed, let's take advantage of our knowledge of the lifetimes of these objects and switch to, say, bump allocation:
+
+```rs
+use bumpalo::Bump;
+use std::time::Instant;
+
+struct Node<'a> {
+    value: i32,
+    next: Option<&'a Node<'a>>,
+}
+
+fn main() {
+    let timer = Instant::now();
+    let mut arena = Bump::new();
+    let mut total = 0i64;
+
+    for _ in 0..100_000 {
+        let mut head: Option<&Node> = None;
+
+        for value in 0..1_000 {
+            head = Some(arena.alloc(Node { value, next: head }));
+        }
+
+        while let Some(node) = head {
+            total += node.value as i64;
+            head = node.next;
+        }
+
+        arena.reset();
+    }
+
+    println!("{total} in {} ms", timer.elapsed().as_millis());
+}
+```
+
+This takes about **0.17 seconds**, over **22 times as fast** as the first Rust snippet, and finally beats the C# example, where the choice of a well-fitted memory management strategy was made implicitly not by you, but by whoever at Microsoft said so.
+
+A programming language is more than "just a tool." Every programming language comes with a set of assumptions and decisions made on your behalf by the people who designed it. Languages come with runtimes, which may be as minimal as Rust's or constitute complex systems in their own right, as is the case with C# and .NET. The seemingly innocuous choice of a programming language can silently introduce a massive system into your architecture and fundamentally change the way you reason about your infrastructure.
+
+And yet, the better you understand these assumptions, the less constrained you are by them. In a sense, the more you understand why the language matters, the less the language matters.
+
+**Hard rule:** Rust is the primary language of this repository and should be used wherever possible. This uniformity simplifies architectural reasoning, code reuse, and allows any maintainer to confidently work on any crate they want to.
+
+I suggest keeping this whole section in mind. If you ever catch yourself thinking, "Java would be a better fit for this workload...", please, hold on to that thought. Why is that? What is it about Java that makes it well suited? Could the same benefits be achieved in Rust, as in the Bumpalo example?
+
+These are important questions. Please don't dismiss them simply because the choice of programming language has already been made.
