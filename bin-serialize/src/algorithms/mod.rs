@@ -9,7 +9,7 @@ use std::ops::Range;
 
 use crate::api::{
 	BinSerialize, BinaryArrayAlgorithm, BinarySequenceAlgorithm, ColumnarSequence,
-	FixedWidth, SequenceColumnExt, VecDequeCursor, advance_by_value,
+	FixedWidth, ParColumnCursor, SequenceColumnExt, VecDequeCursor, advance_by_value,
 	deserialize_column_scanning, deserialize_column_scanning_par, sealed,
 };
 use crate::direct::Fallback;
@@ -25,13 +25,32 @@ pub use fixed::{
 	PackedBoolSequenceAlgorithm, count_bitmap_ones, read_bit_at, write_bitmask_iter,
 };
 pub use length_prefixed::{ColumnarVecAlgorithm, StringCollectionAlgorithm};
-pub(crate) use length_prefixed::{
-	decode_owned_utf8, for_each_quic_len, validate_utf8,
-};
+pub(crate) use length_prefixed::{decode_owned_utf8, validate_utf8};
 pub use tagged::{
 	ColumnarOptionAlgorithm, ColumnarResultAlgorithm, EnumTagIter,
 	UnitEnumSequenceAlgorithm, read_enum_tags_and_tally, scan_enum_tags_at,
 };
+
+#[inline]
+fn split_optional_cursor<P: ParColumnCursor>(
+	cursor: Option<P>,
+	left_count: usize,
+	right_count: usize,
+	total: usize,
+) -> BinResult<(Option<P>, Option<P>)> {
+	if left_count == 0 {
+		Ok((None, cursor))
+	} else if right_count == 0 {
+		Ok((cursor, None))
+	} else {
+		let c = cursor.ok_or(BinError::UnexpectedEof {
+			needed: 1,
+			remaining: 0,
+		})?;
+		let (l, r) = c.split_at(left_count, total)?;
+		Ok((Some(l), Some(r)))
+	}
+}
 
 #[inline]
 pub(crate) fn try_init_array<T, E, const N: usize>(
@@ -110,6 +129,13 @@ impl<T: BinSerialize> SequenceColumnExt<T> for ScanningSequenceAlgorithm {
 		count: usize,
 	) -> BinResult<Vec<T::DeserTarget>> {
 		deserialize_column_scanning_par::<T>(reader, count)
+	}
+
+	fn deserialize_column(
+		reader: &mut BinReader<'_>,
+		count: usize,
+	) -> BinResult<Vec<T::DeserTarget>> {
+		deserialize_column_scanning::<T>(reader, count)
 	}
 }
 
@@ -389,15 +415,6 @@ impl<T: ColumnarSequence> SequenceColumnExt<T> for ColumnarSequenceAlgorithm {
 	#[inline]
 	fn min_column_bytes(count: usize) -> Option<usize> {
 		T::min_column_bytes(count)
-	}
-
-	#[inline]
-	fn column_size_hint<'a, I>(_values: I, count: usize) -> usize
-	where
-		T: 'a,
-		I: Iterator<Item = &'a T> + Clone,
-	{
-		T::min_column_bytes(count).unwrap_or(usize::MAX)
 	}
 
 	#[inline]

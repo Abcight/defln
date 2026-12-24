@@ -270,9 +270,14 @@ pub trait ColumnCursor: Sized {
 	type Item;
 
 	fn next_item(&mut self) -> BinResult<Self::Item>;
+
+	/// Read a contiguous run, allowing bulk copies for byte and fixed-width columns.
+	#[inline]
+	fn take_items(&mut self, count: usize) -> BinResult<Vec<Self::Item>> {
+		collect_cursor(self, count)
+	}
 }
 
-/// Drains `count` items from a validated [`ColumnCursor`] into a pre-sized `Vec`.
 #[inline]
 pub(crate) fn collect_cursor<C: ColumnCursor>(
 	cursor: &mut C,
@@ -281,7 +286,7 @@ pub(crate) fn collect_cursor<C: ColumnCursor>(
 	let mut out = Vec::with_capacity(count);
 	for _ in 0..count {
 		let item = cursor.next_item()?;
-		// Safe-Rust hint: proves `out.len() < out.capacity()` so LLVM elides `Vec::grow_one`.
+		// Prove spare capacity to LLVM so it can elide Vec::grow_one.
 		if out.len() == out.capacity() {
 			return Err(BinError::LengthOverflow(count as u64));
 		}
@@ -418,23 +423,6 @@ pub trait SequenceColumnExt<T: BinSerialize>: sealed::Sealed {
 		total
 	}
 
-	fn column_serialized_len_flattened_slices<'a, I>(
-		slices: I,
-		total_elems: usize,
-	) -> usize
-	where
-		T: 'a,
-		I: Iterator<Item = &'a [T]> + Clone,
-	{
-		if total_elems == 0 {
-			return 0;
-		}
-		Self::column_serialized_len(
-			slices.flat_map(|slice| slice.iter()),
-			total_elems,
-		)
-	}
-
 	fn column_serialized_len_at(
 		bytes: &[u8],
 		offset: usize,
@@ -447,34 +435,16 @@ pub trait SequenceColumnExt<T: BinSerialize>: sealed::Sealed {
 		reader: &mut BinReader<'_>,
 		count: usize,
 	) -> BinResult<Vec<T::DeserTarget>> {
-		deserialize_column_scanning::<T>(reader, count)
+		Self::open_cursor(reader, count)?.take_items(count)
 	}
 
 	fn deserialize_column_par(
 		reader: &mut BinReader<'_>,
 		count: usize,
 	) -> BinResult<Vec<T::DeserTarget>> {
-		Self::deserialize_column(reader, count)
-	}
-
-	fn deserialize_flattened_slices(
-		reader: &mut BinReader<'_>,
-		lengths_bytes: &[u8],
-		count: usize,
-		total_elems: usize,
-	) -> BinResult<Vec<Vec<T::DeserTarget>>> {
-		let flat = Self::deserialize_column(reader, total_elems)?;
-		split_flat_vec(flat, lengths_bytes, count)
-	}
-
-	fn deserialize_flattened_slices_par(
-		reader: &mut BinReader<'_>,
-		lengths_bytes: &[u8],
-		count: usize,
-		total_elems: usize,
-	) -> BinResult<Vec<Vec<T::DeserTarget>>> {
-		let flat = Self::deserialize_column_par(reader, total_elems)?;
-		split_flat_vec(flat, lengths_bytes, count)
+		Self::open_par_cursor(reader, count)?
+			.into_cursor()?
+			.take_items(count)
 	}
 
 	fn deserialize_column_element(
@@ -540,7 +510,7 @@ pub trait SequenceColumnExt<T: BinSerialize>: sealed::Sealed {
 		}
 		let len = range.len();
 		let mut cursor = Self::open_cursor_range(reader, count, range)?;
-		collect_cursor(&mut cursor, len)
+		cursor.take_items(len)
 	}
 
 	#[inline]
@@ -557,11 +527,7 @@ pub trait SequenceColumnExt<T: BinSerialize>: sealed::Sealed {
 		T: 'a,
 		I: Iterator<Item = &'a T> + Clone,
 	{
-		match T::WIRE_WIDTH {
-			WireWidth::Zero => 0,
-			WireWidth::Fixed(width) => count.saturating_mul(width.get()),
-			WireWidth::Variable => count,
-		}
+		Self::min_column_bytes(count).unwrap_or(usize::MAX)
 	}
 }
 
@@ -864,42 +830,6 @@ pub(crate) fn deserialize_column_element_scanning<T: BinSerialize>(
 	let item = T::deserialize(&mut reader)?;
 	ensure_progress::<T>(slice.len(), reader.remaining())?;
 	Ok(item)
-}
-
-pub(crate) fn split_flat_vec<T>(
-	mut flat: Vec<T>,
-	lengths_bytes: &[u8],
-	count: usize,
-) -> BinResult<Vec<Vec<T>>> {
-	let mut out = Vec::with_capacity(count);
-	let mut take_tail = |len: usize| -> BinResult<Vec<T>> {
-		let split_at =
-			flat.len().checked_sub(len).ok_or(BinError::UnexpectedEof {
-				needed: len,
-				remaining: flat.len(),
-			})?;
-		Ok(if len == 0 {
-			Vec::new()
-		} else {
-			flat.split_off(split_at)
-		})
-	};
-	if lengths_bytes.len() == count {
-		for &len_byte in lengths_bytes.iter().rev() {
-			out.push(take_tail(usize::from(len_byte))?);
-		}
-	} else {
-		let mut len_reader = BinReader::new(lengths_bytes);
-		let mut lens = Vec::with_capacity(count);
-		for _ in 0..count {
-			lens.push(read_len(&mut len_reader)?);
-		}
-		for len in lens.into_iter().rev() {
-			out.push(take_tail(len)?);
-		}
-	}
-	out.reverse();
-	Ok(out)
 }
 
 /// Selects how a fixed-length array `[T; N]` is encoded and decoded.

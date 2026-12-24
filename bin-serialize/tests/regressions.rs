@@ -29,6 +29,37 @@ enum FiveWayUnit {
 }
 
 #[test]
+fn nested_rows_share_one_bitmap_across_empty_and_multibyte_lengths() {
+	let mut middle = vec![None; 64];
+	middle[0] = Some(3u16);
+	middle[63] = Some(4);
+	let rows = vec![
+		vec![Some(1), None, Some(2)],
+		vec![],
+		middle,
+		vec![None, Some(5)],
+	];
+	let bytes = [
+		4, 3, 0, 0x40, 0x40, 2, // four lengths, including a two-byte 64
+		0x0d, 0, 0, 0, 0, 0, 0, 0, 0x14, // set bits 0, 2, 3, 66, 68
+		1, 0, 2, 0, 3, 0, 4, 0, 5, 0,
+	];
+	type Rows = Vec<Vec<Option<u16>>>;
+	assert_eq!(rows.to_bytes(), bytes);
+	assert_eq!(rows.serialized_len(), bytes.len());
+	assert_eq!(Rows::from_bytes(&bytes).unwrap(), rows);
+	assert_eq!(Rows::from_bytes_par(&bytes).unwrap(), rows);
+	for (index, row) in rows.iter().enumerate() {
+		let projected = deserialize_vec_element::<Vec<Option<u16>>>(&bytes, index);
+		assert_eq!(projected.as_ref().unwrap(), row);
+	}
+	for end in 0..bytes.len() {
+		assert!(Rows::from_bytes(&bytes[..end]).is_err());
+		assert!(Rows::from_bytes_par(&bytes[..end]).is_err());
+	}
+}
+
+#[test]
 fn option_nested_vecs_in_derived_rows() {
 	// Single-row Option<Vec<String>> in a derived struct.
 	#[derive(Debug, Clone, PartialEq, Eq, BinSerialize)]

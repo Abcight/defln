@@ -5,7 +5,7 @@ use std::ops::Range;
 
 use crate::api::{
 	BinSerialize, BinarySequenceAlgorithm, ColumnCursor, ParColumnCursor,
-	SequenceColumnExt, UnitEnumColumn, collect_cursor, sealed,
+	SequenceColumnExt, UnitEnumColumn, sealed,
 };
 use crate::direct::{
 	DirectEncode, DirectLayout, Fallback, Finish, OptionWriter, OutputRegion,
@@ -19,32 +19,11 @@ use crate::format::{
 };
 use crate::reader::BinReader;
 
-use super::ScanningSequenceAlgorithm;
 use super::fixed::{
 	BitmapCursor, BitmapSetBitScanner, count_bitmap_ones, read_bit_at,
 	write_bitmask_iter,
 };
-
-#[inline]
-fn split_optional_cursor<P: ParColumnCursor>(
-	cursor: Option<P>,
-	left_count: usize,
-	right_count: usize,
-	total: usize,
-) -> BinResult<(Option<P>, Option<P>)> {
-	if left_count == 0 {
-		Ok((None, cursor))
-	} else if right_count == 0 {
-		Ok((cursor, None))
-	} else {
-		let c = cursor.ok_or(BinError::UnexpectedEof {
-			needed: 1,
-			remaining: 0,
-		})?;
-		let (l, r) = c.split_at(left_count, total)?;
-		Ok((Some(l), Some(r)))
-	}
-}
+use super::{ScanningSequenceAlgorithm, split_optional_cursor};
 
 // ---------------------------------------------------------------------------
 // ColumnarOptionAlgorithm
@@ -895,37 +874,9 @@ impl<T: BinSerialize, E: BinSerialize> SequenceColumnExt<Result<T, E>>
 		Ok(cursor - offset)
 	}
 
-	fn deserialize_column(
-		reader: &mut BinReader<'_>,
-		count: usize,
-	) -> BinResult<Vec<Result<T::DeserTarget, E::DeserTarget>>> {
-		let mut cursor =
-			<Self as SequenceColumnExt<Result<T, E>>>::open_cursor(reader, count)?;
-		collect_cursor(&mut cursor, count)
-	}
-
-	fn deserialize_column_par(
-		reader: &mut BinReader<'_>,
-		count: usize,
-	) -> BinResult<Vec<Result<T::DeserTarget, E::DeserTarget>>> {
-		let mut cursor =
-			<Self as SequenceColumnExt<Result<T, E>>>::open_par_cursor(reader, count)?
-				.into_cursor()?;
-		collect_cursor(&mut cursor, count)
-	}
-
 	#[inline]
 	fn min_column_bytes(count: usize) -> Option<usize> {
 		Some(count.div_ceil(8))
-	}
-
-	#[inline]
-	fn column_size_hint<'a, I>(_values: I, count: usize) -> usize
-	where
-		Result<T, E>: 'a,
-		I: Iterator<Item = &'a Result<T, E>> + Clone,
-	{
-		count.div_ceil(8)
 	}
 
 	fn deserialize_column_element(
@@ -1458,6 +1409,13 @@ impl<T: UnitEnumColumn> SequenceColumnExt<T> for UnitEnumSequenceAlgorithm {
 			);
 		}
 		Ok(out)
+	}
+
+	fn deserialize_column_par(
+		reader: &mut BinReader<'_>,
+		count: usize,
+	) -> BinResult<Vec<T>> {
+		<Self as SequenceColumnExt<T>>::deserialize_column(reader, count)
 	}
 
 	fn deserialize_column_element(
