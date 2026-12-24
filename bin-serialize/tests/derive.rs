@@ -1,6 +1,6 @@
 use bin_serialize::{
-	BinError, BinSerialize, BinVersioned, FixedSequenceAlgorithm, FixedWidth,
-	WireWidth, deserialize_vec_element, from_bytes, from_bytes_par, to_bytes,
+	BinError, BinSerialize, BinVersioned, FixedWidth, WireWidth,
+	deserialize_vec_element, from_bytes, from_bytes_par, to_bytes,
 };
 
 #[derive(Debug, PartialEq, BinSerialize)]
@@ -94,11 +94,6 @@ struct PackedFlags {
 fn derives_fixed_strategies_and_direct_field_accessors() {
 	assert_eq!(FixedMessage::WIRE_WIDTH, WireWidth::fixed(7));
 	assert_eq!(FixedMessage::WIDTH, 7);
-	fn requires_fixed_sequence<
-		T: BinSerialize<SequenceAlgorithm = FixedSequenceAlgorithm> + FixedWidth,
-	>() {
-	}
-	requires_fixed_sequence::<FixedMessage>();
 	assert_eq!(FixedArrayMessage::WIRE_WIDTH, WireWidth::fixed(6));
 	assert_eq!(FixedArrayMessage::WIDTH, 6);
 

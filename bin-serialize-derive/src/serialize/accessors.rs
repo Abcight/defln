@@ -15,7 +15,7 @@ fn vis_path_segments(path: &syn::Path) -> Vec<String> {
 		.collect()
 }
 
-pub(crate) fn effective_accessor_vis(
+fn effective_accessor_vis(
 	struct_vis: &syn::Visibility,
 	field_vis: &syn::Visibility,
 ) -> syn::Visibility {
@@ -67,7 +67,7 @@ pub(crate) fn effective_accessor_vis(
 	}
 }
 
-pub(crate) fn expand_field_accessors_impl(
+pub(super) fn expand_field_accessors_impl(
 	input: &DeriveInput,
 	options: &SerializeTypeOptions,
 	parallel_struct_enabled: bool,

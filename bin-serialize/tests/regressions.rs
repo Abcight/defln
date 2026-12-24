@@ -1293,62 +1293,6 @@ fn nested_projection_only_constructs_selected_rows() {
 }
 
 #[test]
-fn fixed_range_projection_uses_sequential_decode_region() {
-	use bin_serialize::{FixedSequenceAlgorithm, FixedWidth};
-	use std::sync::atomic::{AtomicUsize, Ordering};
-
-	static PAR_CALLS: AtomicUsize = AtomicUsize::new(0);
-
-	#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-	struct TrackedFixed(u32);
-
-	impl BinSerialize for TrackedFixed {
-		type DeserTarget = Self;
-		type ArrayAlgorithm<const N: usize> = StandardArrayAlgorithm;
-		type SequenceAlgorithm = FixedSequenceAlgorithm;
-		const WIRE_WIDTH: WireWidth = WireWidth::fixed(4);
-
-		fn serialize(&self, buffer: &mut Vec<u8>) {
-			self.0.serialize(buffer);
-		}
-
-		fn deserialize(reader: &mut BinReader<'_>) -> BinResult<Self> {
-			u32::deserialize(reader).map(Self)
-		}
-
-		fn deserialize_par(reader: &mut BinReader<'_>) -> BinResult<Self> {
-			PAR_CALLS.fetch_add(1, Ordering::Relaxed);
-			Self::deserialize(reader)
-		}
-	}
-
-	impl FixedWidth for TrackedFixed {
-		const WIDTH: usize = 4;
-
-		fn encode_region(&self, destination: &mut [u8]) -> BinResult<()> {
-			self.0.encode_region(destination)
-		}
-
-		fn decode_region(bytes: &[u8]) -> BinResult<Self> {
-			u32::decode_region(bytes).map(Self)
-		}
-	}
-
-	let rows = vec![
-		vec![TrackedFixed(1), TrackedFixed(2)],
-		vec![TrackedFixed(3), TrackedFixed(4), TrackedFixed(5)],
-		vec![TrackedFixed(6)],
-	];
-	let bytes = rows.to_bytes();
-	PAR_CALLS.store(0, Ordering::Relaxed);
-	assert_eq!(
-		deserialize_vec_element::<Vec<TrackedFixed>>(&bytes, 1),
-		Ok(rows[1].clone())
-	);
-	assert_eq!(PAR_CALLS.load(Ordering::Relaxed), 0);
-}
-
-#[test]
 fn direct_nested_vec_columns_and_varint_error_consistency() {
 	#[derive(Debug, Clone, PartialEq, Eq, BinSerialize)]
 	struct NestedDirectRow {

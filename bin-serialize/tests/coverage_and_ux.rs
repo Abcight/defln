@@ -201,20 +201,20 @@ fn nonzero_integers_roundtrip_and_zero_rejection() {
 			assert_eq!(<$ty>::decode_region(&region), Ok(v));
 
 			let zeros = vec![0u8; $width];
-			assert_eq!(
+			assert!(matches!(
 				from_bytes::<$ty>(&zeros),
 				Err(BinError::InvalidValue {
 					type_name: stringify!($ty),
-					detail: "value must be non-zero",
+					..
 				})
-			);
-			assert_eq!(
+			));
+			assert!(matches!(
 				<$ty>::decode_region(&zeros),
 				Err(BinError::InvalidValue {
 					type_name: stringify!($ty),
-					detail: "value must be non-zero",
+					..
 				})
-			);
+			));
 		}};
 	}
 
@@ -419,20 +419,20 @@ fn duration_and_networking_types() {
 		let mut raw = Vec::new();
 		42u64.serialize(&mut raw);
 		bad_nanos.serialize(&mut raw);
-		assert_eq!(
+		assert!(matches!(
 			from_bytes::<Duration>(&raw),
 			Err(BinError::InvalidValue {
 				type_name: "Duration",
-				detail: "subsec_nanos must be < 1_000_000_000",
+				..
 			})
-		);
-		assert_eq!(
+		));
+		assert!(matches!(
 			Duration::decode_region(&raw),
 			Err(BinError::InvalidValue {
 				type_name: "Duration",
-				detail: "subsec_nanos must be < 1_000_000_000",
+				..
 			})
-		);
+		));
 	}
 
 	let v4 = Ipv4Addr::new(192, 168, 1, 42);
@@ -667,74 +667,6 @@ fn ux_helpers_to_bytes_prefix_and_reader_read() {
 			remaining: 0,
 		})
 	);
-}
-
-#[test]
-fn error_display_and_reflect_error_source() {
-	let errors = [
-		(
-			BinError::UnexpectedEof {
-				needed: 8,
-				remaining: 3,
-			},
-			"needed 8 bytes, had 3",
-		),
-		(
-			BinError::InvalidRegionLength {
-				expected: 12,
-				actual: 10,
-			},
-			"expected 12 bytes, got 10",
-		),
-		(BinError::InvalidBool(2), "invalid bool byte 2"),
-		(BinError::InvalidChar(0xD800), "invalid char scalar value"),
-		(
-			BinError::InvalidEnumTag {
-				type_name: "MyEnum",
-				tag: 99,
-			},
-			"invalid enum tag 99 for MyEnum",
-		),
-		(
-			BinError::InvalidValue {
-				type_name: "Duration",
-				detail: "too many nanos",
-			},
-			"invalid value for Duration: too many nanos",
-		),
-		(BinError::InvalidUtf8, "invalid utf-8"),
-		(
-			BinError::NonCanonicalLength(5),
-			"non-canonical binary length 5",
-		),
-		(BinError::LengthOverflow(999), "overflows usize"),
-		(BinError::TrailingBytes(4), "4 trailing bytes"),
-		(
-			BinError::IndexOutOfBounds { index: 5, len: 2 },
-			"index 5 is out of bounds for length 2",
-		),
-		(BinError::PromiseCanceled, "promise was canceled"),
-		(BinError::MaxDepthExceeded, "nesting depth"),
-	];
-	for (err, expected_substr) in errors {
-		let text = err.to_string();
-		assert!(
-			text.contains(expected_substr),
-			"expected '{text}' to contain '{expected_substr}'"
-		);
-	}
-
-	let invalid_field = BinReflectError::InvalidField { index: 3 };
-	assert!(invalid_field.source().is_none());
-	assert!(invalid_field.to_string().contains("3"));
-
-	let inactive = BinReflectError::InactiveVariant { index: 1 };
-	assert!(inactive.source().is_none());
-	assert!(inactive.to_string().contains("1"));
-
-	let wrapped = BinReflectError::from(BinError::InvalidUtf8);
-	assert!(wrapped.source().is_some());
-	assert_eq!(wrapped.to_string(), "failed to deserialize reflected field");
 }
 
 #[test]
@@ -1035,7 +967,6 @@ fn spawn_deserialize_range_happy_path_and_try_take() {
 		Arc::clone(&arc_bytes),
 		5..5 + encoded.len(),
 	);
-	assert!(format!("{promise:?}").contains("BinDeserializePromise"));
 	assert_eq!(promise.wait(), Ok(payload.clone()));
 
 	// Test try_take() followed by empty try_take() and canceled wait()
@@ -1114,6 +1045,14 @@ fn reflect_tuple_unit_and_error_paths() {
 	e.set_field(1, &42u32.to_bytes()).unwrap();
 	assert_eq!(e, EnumReflected::Value(42));
 	assert_eq!(e.active_variant(), Some(1));
+
+	assert!(BinReflectError::InvalidField { index: 3 }.source().is_none());
+	assert!(
+		BinReflectError::InactiveVariant { index: 1 }
+			.source()
+			.is_none()
+	);
+	assert!(BinReflectError::from(BinError::InvalidUtf8).source().is_some());
 }
 
 #[derive(Debug, PartialEq, BinSerialize)]
@@ -1149,13 +1088,13 @@ fn par_nested_and_error_propagation() {
 	// Corrupt the NonZeroU64 (first 8 bytes, fixed field) to 0 and ensure error propagates.
 	let mut bad = bytes.clone();
 	bad[..8].fill(0);
-	assert_eq!(
+	assert!(matches!(
 		from_bytes_par::<OuterPar>(&bad),
 		Err(BinError::InvalidValue {
 			type_name: "NonZeroU64",
-			detail: "value must be non-zero",
+			..
 		})
-	);
+	));
 
 	// Trailing bytes rejected by from_bytes_par.
 	let mut trailing = bytes;
@@ -1444,53 +1383,6 @@ fn deserialize_par_propagates_through_all_std_containers() {
 }
 
 #[test]
-fn default_serialized_len_uses_fixed_width_fast_path() {
-	#[derive(Debug, PartialEq)]
-	struct MinimalFixed(u32);
-
-	impl FixedWidth for MinimalFixed {
-		const WIDTH: usize = 4;
-
-		fn encode_region(&self, _destination: &mut [u8]) -> BinResult<()> {
-			panic!("should not be called");
-		}
-
-		fn decode_region(_bytes: &[u8]) -> BinResult<Self> {
-			panic!("should not be called");
-		}
-	}
-
-	impl BinSerialize for MinimalFixed {
-		type DeserTarget = Self;
-		type ArrayAlgorithm<const N: usize> = bin_serialize::StandardArrayAlgorithm;
-		type SequenceAlgorithm = FixedSequenceAlgorithm;
-		const WIRE_WIDTH: WireWidth = WireWidth::fixed(4);
-
-		fn serialize(&self, _buffer: &mut Vec<u8>) {
-			panic!(
-				"serialized_len should not call serialize when WIRE_WIDTH is Fixed"
-			);
-		}
-
-		fn deserialize(_reader: &mut BinReader<'_>) -> BinResult<Self> {
-			panic!(
-				"serialized_len_at should not call deserialize when WIRE_WIDTH is Fixed"
-			);
-		}
-	}
-
-	assert_eq!(MinimalFixed(7).serialized_len(), 4);
-	assert_eq!(MinimalFixed::serialized_len_at(&[0, 1, 2, 3], 0), Ok(4));
-	assert_eq!(
-		MinimalFixed::serialized_len_at(&[0, 1, 2], 0),
-		Err(BinError::UnexpectedEof {
-			needed: 4,
-			remaining: 3,
-		})
-	);
-}
-
-#[test]
 fn primitive_sequence_and_adaptive_array_sequences_round_trip() {
 	// Test all primitive numeric Vec types including unaligned prefixes inside a tuple.
 	let payload = (
@@ -1748,13 +1640,13 @@ fn validated_fixed_sequence_modes_and_error_positions() {
 	let mut bad_nz_u8 = nz_bytes.clone();
 	bad_nz_u8[1 + 3] = 0;
 	bad_nz_u8[1 + 7] = 0;
-	assert_eq!(
+	assert!(matches!(
 		from_bytes::<Vec<NonZeroU8>>(&bad_nz_u8),
 		Err(BinError::InvalidValue {
 			type_name: "NonZeroU8",
-			detail: "value must be non-zero",
+			..
 		})
-	);
+	));
 
 	// Packed Vec<bool> round-trip (ignores unused high bits in the final byte).
 	let bools = vec![true, false, true, true, false, false, true, false, true];

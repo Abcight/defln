@@ -11,9 +11,7 @@ use crate::attrs::{
 };
 use crate::bounds::add_serialize_bounds;
 
-#[cfg(test)]
-pub(crate) use accessors::effective_accessor_vis;
-pub(crate) use accessors::expand_field_accessors_impl;
+use accessors::expand_field_accessors_impl;
 
 pub(crate) struct SerializeMethods {
 	pub(crate) sequence_algorithm: proc_macro2::TokenStream,
