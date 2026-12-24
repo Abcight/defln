@@ -26,10 +26,7 @@ fn bin_format_derives_serialize_and_reflect() {
 	let replacement = to_bytes(&42u32);
 	sample.set_field(0, &replacement).expect("set id field");
 	assert_eq!(sample.id, 42);
-	assert_eq!(
-		from_bytes::<ReflectSample>(&to_bytes(&sample)),
-		Ok(sample)
-	);
+	assert_eq!(from_bytes::<ReflectSample>(&to_bytes(&sample)), Ok(sample));
 }
 
 #[derive(Debug, Clone, PartialEq, BinFormat)]

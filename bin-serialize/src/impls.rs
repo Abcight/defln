@@ -18,9 +18,9 @@ use std::time::Duration;
 use crate::algorithms::{
 	ByteSequenceAlgorithm, ColumnarOptionAlgorithm, ColumnarResultAlgorithm,
 	ColumnarSequenceAlgorithm, ColumnarVecAlgorithm, FixedSequenceAlgorithm,
-	PackedBoolArrayAlgorithm, PackedBoolSequenceAlgorithm,
-	ScanningSequenceAlgorithm, StandardArrayAlgorithm, StringCollectionAlgorithm,
-	decode_owned_utf8, validate_utf8,
+	PackedBoolArrayAlgorithm, PackedBoolSequenceAlgorithm, ScanningSequenceAlgorithm,
+	StandardArrayAlgorithm, StringCollectionAlgorithm, decode_owned_utf8,
+	validate_utf8,
 };
 use crate::api::{
 	BinSerialize, BinaryArrayAlgorithm, BinarySequenceAlgorithm, ColumnCursor,
@@ -421,10 +421,13 @@ impl<T: BinSerialize, const N: usize> BinSerialize for [T; N] {
 }
 
 impl<T: FixedWidth, const N: usize> FixedWidth for [T; N] {
-	const WIDTH: usize = match <T::ArrayAlgorithm<N> as BinaryArrayAlgorithm<T, N>>::WIRE_WIDTH.as_fixed() {
-		Some(width) => width,
-		None => panic!("fixed array byte width overflows usize"),
-	};
+	const WIDTH: usize =
+		match <T::ArrayAlgorithm<N> as BinaryArrayAlgorithm<T, N>>::WIRE_WIDTH
+			.as_fixed()
+		{
+			Some(width) => width,
+			None => panic!("fixed array byte width overflows usize"),
+		};
 
 	#[inline]
 	fn encode_region(&self, destination: &mut [u8]) -> BinResult<()> {
@@ -823,7 +826,8 @@ fn serialize_iter_map<'a, K: BinSerialize + 'a, V: BinSerialize + 'a>(
 	let len = iter.len();
 	if let Some(entry_width) = const { pair_wire_width::<K, V>() }.as_fixed() {
 		buffer.reserve(
-			serialized_len_prefix(len).saturating_add(len.saturating_mul(entry_width)),
+			serialized_len_prefix(len)
+				.saturating_add(len.saturating_mul(entry_width)),
 		);
 	}
 	write_len(buffer, len);

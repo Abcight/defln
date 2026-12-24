@@ -80,8 +80,7 @@ fn scan_lengths_range<'a>(
 	let bytes = reader.rest();
 	ensure_len_at(bytes, 0, count)?;
 	let candidate = &bytes[..count];
-	if candidate.iter().copied().max().unwrap_or(0) < 0x40
-		&& count <= usize::MAX / 64
+	if candidate.iter().copied().max().unwrap_or(0) < 0x40 && count <= usize::MAX / 64
 	{
 		let sum = |s: &[u8]| -> usize { s.iter().map(|&b| usize::from(b)).sum() };
 		let start = sum(&candidate[..range.start]);
@@ -115,7 +114,12 @@ fn scan_lengths_range<'a>(
 		item_end = item_start;
 	}
 	let encoded = reader.read_exact(cursor)?;
-	Ok((&encoded[sel_start..sel_end], false, total, item_start..item_end))
+	Ok((
+		&encoded[sel_start..sel_end],
+		false,
+		total,
+		item_start..item_end,
+	))
 }
 
 fn write_quic_lengths<I>(lens: I, count: usize, buffer: &mut Vec<u8>) -> usize
@@ -430,7 +434,11 @@ impl<const N: usize> BinaryArrayAlgorithm<String, N> for StringCollectionAlgorit
 	}
 
 	fn serialized_len_at(bytes: &[u8], offset: usize) -> BinResult<usize> {
-		len_at_via_skip(bytes, offset, <Self as BinaryArrayAlgorithm<String, N>>::skip)
+		len_at_via_skip(
+			bytes,
+			offset,
+			<Self as BinaryArrayAlgorithm<String, N>>::skip,
+		)
 	}
 
 	fn skip(reader: &mut BinReader<'_>) -> BinResult<()> {
@@ -824,7 +832,8 @@ impl<T: BinSerialize> SequenceColumnExt<Vec<T>> for ColumnarVecAlgorithm {
 		let mut prefixes_len = 0usize;
 		let mut total_elems = 0usize;
 		for v in values.clone() {
-			prefixes_len = prefixes_len.saturating_add(serialized_len_prefix(v.len()));
+			prefixes_len =
+				prefixes_len.saturating_add(serialized_len_prefix(v.len()));
 			total_elems = total_elems.saturating_add(v.len());
 		}
 		if total_elems == 0 {

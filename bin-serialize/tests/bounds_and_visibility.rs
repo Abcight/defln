@@ -541,9 +541,7 @@ fn custom_bounds_const_generics_lifetimes_and_generic_versioned_work() {
 		cached: ConditionalDefault(99u16),
 	};
 	assert_eq!(
-		from_bytes::<CustomExplicitBoundStruct<u32, u16>>(
-			&to_bytes(&explicit)
-		),
+		from_bytes::<CustomExplicitBoundStruct<u32, u16>>(&to_bytes(&explicit)),
 		Ok(CustomExplicitBoundStruct {
 			value: 12,
 			cached: ConditionalDefault(0),
@@ -554,17 +552,17 @@ fn custom_bounds_const_generics_lifetimes_and_generic_versioned_work() {
 		items: [1, 2],
 		_marker: PhantomData,
 	};
-	assert_eq!(<FixedWithConstAndLifetime<'_>>::WIRE_WIDTH, WireWidth::fixed(8));
 	assert_eq!(
-		from_bytes::<FixedWithConstAndLifetime<'_>>(
-			&to_bytes(&fixed_default)
-		),
+		<FixedWithConstAndLifetime<'_>>::WIRE_WIDTH,
+		WireWidth::fixed(8)
+	);
+	assert_eq!(
+		from_bytes::<FixedWithConstAndLifetime<'_>>(&to_bytes(&fixed_default)),
 		Ok(fixed_default)
 	);
 
 	let v1 = GenericVersioned::V1(VersionV1(String::from("migrated")));
-	let decoded =
-		from_bytes::<GenericVersioned<String>>(&to_bytes(&v1)).unwrap();
+	let decoded = from_bytes::<GenericVersioned<String>>(&to_bytes(&v1)).unwrap();
 	assert_eq!(
 		decoded.latest(),
 		VersionV2 {
@@ -574,9 +572,8 @@ fn custom_bounds_const_generics_lifetimes_and_generic_versioned_work() {
 	);
 
 	let tuple_latest = TupleLatestVersioned::Latest((7, NonSendValue(Rc::new(3))));
-	let decoded_tuple = from_bytes::<TupleLatestVersioned<NonSendValue>>(
-		&to_bytes(&tuple_latest),
-	)
-	.unwrap();
+	let decoded_tuple =
+		from_bytes::<TupleLatestVersioned<NonSendValue>>(&to_bytes(&tuple_latest))
+			.unwrap();
 	assert_eq!(decoded_tuple.latest(), (7, NonSendValue(Rc::new(3))));
 }

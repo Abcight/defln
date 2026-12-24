@@ -1046,13 +1046,21 @@ fn reflect_tuple_unit_and_error_paths() {
 	assert_eq!(e, EnumReflected::Value(42));
 	assert_eq!(e.active_variant(), Some(1));
 
-	assert!(BinReflectError::InvalidField { index: 3 }.source().is_none());
+	assert!(
+		BinReflectError::InvalidField { index: 3 }
+			.source()
+			.is_none()
+	);
 	assert!(
 		BinReflectError::InactiveVariant { index: 1 }
 			.source()
 			.is_none()
 	);
-	assert!(BinReflectError::from(BinError::InvalidUtf8).source().is_some());
+	assert!(
+		BinReflectError::from(BinError::InvalidUtf8)
+			.source()
+			.is_some()
+	);
 }
 
 #[derive(Debug, PartialEq, BinSerialize)]
@@ -1192,10 +1200,7 @@ fn deserialize_par_propagates_through_all_std_containers() {
 
 	check(1, &|| {
 		let v = Some(TrackedPar(1));
-		assert_eq!(
-			from_bytes_par::<Option<TrackedPar>>(&to_bytes(&v)),
-			Ok(v)
-		);
+		assert_eq!(from_bytes_par::<Option<TrackedPar>>(&to_bytes(&v)), Ok(v));
 	});
 	check(1, &|| {
 		let v: Result<TrackedPar, TrackedPar> = Ok(TrackedPar(2));
@@ -1213,45 +1218,27 @@ fn deserialize_par_propagates_through_all_std_containers() {
 	});
 	check(1, &|| {
 		let v = Box::new(TrackedPar(4));
-		assert_eq!(
-			from_bytes_par::<Box<TrackedPar>>(&to_bytes(&v)),
-			Ok(v)
-		);
+		assert_eq!(from_bytes_par::<Box<TrackedPar>>(&to_bytes(&v)), Ok(v));
 	});
 	check(1, &|| {
 		let v = Arc::new(TrackedPar(5));
-		assert_eq!(
-			from_bytes_par::<Arc<TrackedPar>>(&to_bytes(&v)),
-			Ok(v)
-		);
+		assert_eq!(from_bytes_par::<Arc<TrackedPar>>(&to_bytes(&v)), Ok(v));
 	});
 	check(1, &|| {
 		let v = Rc::new(TrackedPar(6));
-		assert_eq!(
-			from_bytes_par::<Rc<TrackedPar>>(&to_bytes(&v)),
-			Ok(v)
-		);
+		assert_eq!(from_bytes_par::<Rc<TrackedPar>>(&to_bytes(&v)), Ok(v));
 	});
 	check(2, &|| {
 		let v = vec![TrackedPar(7), TrackedPar(8)];
-		assert_eq!(
-			from_bytes_par::<Vec<TrackedPar>>(&to_bytes(&v)),
-			Ok(v)
-		);
+		assert_eq!(from_bytes_par::<Vec<TrackedPar>>(&to_bytes(&v)), Ok(v));
 	});
 	check(2, &|| {
 		let v = vec![TrackedFixedPar(9), TrackedFixedPar(10)];
-		assert_eq!(
-			from_bytes_par::<Vec<TrackedFixedPar>>(&to_bytes(&v)),
-			Ok(v)
-		);
+		assert_eq!(from_bytes_par::<Vec<TrackedFixedPar>>(&to_bytes(&v)), Ok(v));
 	});
 	check(2, &|| {
 		let v = [TrackedPar(11), TrackedPar(12)];
-		assert_eq!(
-			from_bytes_par::<[TrackedPar; 2]>(&to_bytes(&v)),
-			Ok(v)
-		);
+		assert_eq!(from_bytes_par::<[TrackedPar; 2]>(&to_bytes(&v)), Ok(v));
 	});
 	check(2, &|| {
 		let v = vec![[TrackedFixedPar(13), TrackedFixedPar(14)]];
@@ -1271,31 +1258,19 @@ fn deserialize_par_propagates_through_all_std_containers() {
 	check(2, &|| {
 		let v: Box<[TrackedPar]> =
 			vec![TrackedPar(17), TrackedPar(18)].into_boxed_slice();
-		assert_eq!(
-			from_bytes_par::<Box<[TrackedPar]>>(&to_bytes(&v)),
-			Ok(v)
-		);
+		assert_eq!(from_bytes_par::<Box<[TrackedPar]>>(&to_bytes(&v)), Ok(v));
 	});
 	check(2, &|| {
 		let v: Arc<[TrackedPar]> = Arc::from(vec![TrackedPar(19), TrackedPar(20)]);
-		assert_eq!(
-			from_bytes_par::<Arc<[TrackedPar]>>(&to_bytes(&v)),
-			Ok(v)
-		);
+		assert_eq!(from_bytes_par::<Arc<[TrackedPar]>>(&to_bytes(&v)), Ok(v));
 	});
 	check(2, &|| {
 		let v: Rc<[TrackedPar]> = Rc::from(vec![TrackedPar(21), TrackedPar(22)]);
-		assert_eq!(
-			from_bytes_par::<Rc<[TrackedPar]>>(&to_bytes(&v)),
-			Ok(v)
-		);
+		assert_eq!(from_bytes_par::<Rc<[TrackedPar]>>(&to_bytes(&v)), Ok(v));
 	});
 	check(2, &|| {
 		let v = VecDeque::from([TrackedPar(23), TrackedPar(24)]);
-		assert_eq!(
-			from_bytes_par::<VecDeque<TrackedPar>>(&to_bytes(&v)),
-			Ok(v)
-		);
+		assert_eq!(from_bytes_par::<VecDeque<TrackedPar>>(&to_bytes(&v)), Ok(v));
 	});
 	check(2, &|| {
 		let v = LinkedList::from([TrackedPar(25), TrackedPar(26)]);
@@ -1316,32 +1291,21 @@ fn deserialize_par_propagates_through_all_std_containers() {
 		let mut v = BTreeMap::new();
 		v.insert(TrackedPar(29), TrackedPar(30));
 		assert_eq!(
-			from_bytes_par::<BTreeMap<TrackedPar, TrackedPar>>(
-				&to_bytes(&v)
-			),
+			from_bytes_par::<BTreeMap<TrackedPar, TrackedPar>>(&to_bytes(&v)),
 			Ok(v)
 		);
 	});
 	check(2, &|| {
 		let v = HashSet::from([TrackedPar(31), TrackedPar(32)]);
-		assert_eq!(
-			from_bytes_par::<HashSet<TrackedPar>>(&to_bytes(&v)),
-			Ok(v)
-		);
+		assert_eq!(from_bytes_par::<HashSet<TrackedPar>>(&to_bytes(&v)), Ok(v));
 	});
 	check(2, &|| {
 		let v = BTreeSet::from([TrackedPar(33), TrackedPar(34)]);
-		assert_eq!(
-			from_bytes_par::<BTreeSet<TrackedPar>>(&to_bytes(&v)),
-			Ok(v)
-		);
+		assert_eq!(from_bytes_par::<BTreeSet<TrackedPar>>(&to_bytes(&v)), Ok(v));
 	});
 	check(2, &|| {
 		let v = TrackedPar(35)..TrackedPar(36);
-		assert_eq!(
-			from_bytes_par::<Range<TrackedPar>>(&to_bytes(&v)),
-			Ok(v)
-		);
+		assert_eq!(from_bytes_par::<Range<TrackedPar>>(&to_bytes(&v)), Ok(v));
 	});
 	check(2, &|| {
 		let v = TrackedPar(37)..=TrackedPar(38);
@@ -1359,10 +1323,7 @@ fn deserialize_par_propagates_through_all_std_containers() {
 	});
 	check(1, &|| {
 		let v = ..TrackedPar(40);
-		assert_eq!(
-			from_bytes_par::<RangeTo<TrackedPar>>(&to_bytes(&v)),
-			Ok(v)
-		);
+		assert_eq!(from_bytes_par::<RangeTo<TrackedPar>>(&to_bytes(&v)), Ok(v));
 	});
 	check(1, &|| {
 		let v = ..=TrackedPar(41);
@@ -1374,9 +1335,7 @@ fn deserialize_par_propagates_through_all_std_containers() {
 	check(3, &|| {
 		let v = (TrackedPar(42), TrackedPar(43), TrackedPar(44));
 		assert_eq!(
-			from_bytes_par::<(TrackedPar, TrackedPar, TrackedPar)>(
-				&to_bytes(&v)
-			),
+			from_bytes_par::<(TrackedPar, TrackedPar, TrackedPar)>(&to_bytes(&v)),
 			Ok(v)
 		);
 	});

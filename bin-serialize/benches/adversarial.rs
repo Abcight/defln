@@ -483,8 +483,8 @@ mod missing_fixed_and_tuples {
 
 	#[divan::bench]
 	fn decode_tuple_bincode_fixed(bencher: Bencher) {
-		let bytes = bincode::encode_to_vec(tuple_rows(4_096), BINCODE_FIXED)
-			.expect("encode");
+		let bytes =
+			bincode::encode_to_vec(tuple_rows(4_096), BINCODE_FIXED).expect("encode");
 		bencher
 			.counter(ItemsCount::new(4_096usize))
 			.bench_local(|| {
@@ -780,9 +780,8 @@ mod malformed_rejection {
 
 	#[divan::bench]
 	fn invalid_bool_at_end_bincode_fixed(bencher: Bencher) {
-		let mut bytes =
-			bincode::encode_to_vec(fixed_messages(65_536), BINCODE_FIXED)
-				.expect("encode");
+		let mut bytes = bincode::encode_to_vec(fixed_messages(65_536), BINCODE_FIXED)
+			.expect("encode");
 		let last = bytes.len() - 1;
 		bytes[last] = 2;
 		assert!(

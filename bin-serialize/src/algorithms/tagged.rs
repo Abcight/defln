@@ -73,7 +73,8 @@ impl<T: BinSerialize> DirectEncode<Option<T>> for OptionDirect<T> {
 		<<T::SequenceAlgorithm as SequenceColumnExt<T>>::Direct as DirectEncode<T>>::Writer<'a>,
 	>;
 	const LAYOUT: DirectLayout =
-		if <T::SequenceAlgorithm as SequenceColumnExt<T>>::Direct::LAYOUT.supported() {
+		if <T::SequenceAlgorithm as SequenceColumnExt<T>>::Direct::LAYOUT.supported()
+		{
 			DirectLayout::Measured
 		} else {
 			DirectLayout::Fallback
@@ -98,7 +99,11 @@ impl<T: BinSerialize> DirectEncode<Option<T>> for OptionDirect<T> {
 	}
 
 	#[inline]
-	fn init_writer<'a>(&self, dst: OutputRegion<'a>, count: usize) -> Self::Writer<'a> {
+	fn init_writer<'a>(
+		&self,
+		dst: OutputRegion<'a>,
+		count: usize,
+	) -> Self::Writer<'a> {
 		let (bitmap_dst, inner_dst) = dst.split(count.div_ceil(8));
 		let inner = if self.some_count == 0 {
 			Default::default()
@@ -170,7 +175,8 @@ impl<C: ColumnCursor> ColumnCursor for OptionCursor<'_, C> {
 
 	#[inline]
 	fn take_items(&mut self, count: usize) -> BinResult<Vec<Self::Item>> {
-		if const { std::mem::size_of::<Self::Item>() > 1024 } && self.inner.is_some() {
+		if const { std::mem::size_of::<Self::Item>() > 1024 } && self.inner.is_some()
+		{
 			return collect_cursor(self, count);
 		}
 		let Some(bitmap) = self.bitmap.take_aligned(count) else {
@@ -256,8 +262,10 @@ fn open_option_cursor<'a, T: BinSerialize, C>(
 impl<T: BinSerialize> SequenceColumnExt<Option<T>> for ColumnarOptionAlgorithm {
 	type Cursor<'a> =
 		OptionCursor<'a, <T::SequenceAlgorithm as SequenceColumnExt<T>>::Cursor<'a>>;
-	type ParCursor<'a> =
-		OptionCursor<'a, <T::SequenceAlgorithm as SequenceColumnExt<T>>::ParCursor<'a>>;
+	type ParCursor<'a> = OptionCursor<
+		'a,
+		<T::SequenceAlgorithm as SequenceColumnExt<T>>::ParCursor<'a>,
+	>;
 	type Direct = OptionDirect<T>;
 	type ArraySequenceAlgorithm<const N: usize> = ScanningSequenceAlgorithm;
 
@@ -821,8 +829,13 @@ pub fn read_enum_tags_and_tally<'a, const V: usize, const ALL_1BYTE: bool>(
 	type_name: &'static str,
 	map_tag: impl Fn(u32) -> Option<usize>,
 ) -> BinResult<(&'a [u8], [usize; V])> {
-	let (consumed, counts) =
-		scan_enum_tags_at::<V, ALL_1BYTE>(reader.rest(), 0, count, type_name, map_tag)?;
+	let (consumed, counts) = scan_enum_tags_at::<V, ALL_1BYTE>(
+		reader.rest(),
+		0,
+		count,
+		type_name,
+		map_tag,
+	)?;
 	let bytes = reader.read_exact(consumed)?;
 	Ok((bytes, counts))
 }
@@ -974,7 +987,11 @@ impl<T: UnitEnumColumn> DirectEncode<T> for UnitEnumDirect<T> {
 	}
 
 	#[inline(always)]
-	fn init_writer<'a>(&self, dst: OutputRegion<'a>, _count: usize) -> SliceWriter<'a> {
+	fn init_writer<'a>(
+		&self,
+		dst: OutputRegion<'a>,
+		_count: usize,
+	) -> SliceWriter<'a> {
 		dst.into_writer()
 	}
 

@@ -33,9 +33,7 @@ fn open_inner_range<'a, T: BinSerialize>(
 	reader: &mut BinReader<'a>,
 	total: usize,
 	range: Range<usize>,
-) -> BinResult<
-	Option<<T::SequenceAlgorithm as SequenceColumnExt<T>>::Cursor<'a>>,
-> {
+) -> BinResult<Option<<T::SequenceAlgorithm as SequenceColumnExt<T>>::Cursor<'a>>> {
 	if total == 0 {
 		return Ok(None);
 	}
@@ -178,7 +176,8 @@ impl<T: BinSerialize, const N: usize> BinaryArrayAlgorithm<T, N>
 
 	#[inline]
 	fn serialize(values: &[T; N], buffer: &mut Vec<u8>) {
-		if let Some(width) = <Self as BinaryArrayAlgorithm<T, N>>::WIRE_WIDTH.as_fixed()
+		if let Some(width) =
+			<Self as BinaryArrayAlgorithm<T, N>>::WIRE_WIDTH.as_fixed()
 		{
 			buffer.reserve(width);
 		}
@@ -189,7 +188,8 @@ impl<T: BinSerialize, const N: usize> BinaryArrayAlgorithm<T, N>
 
 	#[inline]
 	fn serialized_len(values: &[T; N]) -> usize {
-		if let Some(width) = <Self as BinaryArrayAlgorithm<T, N>>::WIRE_WIDTH.as_fixed()
+		if let Some(width) =
+			<Self as BinaryArrayAlgorithm<T, N>>::WIRE_WIDTH.as_fixed()
 		{
 			return width;
 		}
@@ -198,7 +198,8 @@ impl<T: BinSerialize, const N: usize> BinaryArrayAlgorithm<T, N>
 
 	#[inline]
 	fn skip(reader: &mut BinReader<'_>) -> BinResult<()> {
-		if let Some(width) = <Self as BinaryArrayAlgorithm<T, N>>::WIRE_WIDTH.as_fixed()
+		if let Some(width) =
+			<Self as BinaryArrayAlgorithm<T, N>>::WIRE_WIDTH.as_fixed()
 		{
 			return reader.skip(width);
 		}
@@ -215,7 +216,8 @@ impl<T: BinSerialize, const N: usize> BinaryArrayAlgorithm<T, N>
 
 	#[inline]
 	fn deserialize(reader: &mut BinReader<'_>) -> BinResult<[T::DeserTarget; N]> {
-		if let Some(width) = <Self as BinaryArrayAlgorithm<T, N>>::WIRE_WIDTH.as_fixed()
+		if let Some(width) =
+			<Self as BinaryArrayAlgorithm<T, N>>::WIRE_WIDTH.as_fixed()
 		{
 			let bytes = reader.read_exact(width)?;
 			let mut sub = BinReader::with_max_depth(bytes, reader.remaining_depth());

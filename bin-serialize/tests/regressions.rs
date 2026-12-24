@@ -773,10 +773,7 @@ fn enum_sequence_golden_fixtures_and_forward_compatible_versioning() {
 		to_bytes(&vec![Enum2::A(2), Enum2::A(7)]),
 		vec![2, 0, 0, 2, 7]
 	);
-	assert_eq!(
-		to_bytes(&vec![Enum3::A(7), Enum3::C(())]),
-		vec![2, 0, 2, 7]
-	);
+	assert_eq!(to_bytes(&vec![Enum3::A(7), Enum3::C(())]), vec![2, 0, 2, 7]);
 
 	// Direct forward compatibility: Vec<Enum1> decodes as Vec<Enum2> and Vec<Enum3>.
 	let enum1_wire = to_bytes(&vec![Enum1::A(2), Enum1::A(7)]);

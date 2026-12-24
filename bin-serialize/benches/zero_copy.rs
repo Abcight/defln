@@ -155,8 +155,8 @@ mod selective_fixed_field {
 
 	#[divan::bench]
 	fn bincode_fixed_full_decode(bencher: Bencher) {
-		let bytes = bincode::encode_to_vec(complex_message(), BINCODE_FIXED)
-			.expect("encode");
+		let bytes =
+			bincode::encode_to_vec(complex_message(), BINCODE_FIXED).expect("encode");
 		bencher.bench_local(|| {
 			bincode::decode_from_slice::<ComplexMessage, _>(
 				black_box(&bytes),
@@ -475,8 +475,8 @@ mod map_lookup {
 
 	#[divan::bench]
 	fn hashmap_bincode_fixed_full_decode_lookup(bencher: Bencher) {
-		let bytes = bincode::encode_to_vec(string_map(4_096), BINCODE_FIXED)
-			.expect("encode");
+		let bytes =
+			bincode::encode_to_vec(string_map(4_096), BINCODE_FIXED).expect("encode");
 		bencher.bench_local(|| {
 			let map = bincode::decode_from_slice::<HashMap<String, SparseRecord>, _>(
 				black_box(&bytes),
@@ -597,8 +597,8 @@ mod borrowed_decode {
 
 	#[divan::bench]
 	fn bincode_fixed_owned(bencher: Bencher) {
-		let bytes = bincode::encode_to_vec(owned_log_frame(), BINCODE_FIXED)
-			.expect("encode");
+		let bytes =
+			bincode::encode_to_vec(owned_log_frame(), BINCODE_FIXED).expect("encode");
 		bencher.bench_local(|| {
 			bincode::decode_from_slice::<OwnedLogFrame, _>(
 				black_box(&bytes),

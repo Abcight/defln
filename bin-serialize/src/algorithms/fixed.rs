@@ -126,7 +126,11 @@ impl<T: FixedWidth> DirectEncode<T> for FixedDirect {
 	}
 
 	#[inline(always)]
-	fn init_writer<'a>(&self, dst: OutputRegion<'a>, _count: usize) -> SliceWriter<'a> {
+	fn init_writer<'a>(
+		&self,
+		dst: OutputRegion<'a>,
+		_count: usize,
+	) -> SliceWriter<'a> {
 		dst.into_writer()
 	}
 
@@ -287,7 +291,12 @@ impl<T: FixedWidth> SequenceColumnExt<T> for FixedSequenceAlgorithm {
 impl<T: FixedWidth> BinarySequenceAlgorithm<T> for FixedSequenceAlgorithm {
 	#[inline]
 	fn serialize(values: &[T], buffer: &mut Vec<u8>) {
-		serialize_direct::<T, FixedDirect, _>(values.iter(), values.len(), true, buffer);
+		serialize_direct::<T, FixedDirect, _>(
+			values.iter(),
+			values.len(),
+			true,
+			buffer,
+		);
 	}
 }
 
@@ -317,7 +326,11 @@ impl DirectEncode<u8> for ByteDirect {
 	}
 
 	#[inline(always)]
-	fn init_writer<'a>(&self, dst: OutputRegion<'a>, _count: usize) -> SliceWriter<'a> {
+	fn init_writer<'a>(
+		&self,
+		dst: OutputRegion<'a>,
+		_count: usize,
+	) -> SliceWriter<'a> {
 		dst.into_writer()
 	}
 

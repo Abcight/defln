@@ -366,7 +366,11 @@ pub trait DirectEncode<T>: Default {
 
 	fn measured_len(&self, count: usize) -> usize;
 
-	fn init_writer<'a>(&self, dst: OutputRegion<'a>, count: usize) -> Self::Writer<'a>;
+	fn init_writer<'a>(
+		&self,
+		dst: OutputRegion<'a>,
+		count: usize,
+	) -> Self::Writer<'a>;
 
 	fn write_tile<'a>(
 		writer: &mut Self::Writer<'_>,

@@ -492,9 +492,7 @@ fn generic_bounds_support_skipped_default_phantom_and_non_send_enums() {
 		marker: PhantomData,
 	};
 	assert_eq!(
-		from_bytes::<GenericWithPhantom<NonDefaultNonSerialize>>(
-			&to_bytes(&phantom)
-		),
+		from_bytes::<GenericWithPhantom<NonDefaultNonSerialize>>(&to_bytes(&phantom)),
 		Ok(GenericWithPhantom {
 			id: 5,
 			marker: PhantomData,
@@ -584,10 +582,7 @@ fn huge_varint_lengths_do_not_oom_or_hang() {
 
 	// Legitimate zero-width collections and structs containing zero-width fields round-trip cleanly.
 	let units = vec![UnitFixed; 70_000];
-	assert_eq!(
-		from_bytes::<Vec<UnitFixed>>(&to_bytes(&units)),
-		Ok(units)
-	);
+	assert_eq!(from_bytes::<Vec<UnitFixed>>(&to_bytes(&units)), Ok(units));
 	let tags = vec![Tag; 70_000];
 	assert_eq!(from_bytes::<Vec<Tag>>(&to_bytes(&tags)), Ok(tags));
 	let skipped_items = vec![
