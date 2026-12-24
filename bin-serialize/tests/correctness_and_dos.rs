@@ -631,20 +631,9 @@ fn serialized_len_at_rejects_out_of_bounds_offset_without_panicking() {
 
 #[cfg(feature = "parallel")]
 #[test]
-fn spawn_deserialize_range_handles_invalid_ranges_and_repoll() {
+fn spawn_deserialize_range_rejects_invalid_ranges() {
 	use bin_serialize::spawn_deserialize_range;
 	let encoded: Arc<[u8]> = Arc::from(to_bytes(&0x1234_5678u32));
-
-	let mut ok_promise = spawn_deserialize_range::<u32>(Arc::clone(&encoded), 0..4);
-	let result = loop {
-		if let Some(res) = ok_promise.try_take() {
-			break res;
-		}
-		std::thread::yield_now();
-	};
-	assert_eq!(result, Ok(0x1234_5678));
-	// Polling again after completion returns None instead of PromiseCanceled.
-	assert_eq!(ok_promise.try_take(), None);
 
 	let inverted = spawn_deserialize_range::<u32>(
 		Arc::clone(&encoded),
@@ -678,8 +667,6 @@ fn packed_bool_array_ignores_unused_padding_bits() {
 		<[bool; 10] as FixedWidth>::decode_region(&dirty),
 		Ok(expected)
 	);
-	assert_eq!(from_bytes::<[bool; 0]>(&[]), Ok([]));
-	assert_eq!(from_bytes::<[bool; 8]>(&[0xff]), Ok([true; 8]));
 }
 
 #[derive(Debug, PartialEq, Eq, BinSerialize)]

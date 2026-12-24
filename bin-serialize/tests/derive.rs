@@ -49,14 +49,6 @@ fn derives_named_structs_recursively() {
 }
 
 #[test]
-fn rejects_invalid_utf8_strings() {
-	assert_eq!(
-		from_bytes::<String>(&[2, 0xc3, 0x28]),
-		Err(BinError::InvalidUtf8)
-	);
-}
-
-#[test]
 fn derives_tuple_and_unit_structs() {
 	let pos = TilePos(-4, 9);
 	assert_eq!(from_bytes::<TilePos>(&to_bytes(&pos)), Ok(pos));
@@ -112,15 +104,11 @@ fn derives_fixed_strategies_and_direct_field_accessors() {
 	let bytes = to_bytes(&messages);
 
 	assert_eq!(
-		deserialize_vec_element::<FixedMessage>(&bytes, 1),
-		Ok(FixedMessage {
-			id: 11,
-			visible: true,
-			tile: 3,
-		})
+		deserialize_vec_element::<FixedMessage>(&bytes, 1).as_ref(),
+		Ok(&messages[1])
 	);
 
-	let second_offset = 1 + 7;
+	let second_offset = 1 + FixedMessage::WIDTH;
 	assert_eq!(
 		FixedMessage::deserialize_visible(&bytes[second_offset..]),
 		Ok(true)
@@ -132,7 +120,7 @@ fn derives_fixed_strategies_and_direct_field_accessors() {
 }
 
 #[test]
-fn vectors_of_bytes_use_the_bulk_sequence_path() {
+fn byte_vectors_write_a_count_then_raw_bytes() {
 	let values = vec![3u8, 7, 11];
 	let bytes = to_bytes(&values);
 	assert_eq!(bytes, [3, 3, 7, 11]);
@@ -195,7 +183,7 @@ fn array_walkers_compose_the_element_walker() {
 }
 
 #[test]
-fn fixed_serialization_composes_without_intermediate_buffers() {
+fn nested_fixed_fields_replace_reused_buffer_contents() {
 	let value = NestedFixedMessage {
 		header: FixedMessage {
 			id: 10,
@@ -227,12 +215,6 @@ fn packs_boolean_arrays_and_propagates_their_fixed_size() {
 }
 
 #[derive(Debug, PartialEq, BinSerialize)]
-struct VariableMessage {
-	name: String,
-	value: u32,
-}
-
-#[derive(Debug, PartialEq, BinSerialize)]
 struct FixedPrefixMessage {
 	name: String,
 	magic: [u8; 2],
@@ -242,7 +224,7 @@ struct FixedPrefixMessage {
 
 #[test]
 fn variable_structs_write_fixed_fields_before_the_variable_tail() {
-	assert_eq!(u32::WIRE_WIDTH, WireWidth::fixed(4));
+	assert_eq!(FixedPrefixMessage::WIRE_WIDTH, WireWidth::Variable);
 	let message = FixedPrefixMessage {
 		name: String::from("ok"),
 		magic: *b"AB",
@@ -256,7 +238,7 @@ fn variable_structs_write_fixed_fields_before_the_variable_tail() {
 		Ok(bytes.len())
 	);
 	assert_eq!(
-		FixedPrefixMessage::deserialize_value(&bytes),
+		FixedPrefixMessage::deserialize_value(&bytes[..8]),
 		Ok(0x0102_0304)
 	);
 	assert_eq!(
@@ -264,29 +246,10 @@ fn variable_structs_write_fixed_fields_before_the_variable_tail() {
 		Ok(String::from("ok"))
 	);
 	assert_eq!(
-		from_bytes_par::<FixedPrefixMessage>(&bytes),
-		Ok(FixedPrefixMessage {
-			name: String::from("ok"),
-			magic: *b"AB",
-			value: 0x0102_0304,
-			flags: 0x0506,
-		})
+		from_bytes_par::<FixedPrefixMessage>(&bytes).as_ref(),
+		Ok(&message)
 	);
 	assert_eq!(from_bytes::<FixedPrefixMessage>(&bytes), Ok(message));
-}
-
-#[test]
-fn direct_accessors_scan_only_preceding_variable_fields() {
-	assert_eq!(VariableMessage::WIRE_WIDTH, WireWidth::Variable);
-
-	let message = VariableMessage {
-		name: String::from("variable width"),
-		value: 42,
-	};
-	assert_eq!(
-		VariableMessage::deserialize_value(&to_bytes(&message)),
-		Ok(42)
-	);
 }
 
 #[test]
@@ -342,7 +305,7 @@ fn derives_enums_with_stable_tags() {
 	assert_eq!(
 		from_bytes::<TileEdit>(&invalid_tag),
 		Err(BinError::InvalidEnumTag {
-			type_name: "derive::TileEdit",
+			type_name: std::any::type_name::<TileEdit>(),
 			tag: 99,
 		})
 	);
@@ -438,65 +401,43 @@ enum VersionedLevelV1V2 {
 
 #[test]
 fn vec_of_versioned_enums_is_forward_compatible_across_variant_additions() {
-	let v1_items = vec![
-		VersionedLevelV1Only::V1(LevelV1 {
-			name: String::from("one"),
-		}),
-		VersionedLevelV1Only::V1(LevelV1 {
-			name: String::from("two"),
-		}),
-	];
-	let v1_bytes = to_bytes(&v1_items);
+	let level = |name: &str| LevelV1 { name: name.into() };
+	let newer = || LevelV2 {
+		name: "newer".into(),
+		tile_size: 32,
+	};
 
-	// Decoding bytes written by a 1-variant enum as a 2-variant or 3-variant enum succeeds.
-	let decoded_v2 = from_bytes::<Vec<VersionedLevelV1V2>>(&v1_bytes).unwrap();
+	// Old payloads must decode without rewriting their tags or changing row order.
+	let v1_bytes = vec![
+		VersionedLevelV1Only::V1(level("one")),
+		VersionedLevelV1Only::V1(level("two")),
+	]
+	.to_bytes();
 	assert_eq!(
-		decoded_v2,
-		vec![
-			VersionedLevelV1V2::V1(LevelV1 {
-				name: String::from("one")
-			}),
-			VersionedLevelV1V2::V1(LevelV1 {
-				name: String::from("two")
-			}),
+		Vec::<VersionedLevelV1V2>::from_bytes(&v1_bytes).unwrap(),
+		[
+			VersionedLevelV1V2::V1(level("one")),
+			VersionedLevelV1V2::V1(level("two"))
+		]
+	);
+	assert_eq!(
+		Vec::<VersionedLevel>::from_bytes(&v1_bytes).unwrap(),
+		[
+			VersionedLevel::V1(level("one")),
+			VersionedLevel::V1(level("two"))
 		]
 	);
 
-	let decoded_v3 = from_bytes::<Vec<VersionedLevel>>(&v1_bytes).unwrap();
+	let v2_bytes = vec![
+		VersionedLevelV1V2::V1(level("legacy")),
+		VersionedLevelV1V2::V2(newer()),
+	]
+	.to_bytes();
 	assert_eq!(
-		decoded_v3,
-		vec![
-			VersionedLevel::V1(LevelV1 {
-				name: String::from("one")
-			}),
-			VersionedLevel::V1(LevelV1 {
-				name: String::from("two")
-			}),
-		]
-	);
-
-	// And 2-variant bytes decode seamlessly as 3-variant Vec.
-	let v2_items = vec![
-		VersionedLevelV1V2::V1(LevelV1 {
-			name: String::from("legacy"),
-		}),
-		VersionedLevelV1V2::V2(LevelV2 {
-			name: String::from("newer"),
-			tile_size: 32,
-		}),
-	];
-	let v2_bytes = to_bytes(&v2_items);
-	let decoded_v3_from_v2 = from_bytes::<Vec<VersionedLevel>>(&v2_bytes).unwrap();
-	assert_eq!(
-		decoded_v3_from_v2,
-		vec![
-			VersionedLevel::V1(LevelV1 {
-				name: String::from("legacy")
-			}),
-			VersionedLevel::V2(LevelV2 {
-				name: String::from("newer"),
-				tile_size: 32,
-			}),
+		Vec::<VersionedLevel>::from_bytes(&v2_bytes).unwrap(),
+		[
+			VersionedLevel::V1(level("legacy")),
+			VersionedLevel::V2(newer())
 		]
 	);
 }

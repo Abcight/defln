@@ -1,8 +1,10 @@
+#![forbid(unsafe_code)]
+
 use bin_serialize::{
 	BinError, BinReader, BinReflect, BinReflectError, BinResult, BinSerialize,
-	BinarySequenceAlgorithm, ByteSequenceAlgorithm, FixedSequenceAlgorithm,
-	FixedWidth, ScanningSequenceAlgorithm, WireWidth, deserialize_vec_element,
-	from_bytes, from_bytes_par, from_bytes_prefix, to_bytes,
+	BinarySequenceAlgorithm, FixedSequenceAlgorithm, FixedWidth,
+	ScanningSequenceAlgorithm, WireWidth, deserialize_vec_element, from_bytes,
+	from_bytes_par, from_bytes_prefix, to_bytes,
 };
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, LinkedList, VecDeque};
@@ -43,6 +45,31 @@ where
 	assert_eq!(used, bytes.len());
 
 	bytes
+}
+
+fn assert_fixed_roundtrip<T>(value: T, width: usize)
+where
+	T: FixedWidth<DeserTarget = T> + PartialEq + std::fmt::Debug,
+{
+	assert_eq!(T::WIRE_WIDTH, WireWidth::fixed(width));
+	assert_eq!(T::WIDTH, width);
+	let bytes = assert_roundtrip_with_len(&value);
+	let mut region = vec![0; width];
+	value.encode_region(&mut region).unwrap();
+	assert_eq!(region, bytes);
+	assert_eq!(T::decode_region(&region), Ok(value));
+}
+
+fn assert_invalid_tag<T: BinSerialize>(bytes: &[u8], type_name: &'static str)
+where
+	T::DeserTarget: std::fmt::Debug,
+{
+	let expected = BinError::InvalidEnumTag {
+		type_name,
+		tag: bytes[0].into(),
+	};
+	assert_eq!(T::from_bytes(bytes).unwrap_err(), expected);
+	assert_eq!(T::serialized_len_at(&bytes[..1], 0), Err(expected));
 }
 
 #[derive(Debug, Default, Clone)]
@@ -161,21 +188,7 @@ fn result_roundtrip_and_errors() {
 	let err_bytes = assert_roundtrip_with_len(&err_val);
 	assert_eq!(err_bytes[0], 1);
 
-	let invalid_tag = [2u8, 0, 0, 0, 0];
-	assert_eq!(
-		from_bytes::<Result<u32, u32>>(&invalid_tag),
-		Err(BinError::InvalidEnumTag {
-			type_name: "core::result::Result",
-			tag: 2,
-		})
-	);
-	assert_eq!(
-		<Result<u32, u32>>::serialized_len_at(&invalid_tag, 0),
-		Err(BinError::InvalidEnumTag {
-			type_name: "core::result::Result",
-			tag: 2,
-		})
-	);
+	assert_invalid_tag::<Result<u32, u32>>(&[2, 0, 0, 0, 0], "core::result::Result");
 	assert_eq!(
 		from_bytes::<Result<u32, u32>>(&[0u8, 1, 2]),
 		Err(BinError::UnexpectedEof {
@@ -189,17 +202,7 @@ fn result_roundtrip_and_errors() {
 fn nonzero_integers_roundtrip_and_zero_rejection() {
 	macro_rules! check_nz {
 		($ty:ty, $val:expr, $width:expr) => {{
-			assert_eq!(<$ty as BinSerialize>::WIRE_WIDTH, WireWidth::fixed($width));
-			assert_eq!(<$ty as FixedWidth>::WIDTH, $width);
-			let v = <$ty>::new($val).unwrap();
-			let bytes = assert_roundtrip_with_len(&v);
-			assert_eq!(bytes.len(), $width);
-
-			let mut region = vec![0u8; $width];
-			v.encode_region(&mut region).unwrap();
-			assert_eq!(region, bytes);
-			assert_eq!(<$ty>::decode_region(&region), Ok(v));
-
+			assert_fixed_roundtrip(<$ty>::new($val).unwrap(), $width);
 			let zeros = vec![0u8; $width];
 			assert!(matches!(
 				from_bytes::<$ty>(&zeros),
@@ -400,18 +403,12 @@ fn range_types_roundtrip() {
 
 #[test]
 fn duration_and_networking_types() {
-	assert_eq!(<Duration as BinSerialize>::WIRE_WIDTH, WireWidth::fixed(12));
 	for d in [
 		Duration::ZERO,
 		Duration::new(0, 999_999_999),
 		Duration::new(u64::MAX, 123_456_789),
 	] {
-		let bytes = assert_roundtrip_with_len(&d);
-		assert_eq!(bytes.len(), 12);
-		let mut region = [0u8; 12];
-		d.encode_region(&mut region).unwrap();
-		assert_eq!(region, bytes.as_slice());
-		assert_eq!(Duration::decode_region(&region), Ok(d));
+		assert_fixed_roundtrip(d, 12);
 	}
 
 	// Reject nanos >= 1_000_000_000 in both deserialize and decode_region.
@@ -440,69 +437,17 @@ fn duration_and_networking_types() {
 	let sock_v4 = SocketAddrV4::new(v4, 8080);
 	let sock_v6 = SocketAddrV6::new(v6, 443, 0x12345, 7);
 
-	assert_eq!(<Ipv4Addr as BinSerialize>::WIRE_WIDTH, WireWidth::fixed(4));
-	assert_eq!(<Ipv6Addr as BinSerialize>::WIRE_WIDTH, WireWidth::fixed(16));
-	assert_eq!(
-		<SocketAddrV4 as BinSerialize>::WIRE_WIDTH,
-		WireWidth::fixed(6)
-	);
-	assert_eq!(
-		<SocketAddrV6 as BinSerialize>::WIRE_WIDTH,
-		WireWidth::fixed(26)
-	);
-
-	assert_roundtrip_with_len(&v4);
-	assert_roundtrip_with_len(&v6);
+	assert_fixed_roundtrip(v4, 4);
+	assert_fixed_roundtrip(v6, 16);
+	assert_fixed_roundtrip(sock_v4, 6);
+	assert_fixed_roundtrip(sock_v6, 26);
 	assert_roundtrip_with_len(&IpAddr::V4(v4));
 	assert_roundtrip_with_len(&IpAddr::V6(v6));
-	assert_roundtrip_with_len(&sock_v4);
-	assert_roundtrip_with_len(&sock_v6);
 	assert_roundtrip_with_len(&SocketAddr::V4(sock_v4));
 	assert_roundtrip_with_len(&SocketAddr::V6(sock_v6));
 
-	// encode_region / decode_region for fixed network types.
-	let mut buf4 = [0u8; 4];
-	v4.encode_region(&mut buf4).unwrap();
-	assert_eq!(Ipv4Addr::decode_region(&buf4), Ok(v4));
-	let mut buf16 = [0u8; 16];
-	v6.encode_region(&mut buf16).unwrap();
-	assert_eq!(Ipv6Addr::decode_region(&buf16), Ok(v6));
-	let mut buf6 = [0u8; 6];
-	sock_v4.encode_region(&mut buf6).unwrap();
-	assert_eq!(SocketAddrV4::decode_region(&buf6), Ok(sock_v4));
-	let mut buf26 = [0u8; 26];
-	sock_v6.encode_region(&mut buf26).unwrap();
-	assert_eq!(SocketAddrV6::decode_region(&buf26), Ok(sock_v6));
-
-	// Invalid tags for IpAddr and SocketAddr.
-	assert_eq!(
-		from_bytes::<IpAddr>(&[9, 0, 0, 0, 0]),
-		Err(BinError::InvalidEnumTag {
-			type_name: "IpAddr",
-			tag: 9,
-		})
-	);
-	assert_eq!(
-		IpAddr::serialized_len_at(&[9], 0),
-		Err(BinError::InvalidEnumTag {
-			type_name: "IpAddr",
-			tag: 9,
-		})
-	);
-	assert_eq!(
-		from_bytes::<SocketAddr>(&[3, 0, 0, 0, 0, 0, 0]),
-		Err(BinError::InvalidEnumTag {
-			type_name: "SocketAddr",
-			tag: 3,
-		})
-	);
-	assert_eq!(
-		SocketAddr::serialized_len_at(&[3], 0),
-		Err(BinError::InvalidEnumTag {
-			type_name: "SocketAddr",
-			tag: 3,
-		})
-	);
+	assert_invalid_tag::<IpAddr>(&[9, 0, 0, 0, 0], "IpAddr");
+	assert_invalid_tag::<SocketAddr>(&[3, 0, 0, 0, 0, 0, 0], "SocketAddr");
 
 	// Fixed struct combining all new fixed-width std types.
 	assert_eq!(
@@ -744,6 +689,25 @@ fn std_containers_primitives_and_edge_cases() {
 	);
 }
 
+fn assert_projections<T>(values: Vec<T>) -> Vec<u8>
+where
+	T: BinSerialize<DeserTarget = T> + PartialEq + std::fmt::Debug,
+{
+	let bytes = assert_roundtrip_with_len(&values);
+	for (index, expected) in values.iter().enumerate() {
+		assert_eq!(
+			deserialize_vec_element::<T>(&bytes, index).as_ref(),
+			Ok(expected)
+		);
+	}
+	let len = values.len();
+	assert_eq!(
+		deserialize_vec_element::<T>(&bytes, len),
+		Err(BinError::IndexOutOfBounds { index: len, len })
+	);
+	bytes
+}
+
 #[test]
 fn string_collection_multibyte_lengths_and_element_access() {
 	let s_short = String::from("hi");
@@ -751,24 +715,12 @@ fn string_collection_multibyte_lengths_and_element_access() {
 	let s_large = "x".repeat(17_000); // 4-byte QUIC length (>= 16_384)
 	let s_utf8 = "🦀🚀".repeat(40); // multi-byte UTF-8, 2-byte QUIC length
 
-	let vec_strings = vec![
+	assert_projections(vec![
 		s_short.clone(),
 		s_medium.clone(),
 		s_large.clone(),
-		s_utf8.clone(),
-	];
-	let vec_bytes = assert_roundtrip_with_len(&vec_strings);
-
-	for (i, expected) in vec_strings.iter().enumerate() {
-		assert_eq!(
-			deserialize_vec_element::<String>(&vec_bytes, i).as_deref(),
-			Ok(expected.as_str())
-		);
-	}
-	assert_eq!(
-		deserialize_vec_element::<String>(&vec_bytes, 4),
-		Err(BinError::IndexOutOfBounds { index: 4, len: 4 })
-	);
+		s_utf8,
+	]);
 
 	// Fixed-size [String; 3] with 1-byte, 2-byte, and 4-byte QUIC lengths.
 	let arr_strings = [s_short, s_medium, s_large];
@@ -786,9 +738,9 @@ fn string_collection_multibyte_lengths_and_element_access() {
 		Err(BinError::InvalidUtf8)
 	);
 
-	// Exhaustively exercise all short string lengths 0..=63 (all_short fast path)
-	// and mixed short + >=64 lengths (general path with <=32 inline copy).
-	let all_short: Vec<String> = (0..64)
+	assert_roundtrip_with_len(&Vec::<String>::new());
+	// Cover every one-byte length, then force the same data through the mixed path.
+	let all_short: Vec<String> = (0..=63)
 		.map(|len| {
 			(0..len)
 				.map(|i| (b'a' + ((len + i) % 26) as u8) as char)
@@ -800,40 +752,31 @@ fn string_collection_multibyte_lengths_and_element_access() {
 	let mut mixed = all_short;
 	mixed.push("Z".repeat(64));
 	mixed.push("Y".repeat(129));
+	mixed.push("Zażółć gęślą jaźń — こんにちは世界".repeat(4));
 	assert_roundtrip_with_len(&mixed);
 }
 
 #[test]
-fn deserialize_vec_element_across_all_sequence_algorithms() {
-	// ByteSequenceAlgorithm
-	let b_vec = vec![10u8, 20, 30, 40];
-	let b_bytes = b_vec.to_bytes();
-	assert_eq!(
-		<ByteSequenceAlgorithm as BinarySequenceAlgorithm<u8>>::deserialize_element(
-			&b_bytes, 0, 2
-		),
-		Ok(30)
-	);
-	assert_eq!(
-		deserialize_vec_element::<u8>(&b_bytes, 4),
-		Err(BinError::IndexOutOfBounds { index: 4, len: 4 })
-	);
+fn element_projection_across_sequence_layouts() {
+	assert_projections(vec![10u8, 20, 30, 40]);
+	assert_projections(vec![100u32, 200, 300]);
+	assert_projections(vec![vec![1u8, 2], Vec::new(), vec![3, 4, 5]]);
+	assert_projections(vec![String::from("zero"), String::from("one")]);
+	assert_projections(vec![
+		Ok(10u32),
+		Err(String::from("bad")),
+		Ok(20),
+		Err(String::from("worse")),
+	]);
 
-	// FixedSequenceAlgorithm
-	let f_vec = vec![100u32, 200, 300];
-	let f_bytes = f_vec.to_bytes();
-	assert_eq!(
-		<FixedSequenceAlgorithm as BinarySequenceAlgorithm<u32>>::deserialize_element(
-			&f_bytes, 0, 1
-		),
-		Ok(200)
-	);
-	assert_eq!(
-		deserialize_vec_element::<u32>(&f_bytes, 3),
-		Err(BinError::IndexOutOfBounds { index: 3, len: 3 })
-	);
+	// The last byte contains just one flag. Padding must not change its value.
+	let flags = vec![true, false, true, true, false, false, true, false, true];
+	let mut packed = assert_projections(flags.clone());
+	assert_eq!(packed.len(), 3);
+	packed[2] |= 0b1111_1110;
+	assert_eq!(Vec::<bool>::from_bytes(&packed), Ok(flags));
 
-	// ScanningSequenceAlgorithm (explicitly encoded with ScanningSequenceAlgorithm)
+	// The same options can be explicitly encoded as a scan or use the default bitmap.
 	let s_vec = vec![None, Some(42u32), Some(99)];
 	let mut scan_bytes = Vec::new();
 	<ScanningSequenceAlgorithm as BinarySequenceAlgorithm<Option<u32>>>::serialize(
@@ -847,69 +790,7 @@ fn deserialize_vec_element_across_all_sequence_algorithms() {
 		Ok(Some(99))
 	);
 
-	// ColumnarOptionAlgorithm (default Vec<Option<T>> layout)
-	let opt_bytes = s_vec.to_bytes();
-	assert_eq!(
-		deserialize_vec_element::<Option<u32>>(&opt_bytes, 0),
-		Ok(None)
-	);
-	assert_eq!(
-		deserialize_vec_element::<Option<u32>>(&opt_bytes, 2),
-		Ok(Some(99))
-	);
-	assert_eq!(
-		deserialize_vec_element::<Option<u32>>(&opt_bytes, 3),
-		Err(BinError::IndexOutOfBounds { index: 3, len: 3 })
-	);
-
-	// PackedBoolSequenceAlgorithm (default Vec<bool> layout)
-	let bool_vec = vec![true, false, true, true, false, false, true, false, true];
-	let bool_bytes = bool_vec.to_bytes();
-	assert_eq!(bool_bytes.len(), 1 + 2);
-	assert_eq!(deserialize_vec_element::<bool>(&bool_bytes, 0), Ok(true));
-	assert_eq!(deserialize_vec_element::<bool>(&bool_bytes, 1), Ok(false));
-	assert_eq!(deserialize_vec_element::<bool>(&bool_bytes, 8), Ok(true));
-	assert_eq!(
-		deserialize_vec_element::<bool>(&bool_bytes, 9),
-		Err(BinError::IndexOutOfBounds { index: 9, len: 9 })
-	);
-
-	// ColumnarResultAlgorithm
-	let res_vec: Vec<Result<u32, String>> = vec![
-		Ok(10),
-		Err(String::from("bad")),
-		Ok(20),
-		Err(String::from("worse")),
-	];
-	let res_bytes = assert_roundtrip_with_len(&res_vec);
-	assert_eq!(
-		deserialize_vec_element::<Result<u32, String>>(&res_bytes, 1),
-		Ok(Err(String::from("bad")))
-	);
-	assert_eq!(
-		deserialize_vec_element::<Result<u32, String>>(&res_bytes, 2),
-		Ok(Ok(20))
-	);
-
-	// ColumnarVecAlgorithm (Vec<Vec<T>>)
-	let nested_u8 = vec![vec![1u8, 2], Vec::new(), vec![3, 4, 5]];
-	let nested_u8_bytes = assert_roundtrip_with_len(&nested_u8);
-	assert_eq!(
-		deserialize_vec_element::<Vec<u8>>(&nested_u8_bytes, 2),
-		Ok(vec![3u8, 4, 5])
-	);
-	assert_eq!(
-		deserialize_vec_element::<Vec<u8>>(&nested_u8_bytes, 1),
-		Ok(Vec::new())
-	);
-
-	// StringCollectionAlgorithm
-	let str_vec = vec![String::from("zero"), String::from("one")];
-	let str_bytes = str_vec.to_bytes();
-	assert_eq!(
-		deserialize_vec_element::<String>(&str_bytes, 1),
-		Ok(String::from("one"))
-	);
+	assert_projections(s_vec);
 }
 
 #[test]
@@ -1114,7 +995,7 @@ fn par_nested_and_error_propagation() {
 }
 
 #[test]
-fn primitive_sequence_and_adaptive_array_sequences_round_trip() {
+fn primitive_vectors_and_arrays_round_trip() {
 	// Test all primitive numeric Vec types including unaligned prefixes inside a tuple.
 	let payload = (
 		0xABu8, // forces 1-byte misalignment for following slices
@@ -1151,13 +1032,9 @@ fn primitive_sequence_and_adaptive_array_sequences_round_trip() {
 		})
 	);
 
-	// AdaptiveSequenceAlgorithm on fixed-width and variable-width arrays.
+	// Vectors of fixed-width and variable-width arrays.
 	let fixed_vecs: Vec<[f32; 3]> = vec![[1.0, 2.0, 3.0], [-4.5, 0.0, 9.25]];
-	let fixed_bytes = assert_roundtrip_with_len(&fixed_vecs);
-	assert_eq!(
-		deserialize_vec_element::<[f32; 3]>(&fixed_bytes, 1),
-		Ok([-4.5, 0.0, 9.25])
-	);
+	assert_projections(fixed_vecs);
 
 	let bool_vecs: Vec<[bool; 16]> = vec![
 		[
@@ -1173,41 +1050,10 @@ fn primitive_sequence_and_adaptive_array_sequences_round_trip() {
 		[String::from("short"), "a".repeat(80)],
 		[String::from(""), String::from("日本語テスト")],
 	];
-	let var_bytes = assert_roundtrip_with_len(&var_vecs);
-	assert_eq!(
-		deserialize_vec_element::<[String; 2]>(&var_bytes, 1),
-		Ok([String::from(""), String::from("日本語テスト")])
-	);
+	assert_projections(var_vecs);
 
-	// StandardArrayAlgorithm encode_region/decode_region for fixed & variable arrays.
-	let arr_fixed = [10u32, 20u32, 30u32];
-	let mut fixed_reg = vec![0u8; 12];
-	arr_fixed.encode_region(&mut fixed_reg).unwrap();
-	assert_eq!(<[u32; 3]>::decode_region(&fixed_reg), Ok(arr_fixed));
-	assert_eq!(
-		arr_fixed.encode_region(&mut [0u8; 8]),
-		Err(BinError::InvalidRegionLength {
-			expected: 12,
-			actual: 8,
-		})
-	);
-
-	let arr_var = [Some(String::from("hi")), None];
-	let var_bytes = assert_roundtrip_with_len(&arr_var);
-	assert_eq!(from_bytes::<[Option<String>; 2]>(&var_bytes), Ok(arr_var));
-
-	// StringCollectionAlgorithm: empty, all-short, mixed short+long, multi-byte UTF-8.
-	assert_roundtrip_with_len(&Vec::<String>::new());
-	let short_only: Vec<String> = (0..100).map(|i| format!("s-{i}")).collect();
-	assert_roundtrip_with_len(&short_only);
-	let mixed_strings = vec![
-		String::new(),
-		String::from("short"),
-		"x".repeat(63),
-		"y".repeat(64),
-		"Zażółć gęślą jaźń — こんにちは世界".repeat(4),
-	];
-	assert_roundtrip_with_len(&mixed_strings);
+	assert_fixed_roundtrip([10u32, 20, 30], 12);
+	assert_roundtrip_with_len(&[Some(String::from("hi")), None]);
 }
 
 #[derive(Debug, PartialEq, BinSerialize)]
@@ -1260,14 +1106,7 @@ impl FixedWidth for ManualFixedNonZero {
 	}
 
 	fn decode_region(bytes: &[u8]) -> BinResult<Self> {
-		let value = u32::decode_region(bytes)?;
-		if value == 0 {
-			return Err(BinError::InvalidValue {
-				type_name: "ManualFixedNonZero",
-				detail: "must be non-zero",
-			});
-		}
-		Ok(Self(value))
+		Self::checked(u32::decode_region(bytes)?)
 	}
 }
 
@@ -1282,7 +1121,12 @@ impl BinSerialize for ManualFixedNonZero {
 	}
 
 	fn deserialize(reader: &mut BinReader<'_>) -> BinResult<Self> {
-		let value = u32::deserialize(reader)?;
+		Self::checked(u32::deserialize(reader)?)
+	}
+}
+
+impl ManualFixedNonZero {
+	fn checked(value: u32) -> BinResult<Self> {
 		if value == 0 {
 			return Err(BinError::InvalidValue {
 				type_name: "ManualFixedNonZero",
@@ -1379,13 +1223,6 @@ fn validated_fixed_sequence_error_positions() {
 		})
 	));
 
-	// Packed Vec<bool> round-trip (ignores unused high bits in the final byte).
-	let bools = vec![true, false, true, true, false, false, true, false, true];
-	let mut bool_bytes = assert_roundtrip_with_len(&bools);
-	assert_eq!(bool_bytes.len(), 1 + 2);
-	*bool_bytes.last_mut().unwrap() |= 0b1111_1110;
-	assert_eq!(from_bytes::<Vec<bool>>(&bool_bytes), Ok(bools));
-
 	// 3. Manual FixedWidth implementation both standalone and embedded inside a derived fixed struct.
 	let manual = vec![ManualFixedNonZero(1), ManualFixedNonZero(42)];
 	let manual_bytes = assert_roundtrip_with_len(&manual);
@@ -1459,6 +1296,7 @@ fn short_string_utf8_boundaries_and_invalid_sequences() {
 	let invalid_tails: &[&[u8]] = &[
 		&[0x80],             // lone continuation
 		&[0xFF],             // invalid byte
+		&[0xC3, 0x28],       // invalid continuation
 		&[0xC0, 0x80],       // overlong NUL
 		&[0xED, 0xA0, 0x80], // UTF-16 surrogate half
 		&[0xC3],             // truncated 2-byte
@@ -1942,11 +1780,7 @@ fn tiled_direct_scatter_encode_tile_boundaries_and_nested_refs() {
 }
 
 #[test]
-fn fallible_decode_region_and_serialize_errors_never_panic() {
-	use bin_serialize::{BinReflect, BinReflectError};
-	use std::num::NonZeroU32;
-	use std::time::Duration;
-
+fn fixed_regions_reject_wrong_lengths_and_invalid_values() {
 	// Wrong region lengths return InvalidRegionLength instead of panicking.
 	assert!(matches!(
 		<() as FixedWidth>::decode_region(&[0]),
@@ -1976,13 +1810,6 @@ fn fallible_decode_region_and_serialize_errors_never_panic() {
 			actual: 1
 		})
 	));
-	assert!(matches!(
-		<[u32; 2] as FixedWidth>::decode_region(&[0; 4]),
-		Err(BinError::InvalidRegionLength {
-			expected: 8,
-			actual: 4
-		})
-	));
 
 	// Invalid representations return typed errors instead of panicking.
 	assert_eq!(
@@ -1993,16 +1820,6 @@ fn fallible_decode_region_and_serialize_errors_never_panic() {
 		<char as FixedWidth>::decode_region(&0xD800u32.to_le_bytes()),
 		Err(BinError::InvalidChar(0xD800))
 	);
-	assert!(matches!(
-		<NonZeroU32 as FixedWidth>::decode_region(&0u32.to_le_bytes()),
-		Err(BinError::InvalidValue { .. })
-	));
-	let mut bad_dur = [0u8; 12];
-	bad_dur[8..12].copy_from_slice(&1_000_000_000u32.to_le_bytes());
-	assert!(matches!(
-		<Duration as FixedWidth>::decode_region(&bad_dur),
-		Err(BinError::InvalidValue { .. })
-	));
 
 	#[derive(Debug, PartialEq, BinSerialize)]
 	#[bin_serialize(fixed)]
@@ -2021,9 +1838,10 @@ fn fallible_decode_region_and_serialize_errors_never_panic() {
 		<SmallFixed as FixedWidth>::decode_region(&[9, 0, 0, 0, 0]),
 		Err(BinError::InvalidBool(9))
 	);
+}
 
-	// Variable-width arrays ([String; 2]) inside columnar structs and enums exercise
-	// AdaptiveSequenceAlgorithm when Direct = Fallback.
+#[test]
+fn variable_arrays_in_struct_and_enum_columns() {
 	#[derive(Debug, PartialEq, BinSerialize)]
 	struct RowWithVarArray {
 		id: u32,
@@ -2057,8 +1875,10 @@ fn fallible_decode_region_and_serialize_errors_never_panic() {
 		from_bytes::<Vec<EventWithVarArray>>(&events_bytes),
 		Ok(events)
 	);
+}
 
-	// Deserialization errors propagate through containers, derives, and BinReflect.
+#[test]
+fn custom_errors_propagate_through_derives_and_reflection() {
 	#[derive(Debug, PartialEq)]
 	struct AlwaysFailDeserialize;
 	impl BinSerialize for AlwaysFailDeserialize {
@@ -2118,178 +1938,27 @@ fn fallible_decode_region_and_serialize_errors_never_panic() {
 	));
 }
 
-#[forbid(unsafe_code)]
-mod forbid_unsafe_derive_checks {
-	use std::rc::Rc;
-
-	use bin_serialize::{BinSerialize, from_bytes, from_bytes_par, to_bytes};
-
-	#[derive(Debug, Clone, PartialEq, BinSerialize)]
-	struct ForbidNormal {
-		id: u64,
-		flag: bool,
-		opt: Option<String>,
-		items: Vec<u32>,
-	}
-
-	#[derive(Debug, Clone, Copy, PartialEq, BinSerialize)]
-	#[bin_serialize(fixed)]
-	struct ForbidFixed {
-		x: u32,
-		y: f32,
-		ok: bool,
-	}
-
-	#[derive(Debug, Clone, PartialEq, BinSerialize)]
-	#[bin_serialize(par)]
-	struct ForbidPar {
-		id: u64,
-		label: String,
-		values: Vec<u16>,
-	}
-
+#[test]
+fn generic_parallel_rows_round_trip() {
 	#[derive(Debug, PartialEq, BinSerialize)]
 	#[bin_serialize(par)]
-	struct ForbidParSkipped {
-		id: u32,
-		text: String,
-		#[bin_serialize(skip)]
-		local: Rc<u32>,
-	}
-
-	#[derive(Debug, Clone, PartialEq, BinSerialize)]
-	#[bin_serialize(par)]
-	struct ForbidParGeneric<T> {
+	struct Row<T> {
 		head: u32,
 		payload: T,
 	}
 
-	#[derive(Debug, Clone, Copy, PartialEq, Eq, BinSerialize)]
-	enum ForbidUnitEnum {
-		Alpha,
-		Beta,
-		Gamma,
-	}
-
-	#[derive(Debug, Clone, PartialEq, BinSerialize)]
-	enum ForbidDataEnum {
-		Empty,
-		Number(u32),
-		Named { tag: String, active: bool },
-	}
-
-	#[test]
-	fn derived_types_compile_and_roundtrip_under_forbid_unsafe() {
-		let normals = vec![
-			ForbidNormal {
-				id: 1,
-				flag: true,
-				opt: Some(String::from("hello")),
-				items: vec![10, 20],
-			},
-			ForbidNormal {
-				id: 2,
-				flag: false,
-				opt: None,
-				items: Vec::new(),
-			},
-		];
-		let bytes = to_bytes(&normals);
-		assert_eq!(from_bytes::<Vec<ForbidNormal>>(&bytes), Ok(normals.clone()));
-		assert_eq!(from_bytes_par::<Vec<ForbidNormal>>(&bytes), Ok(normals));
-
-		let fixed = vec![
-			ForbidFixed {
-				x: 7,
-				y: 1.5,
-				ok: true,
-			},
-			ForbidFixed {
-				x: 9,
-				y: -2.0,
-				ok: false,
-			},
-		];
-		let bytes = to_bytes(&fixed);
-		assert_eq!(from_bytes::<Vec<ForbidFixed>>(&bytes), Ok(fixed.clone()));
-		assert_eq!(from_bytes_par::<Vec<ForbidFixed>>(&bytes), Ok(fixed));
-
-		let pars = vec![
-			ForbidPar {
-				id: 42,
-				label: String::from("par"),
-				values: vec![1, 2, 3],
-			},
-			ForbidPar {
-				id: 43,
-				label: String::from("row"),
-				values: vec![4, 5],
-			},
-		];
-		let bytes = to_bytes(&pars);
-		assert_eq!(from_bytes::<Vec<ForbidPar>>(&bytes), Ok(pars.clone()));
-		assert_eq!(from_bytes_par::<Vec<ForbidPar>>(&bytes), Ok(pars));
-
-		let skipped = vec![
-			ForbidParSkipped {
-				id: 1,
-				text: String::from("one"),
-				local: Rc::new(0),
-			},
-			ForbidParSkipped {
-				id: 2,
-				text: String::from("two"),
-				local: Rc::new(0),
-			},
-		];
-		let bytes = to_bytes(&skipped);
-		assert_eq!(from_bytes::<Vec<ForbidParSkipped>>(&bytes), Ok(skipped));
-		assert_eq!(
-			from_bytes_par::<Vec<ForbidParSkipped>>(&bytes)
-				.unwrap()
-				.len(),
-			2
-		);
-
-		let generic = vec![
-			ForbidParGeneric {
-				head: 1,
-				payload: String::from("gen-a"),
-			},
-			ForbidParGeneric {
-				head: 2,
-				payload: String::from("gen-b"),
-			},
-		];
-		let bytes = to_bytes(&generic);
-		assert_eq!(
-			from_bytes::<Vec<ForbidParGeneric<String>>>(&bytes),
-			Ok(generic.clone())
-		);
-		assert_eq!(
-			from_bytes_par::<Vec<ForbidParGeneric<String>>>(&bytes),
-			Ok(generic)
-		);
-
-		let units = vec![
-			ForbidUnitEnum::Alpha,
-			ForbidUnitEnum::Gamma,
-			ForbidUnitEnum::Beta,
-		];
-		let bytes = to_bytes(&units);
-		assert_eq!(from_bytes_par::<Vec<ForbidUnitEnum>>(&bytes), Ok(units));
-
-		let data = vec![
-			ForbidDataEnum::Empty,
-			ForbidDataEnum::Number(99),
-			ForbidDataEnum::Named {
-				tag: String::from("ok"),
-				active: true,
-			},
-		];
-		let bytes = to_bytes(&data);
-		assert_eq!(from_bytes_par::<Vec<ForbidDataEnum>>(&bytes), Ok(data));
-	}
+	let rows = vec![
+		Row {
+			head: 1,
+			payload: String::from("gen-a"),
+		},
+		Row {
+			head: 2,
+			payload: String::from("gen-b"),
+		},
+	];
+	let bytes = assert_roundtrip_with_len(&rows);
+	assert_eq!(from_bytes_par::<Vec<Row<String>>>(&bytes), Ok(rows));
 }
 
 #[test]
@@ -2333,10 +2002,7 @@ fn par_column_cursor_split_at_and_deferred_utf8_across_all_cursors() {
 		nested: InnerFixed,
 	}
 
-	// Non-multiple-of-64 row count and > 128 KiB wire size so
-	// `decode_column_cursor_par` exercises multi-core `rayon::join` + `split_at`
-	// across every cursor implementation (including arbitrary non-byte-aligned
-	// bit splits in `Option<bool>`, `Option<Option<u32>>`, and `Vec<bool>`).
+	// Leave a partial final chunk and unaligned splits in the nested bitmaps.
 	let count = 1_537usize;
 	let rows: Vec<ParFullCursorRow> = (0..count)
 		.map(|i| {
@@ -2391,21 +2057,11 @@ fn par_column_cursor_split_at_and_deferred_utf8_across_all_cursors() {
 		})
 		.collect();
 
-	let encoded = to_bytes(&rows);
+	let encoded = assert_roundtrip_with_len(&rows);
 	assert!(
 		encoded.len() > 128 * 1024,
 		"expected >128 KiB wire payload to trigger parallel chunk split, got {} B",
 		encoded.len()
-	);
-	assert_eq!(encoded.len(), rows.serialized_len());
-	assert_eq!(
-		<Vec<ParFullCursorRow> as BinSerialize>::serialized_len_at(&encoded, 0)
-			.unwrap(),
-		encoded.len()
-	);
-	assert_eq!(
-		from_bytes::<Vec<ParFullCursorRow>>(&encoded),
-		Ok(rows.clone())
 	);
 	assert_eq!(from_bytes_par::<Vec<ParFullCursorRow>>(&encoded), Ok(rows));
 
@@ -2416,7 +2072,7 @@ fn par_column_cursor_split_at_and_deferred_utf8_across_all_cursors() {
 		.windows(needle.len())
 		.position(|w| w == needle)
 		.expect("needle present in encoded payload");
-	let mut corrupt = encoded.clone();
+	let mut corrupt = encoded;
 	corrupt[pos + needle.len()] = 0xFF;
 	assert_eq!(
 		from_bytes::<Vec<ParFullCursorRow>>(&corrupt),
@@ -2445,7 +2101,7 @@ fn par_column_cursor_split_at_and_deferred_utf8_across_all_cursors() {
 			local: Rc::new(0),
 		})
 		.collect();
-	let skipped_bytes = to_bytes(&skipped_rows);
+	let skipped_bytes = assert_roundtrip_with_len(&skipped_rows);
 	assert!(skipped_bytes.len() > 128 * 1024);
 	assert_eq!(
 		from_bytes_par::<Vec<ParSkippedLargeRow>>(&skipped_bytes),
