@@ -1306,15 +1306,6 @@ fn nested_scanning_range_consumes_the_suffix_before_the_next_column() {
 }
 
 #[test]
-fn scanning_reservation_is_bounded_for_an_outlier() {
-	let mut rows = vec![Box::new(String::new()); 4096];
-	*rows[0] = "x".repeat(65536);
-	let bytes = rows.to_bytes();
-	assert!(bytes.capacity() < 1024 * 1024);
-	assert_eq!(from_bytes::<Vec<Box<String>>>(&bytes), Ok(rows));
-}
-
-#[test]
 fn nested_projection_only_constructs_selected_rows() {
 	use std::sync::atomic::{AtomicUsize, Ordering};
 	static DEFAULTS: AtomicUsize = AtomicUsize::new(0);

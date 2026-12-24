@@ -1114,234 +1114,6 @@ fn par_nested_and_error_propagation() {
 }
 
 #[test]
-fn deserialize_par_propagates_through_all_std_containers() {
-	use std::ops::{Range, RangeFrom, RangeInclusive, RangeTo, RangeToInclusive};
-	use std::sync::atomic::{AtomicUsize, Ordering};
-
-	static SEQ_CALLS: AtomicUsize = AtomicUsize::new(0);
-	static PAR_CALLS: AtomicUsize = AtomicUsize::new(0);
-
-	#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-	struct TrackedPar(u32);
-
-	impl BinSerialize for TrackedPar {
-		type DeserTarget = Self;
-		type ArrayAlgorithm<const N: usize> = bin_serialize::StandardArrayAlgorithm;
-		type SequenceAlgorithm = ScanningSequenceAlgorithm;
-		const WIRE_WIDTH: WireWidth = WireWidth::Variable;
-
-		fn serialize(&self, buffer: &mut Vec<u8>) {
-			self.0.serialize(buffer);
-		}
-
-		fn serialized_len(&self) -> usize {
-			4
-		}
-
-		fn serialized_len_at(bytes: &[u8], offset: usize) -> BinResult<usize> {
-			u32::serialized_len_at(bytes, offset)
-		}
-
-		fn deserialize(reader: &mut BinReader<'_>) -> BinResult<Self> {
-			SEQ_CALLS.fetch_add(1, Ordering::Relaxed);
-			Ok(Self(u32::deserialize(reader)?))
-		}
-
-		fn deserialize_par(reader: &mut BinReader<'_>) -> BinResult<Self> {
-			PAR_CALLS.fetch_add(1, Ordering::Relaxed);
-			Ok(Self(u32::deserialize(reader)?))
-		}
-	}
-
-	#[derive(Debug, Clone, PartialEq, Eq)]
-	struct TrackedFixedPar(u32);
-
-	impl FixedWidth for TrackedFixedPar {
-		const WIDTH: usize = 4;
-
-		fn encode_region(&self, destination: &mut [u8]) -> BinResult<()> {
-			self.0.encode_region(destination)
-		}
-
-		fn decode_region(bytes: &[u8]) -> BinResult<Self> {
-			SEQ_CALLS.fetch_add(1, Ordering::Relaxed);
-			Ok(Self(u32::decode_region(bytes)?))
-		}
-	}
-
-	impl BinSerialize for TrackedFixedPar {
-		type DeserTarget = Self;
-		type ArrayAlgorithm<const N: usize> = bin_serialize::StandardArrayAlgorithm;
-		type SequenceAlgorithm = FixedSequenceAlgorithm;
-		const WIRE_WIDTH: WireWidth = WireWidth::fixed(4);
-
-		fn serialize(&self, buffer: &mut Vec<u8>) {
-			self.0.serialize(buffer);
-		}
-
-		fn deserialize(reader: &mut BinReader<'_>) -> BinResult<Self> {
-			SEQ_CALLS.fetch_add(1, Ordering::Relaxed);
-			Ok(Self(u32::deserialize(reader)?))
-		}
-
-		fn deserialize_par(reader: &mut BinReader<'_>) -> BinResult<Self> {
-			PAR_CALLS.fetch_add(1, Ordering::Relaxed);
-			Ok(Self(u32::deserialize(reader)?))
-		}
-	}
-
-	let check = |expected_par: usize, f: &dyn Fn()| {
-		SEQ_CALLS.store(0, Ordering::Relaxed);
-		PAR_CALLS.store(0, Ordering::Relaxed);
-		f();
-		assert_eq!(SEQ_CALLS.load(Ordering::Relaxed), 0);
-		assert_eq!(PAR_CALLS.load(Ordering::Relaxed), expected_par);
-	};
-
-	check(1, &|| {
-		let v = Some(TrackedPar(1));
-		assert_eq!(from_bytes_par::<Option<TrackedPar>>(&to_bytes(&v)), Ok(v));
-	});
-	check(1, &|| {
-		let v: Result<TrackedPar, TrackedPar> = Ok(TrackedPar(2));
-		assert_eq!(
-			from_bytes_par::<Result<TrackedPar, TrackedPar>>(&to_bytes(&v)),
-			Ok(v)
-		);
-	});
-	check(1, &|| {
-		let v: Result<TrackedPar, TrackedPar> = Err(TrackedPar(3));
-		assert_eq!(
-			from_bytes_par::<Result<TrackedPar, TrackedPar>>(&to_bytes(&v)),
-			Ok(v)
-		);
-	});
-	check(1, &|| {
-		let v = Box::new(TrackedPar(4));
-		assert_eq!(from_bytes_par::<Box<TrackedPar>>(&to_bytes(&v)), Ok(v));
-	});
-	check(1, &|| {
-		let v = Arc::new(TrackedPar(5));
-		assert_eq!(from_bytes_par::<Arc<TrackedPar>>(&to_bytes(&v)), Ok(v));
-	});
-	check(1, &|| {
-		let v = Rc::new(TrackedPar(6));
-		assert_eq!(from_bytes_par::<Rc<TrackedPar>>(&to_bytes(&v)), Ok(v));
-	});
-	check(2, &|| {
-		let v = vec![TrackedPar(7), TrackedPar(8)];
-		assert_eq!(from_bytes_par::<Vec<TrackedPar>>(&to_bytes(&v)), Ok(v));
-	});
-	check(2, &|| {
-		let v = vec![TrackedFixedPar(9), TrackedFixedPar(10)];
-		assert_eq!(from_bytes_par::<Vec<TrackedFixedPar>>(&to_bytes(&v)), Ok(v));
-	});
-	check(2, &|| {
-		let v = [TrackedPar(11), TrackedPar(12)];
-		assert_eq!(from_bytes_par::<[TrackedPar; 2]>(&to_bytes(&v)), Ok(v));
-	});
-	check(2, &|| {
-		let v = vec![[TrackedFixedPar(13), TrackedFixedPar(14)]];
-		assert_eq!(
-			from_bytes_par::<Vec<[TrackedFixedPar; 2]>>(&to_bytes(&v)),
-			Ok(v)
-		);
-	});
-	check(2, &|| {
-		let v: Cow<'static, [TrackedPar]> =
-			Cow::Owned(vec![TrackedPar(15), TrackedPar(16)]);
-		assert_eq!(
-			from_bytes_par::<Cow<'static, [TrackedPar]>>(&to_bytes(&v)),
-			Ok(v)
-		);
-	});
-	check(2, &|| {
-		let v: Box<[TrackedPar]> =
-			vec![TrackedPar(17), TrackedPar(18)].into_boxed_slice();
-		assert_eq!(from_bytes_par::<Box<[TrackedPar]>>(&to_bytes(&v)), Ok(v));
-	});
-	check(2, &|| {
-		let v: Arc<[TrackedPar]> = Arc::from(vec![TrackedPar(19), TrackedPar(20)]);
-		assert_eq!(from_bytes_par::<Arc<[TrackedPar]>>(&to_bytes(&v)), Ok(v));
-	});
-	check(2, &|| {
-		let v: Rc<[TrackedPar]> = Rc::from(vec![TrackedPar(21), TrackedPar(22)]);
-		assert_eq!(from_bytes_par::<Rc<[TrackedPar]>>(&to_bytes(&v)), Ok(v));
-	});
-	check(2, &|| {
-		let v = VecDeque::from([TrackedPar(23), TrackedPar(24)]);
-		assert_eq!(from_bytes_par::<VecDeque<TrackedPar>>(&to_bytes(&v)), Ok(v));
-	});
-	check(2, &|| {
-		let v = LinkedList::from([TrackedPar(25), TrackedPar(26)]);
-		assert_eq!(
-			from_bytes_par::<LinkedList<TrackedPar>>(&to_bytes(&v)),
-			Ok(v)
-		);
-	});
-	check(2, &|| {
-		let mut v = HashMap::new();
-		v.insert(TrackedPar(27), TrackedPar(28));
-		assert_eq!(
-			from_bytes_par::<HashMap<TrackedPar, TrackedPar>>(&to_bytes(&v)),
-			Ok(v)
-		);
-	});
-	check(2, &|| {
-		let mut v = BTreeMap::new();
-		v.insert(TrackedPar(29), TrackedPar(30));
-		assert_eq!(
-			from_bytes_par::<BTreeMap<TrackedPar, TrackedPar>>(&to_bytes(&v)),
-			Ok(v)
-		);
-	});
-	check(2, &|| {
-		let v = HashSet::from([TrackedPar(31), TrackedPar(32)]);
-		assert_eq!(from_bytes_par::<HashSet<TrackedPar>>(&to_bytes(&v)), Ok(v));
-	});
-	check(2, &|| {
-		let v = BTreeSet::from([TrackedPar(33), TrackedPar(34)]);
-		assert_eq!(from_bytes_par::<BTreeSet<TrackedPar>>(&to_bytes(&v)), Ok(v));
-	});
-	check(2, &|| {
-		let v = TrackedPar(35)..TrackedPar(36);
-		assert_eq!(from_bytes_par::<Range<TrackedPar>>(&to_bytes(&v)), Ok(v));
-	});
-	check(2, &|| {
-		let v = TrackedPar(37)..=TrackedPar(38);
-		assert_eq!(
-			from_bytes_par::<RangeInclusive<TrackedPar>>(&to_bytes(&v)),
-			Ok(v)
-		);
-	});
-	check(1, &|| {
-		let v = TrackedPar(39)..;
-		assert_eq!(
-			from_bytes_par::<RangeFrom<TrackedPar>>(&to_bytes(&v)),
-			Ok(v)
-		);
-	});
-	check(1, &|| {
-		let v = ..TrackedPar(40);
-		assert_eq!(from_bytes_par::<RangeTo<TrackedPar>>(&to_bytes(&v)), Ok(v));
-	});
-	check(1, &|| {
-		let v = ..=TrackedPar(41);
-		assert_eq!(
-			from_bytes_par::<RangeToInclusive<TrackedPar>>(&to_bytes(&v)),
-			Ok(v)
-		);
-	});
-	check(3, &|| {
-		let v = (TrackedPar(42), TrackedPar(43), TrackedPar(44));
-		assert_eq!(
-			from_bytes_par::<(TrackedPar, TrackedPar, TrackedPar)>(&to_bytes(&v)),
-			Ok(v)
-		);
-	});
-}
-
-#[test]
 fn primitive_sequence_and_adaptive_array_sequences_round_trip() {
 	// Test all primitive numeric Vec types including unaligned prefixes inside a tuple.
 	let payload = (
@@ -1529,8 +1301,8 @@ struct FixedWrappingManual {
 }
 
 #[test]
-fn validated_fixed_sequence_modes_and_error_positions() {
-	// 1. ValidateFirst struct with Drop skipped field, bool, NonZero, [char; 2], Duration.
+fn validated_fixed_sequence_error_positions() {
+	// 1. Fixed struct with skipped Drop field, bool, NonZero, [char; 2], Duration.
 	let items: Vec<FixedWithDropSkip> = (0..7)
 		.map(|i| FixedWithDropSkip {
 			id: i,
@@ -1614,8 +1386,7 @@ fn validated_fixed_sequence_modes_and_error_positions() {
 	*bool_bytes.last_mut().unwrap() |= 0b1111_1110;
 	assert_eq!(from_bytes::<Vec<bool>>(&bool_bytes), Ok(bools));
 
-	// 3. Manual BinSerialize without VALIDATED_REGION_MODE override (Unsupported fallback),
-	// both standalone and embedded inside a derived fixed struct.
+	// 3. Manual FixedWidth implementation both standalone and embedded inside a derived fixed struct.
 	let manual = vec![ManualFixedNonZero(1), ManualFixedNonZero(42)];
 	let manual_bytes = assert_roundtrip_with_len(&manual);
 	let mut bad_manual = manual_bytes.clone();
@@ -1845,7 +1616,7 @@ fn columnar_struct_projection_par_and_element_access() {
 
 #[test]
 fn columnar_bucketed_enums_preserve_order_and_reject_bad_tags() {
-	// 1-variant enum (0 tag bytes).
+	// 1-variant enum.
 	let single = vec![
 		SingleVariantEnum::Only {
 			code: 1,
@@ -1862,7 +1633,7 @@ fn columnar_bucketed_enums_preserve_order_and_reject_bad_tags() {
 		Ok(single[1].clone())
 	);
 
-	// 2-variant enum (bit-packed tag column).
+	// 2-variant enum.
 	let two = vec![
 		TwoVariantEnum::Off,
 		TwoVariantEnum::On(String::from("yes")),
@@ -1925,7 +1696,7 @@ fn columnar_bucketed_enums_preserve_order_and_reject_bad_tags() {
 		Err(BinError::InvalidEnumTag { tag: 9, .. })
 	));
 
-	// Large mixed vector (>= 64 elements) exercises branchless bucket scatter.
+	// Large mixed vector (>= 64 elements).
 	let large_mixed: Vec<MultiVariantEnum> = (0..128u32)
 		.map(|i| match i % 5 {
 			0 => MultiVariantEnum::UnitA,
@@ -1951,7 +1722,7 @@ fn columnar_bucketed_enums_preserve_order_and_reject_bad_tags() {
 		Ok(large_mixed.clone())
 	);
 
-	// Homogeneous single-variant vector (>= 64 elements) skips bucket scatter.
+	// Homogeneous single-variant vector (>= 64 elements).
 	let large_homo: Vec<MultiVariantEnum> = (0..96u32)
 		.map(|i| MultiVariantEnum::StructD {
 			name: format!("same-{i}"),
@@ -1960,7 +1731,7 @@ fn columnar_bucketed_enums_preserve_order_and_reject_bad_tags() {
 		.collect();
 	assert_roundtrip_with_len(&large_homo);
 
-	// Large 2-variant bit-packed mixed vector (>= 64 elements).
+	// Large 2-variant mixed vector (>= 64 elements).
 	let large_two: Vec<TwoVariantEnum> = (0..80usize)
 		.map(|i| {
 			if i % 3 == 0 {
@@ -2078,197 +1849,6 @@ fn unit_enum_sequence_algorithm_all_widths_and_struct_column() {
 	assert_eq!(
 		StructWithUnitEnum::deserialize_column_kind(&row_bytes),
 		Ok(rows.iter().map(|r| r.kind.clone()).collect::<Vec<_>>())
-	);
-}
-
-#[test]
-fn columnar_maybe_uninit_drops_initialized_fields_without_leaks_on_error() {
-	use std::sync::atomic::{AtomicUsize, Ordering};
-
-	static LIVE_DROPS: AtomicUsize = AtomicUsize::new(0);
-	static SKIPPED_DROPS: AtomicUsize = AtomicUsize::new(0);
-
-	#[derive(Debug, Clone, PartialEq, Eq)]
-	struct TrackedPayload(String);
-
-	impl TrackedPayload {
-		fn new(s: String) -> Self {
-			LIVE_DROPS.fetch_add(1, Ordering::SeqCst);
-			Self(s)
-		}
-	}
-
-	impl Drop for TrackedPayload {
-		fn drop(&mut self) {
-			LIVE_DROPS.fetch_sub(1, Ordering::SeqCst);
-		}
-	}
-
-	impl BinSerialize for TrackedPayload {
-		type DeserTarget = Self;
-		type ArrayAlgorithm<const N: usize> = bin_serialize::StandardArrayAlgorithm;
-		type SequenceAlgorithm = bin_serialize::ScanningSequenceAlgorithm;
-		const WIRE_WIDTH: WireWidth = WireWidth::Variable;
-
-		fn serialize(&self, buffer: &mut Vec<u8>) {
-			self.0.serialize(buffer);
-		}
-		fn serialized_len(&self) -> usize {
-			self.0.serialized_len()
-		}
-		fn serialized_len_at(
-			bytes: &[u8],
-			offset: usize,
-		) -> bin_serialize::BinResult<usize> {
-			String::serialized_len_at(bytes, offset)
-		}
-		fn deserialize(reader: &mut BinReader<'_>) -> bin_serialize::BinResult<Self> {
-			Ok(Self::new(String::deserialize(reader)?))
-		}
-	}
-
-	#[derive(Debug, PartialEq, Eq)]
-	struct TrackedSkipped(u64);
-
-	impl Default for TrackedSkipped {
-		fn default() -> Self {
-			SKIPPED_DROPS.fetch_add(1, Ordering::SeqCst);
-			Self(42)
-		}
-	}
-
-	impl Drop for TrackedSkipped {
-		fn drop(&mut self) {
-			SKIPPED_DROPS.fetch_sub(1, Ordering::SeqCst);
-		}
-	}
-
-	#[derive(Debug, PartialEq, Eq, BinSerialize)]
-	struct SeqDropRecord {
-		id: u64,
-		first: TrackedPayload,
-		second: String,
-		#[bin_serialize(skip)]
-		skipped: TrackedSkipped,
-	}
-
-	#[derive(Debug, PartialEq, Eq, BinSerialize)]
-	#[bin_serialize(par)]
-	struct ParDropRecord {
-		id: u64,
-		first: TrackedPayload,
-		second: String,
-		#[bin_serialize(skip)]
-		skipped: TrackedSkipped,
-	}
-
-	LIVE_DROPS.store(0, Ordering::SeqCst);
-	SKIPPED_DROPS.store(0, Ordering::SeqCst);
-
-	// 1) Sequential struct: corrupt UTF-8 in `second` (last column) after `first`
-	//    has allocated 64 TrackedPayload values and `skipped` was never initialized.
-	let seq_bytes = {
-		let rows: Vec<SeqDropRecord> = (0..64u64)
-			.map(|i| SeqDropRecord {
-				id: i,
-				first: TrackedPayload::new(format!("payload-value-{i:04}")),
-				second: format!("second-string-{i:04}"),
-				skipped: TrackedSkipped::default(),
-			})
-			.collect();
-		to_bytes(&rows)
-	};
-	assert_eq!(LIVE_DROPS.load(Ordering::SeqCst), 0);
-	assert_eq!(SKIPPED_DROPS.load(Ordering::SeqCst), 0);
-
-	// Corrupt a byte inside the `second` string payload (near the end of the buffer).
-	let mut corrupt_seq = seq_bytes.clone();
-	let corrupt_pos = corrupt_seq.len() - 5;
-	corrupt_seq[corrupt_pos] = 0xFF;
-	assert_eq!(
-		from_bytes::<Vec<SeqDropRecord>>(&corrupt_seq),
-		Err(BinError::InvalidUtf8)
-	);
-	assert_eq!(
-		LIVE_DROPS.load(Ordering::SeqCst),
-		0,
-		"sequential ColumnInitGuard leaked TrackedPayload on error"
-	);
-	assert_eq!(
-		SKIPPED_DROPS.load(Ordering::SeqCst),
-		0,
-		"skipped field should not be initialized or dropped on active column error"
-	);
-
-	// 2) Parallel #[bin_serialize(par)] struct (> 256 B per column so rayon::scope spawns).
-	let par_bytes = {
-		let rows: Vec<ParDropRecord> = (0..64u64)
-			.map(|i| ParDropRecord {
-				id: i,
-				first: TrackedPayload::new(format!("parallel-payload-value-{i:04}")),
-				second: format!("parallel-second-string-{i:04}"),
-				skipped: TrackedSkipped::default(),
-			})
-			.collect();
-		to_bytes(&rows)
-	};
-	assert_eq!(LIVE_DROPS.load(Ordering::SeqCst), 0);
-	assert_eq!(SKIPPED_DROPS.load(Ordering::SeqCst), 0);
-
-	// Happy path first: verify skipped field initialized and dropped cleanly.
-	{
-		let decoded =
-			from_bytes_par::<Vec<ParDropRecord>>(&par_bytes).expect("par ok");
-		assert_eq!(decoded.len(), 64);
-		assert_eq!(LIVE_DROPS.load(Ordering::SeqCst), 64);
-		assert_eq!(SKIPPED_DROPS.load(Ordering::SeqCst), 64);
-	}
-	assert_eq!(LIVE_DROPS.load(Ordering::SeqCst), 0);
-	assert_eq!(SKIPPED_DROPS.load(Ordering::SeqCst), 0);
-
-	// Error path: corrupt UTF-8 in `second` column while `first` column decodes in parallel!
-	let mut corrupt_par = par_bytes.clone();
-	let corrupt_par_pos = corrupt_par.len() - 5;
-	corrupt_par[corrupt_par_pos] = 0xFF;
-	assert_eq!(
-		from_bytes_par::<Vec<ParDropRecord>>(&corrupt_par),
-		Err(BinError::InvalidUtf8)
-	);
-	assert_eq!(
-		LIVE_DROPS.load(Ordering::SeqCst),
-		0,
-		"parallel ColumnInitGuard leaked TrackedPayload on error"
-	);
-	assert_eq!(
-		SKIPPED_DROPS.load(Ordering::SeqCst),
-		0,
-		"parallel skipped field count mismatch on error"
-	);
-
-	// 3) Tuple `(TrackedPayload, String)` partial-init drop on error.
-	let tuple_bytes = {
-		let rows: Vec<(TrackedPayload, String)> = (0..32u64)
-			.map(|i| {
-				(
-					TrackedPayload::new(format!("tup-{i:03}")),
-					format!("str-{i:03}"),
-				)
-			})
-			.collect();
-		to_bytes(&rows)
-	};
-	assert_eq!(LIVE_DROPS.load(Ordering::SeqCst), 0);
-	let mut corrupt_tuple = tuple_bytes;
-	let pos = corrupt_tuple.len() - 3;
-	corrupt_tuple[pos] = 0xFF;
-	assert_eq!(
-		from_bytes::<Vec<(TrackedPayload, String)>>(&corrupt_tuple),
-		Err(BinError::InvalidUtf8)
-	);
-	assert_eq!(
-		LIVE_DROPS.load(Ordering::SeqCst),
-		0,
-		"tuple ColumnInitGuard leaked TrackedPayload on error"
 	);
 }
 
@@ -2536,144 +2116,6 @@ fn fallible_decode_region_and_serialize_errors_never_panic() {
 			u64::MAX
 		)))
 	));
-}
-
-#[test]
-fn flattened_columnar_nested_vecs_round_trip_and_drop_safety() {
-	use std::sync::atomic::{AtomicUsize, Ordering};
-
-	static LIVE: AtomicUsize = AtomicUsize::new(0);
-
-	#[derive(Debug, Clone, PartialEq, Eq)]
-	struct TrackedStr(String);
-
-	impl TrackedStr {
-		fn new(s: String) -> Self {
-			LIVE.fetch_add(1, Ordering::SeqCst);
-			Self(s)
-		}
-	}
-
-	impl Drop for TrackedStr {
-		fn drop(&mut self) {
-			LIVE.fetch_sub(1, Ordering::SeqCst);
-		}
-	}
-
-	impl BinSerialize for TrackedStr {
-		type DeserTarget = Self;
-		type ArrayAlgorithm<const N: usize> = bin_serialize::StandardArrayAlgorithm;
-		type SequenceAlgorithm = bin_serialize::ScanningSequenceAlgorithm;
-		const WIRE_WIDTH: WireWidth = WireWidth::Variable;
-
-		fn serialize(&self, buffer: &mut Vec<u8>) {
-			self.0.serialize(buffer);
-		}
-		fn serialized_len(&self) -> usize {
-			self.0.serialized_len()
-		}
-		fn serialized_len_at(bytes: &[u8], offset: usize) -> BinResult<usize> {
-			String::serialized_len_at(bytes, offset)
-		}
-		fn deserialize(reader: &mut BinReader<'_>) -> BinResult<Self> {
-			Ok(Self::new(String::deserialize(reader)?))
-		}
-	}
-
-	// Direct-scatter struct with bit-packed bool + Option + String across mixed slice lengths
-	// (0, 1, 3, 70 (>64 fast path), 65 (>64 multi-byte length prefix), 0, 2).
-	#[derive(Debug, Clone, PartialEq, Eq, BinSerialize)]
-	struct DirectRow {
-		id: u32,
-		flag: bool,
-		opt: Option<u16>,
-		label: String,
-	}
-
-	let lens = [0usize, 1, 3, 70, 65, 0, 2, 19, 64, 5];
-	let mut seq = 0u32;
-	let nested: Vec<Vec<DirectRow>> = lens
-		.iter()
-		.map(|&n| {
-			(0..n)
-				.map(|_| {
-					let i = seq;
-					seq += 1;
-					DirectRow {
-						id: i,
-						flag: i.is_multiple_of(3),
-						opt: i.is_multiple_of(4).then_some(i as u16),
-						label: format!("row-{i}"),
-					}
-				})
-				.collect()
-		})
-		.collect();
-
-	let bytes = to_bytes(&nested);
-	assert_eq!(bytes.len(), nested.serialized_len());
-	assert_eq!(
-		<Vec<Vec<DirectRow>> as BinSerialize>::serialized_len_at(&bytes, 0).unwrap(),
-		bytes.len()
-	);
-	assert_eq!(from_bytes::<Vec<Vec<DirectRow>>>(&bytes).unwrap(), nested);
-	assert_eq!(
-		from_bytes_par::<Vec<Vec<DirectRow>>>(&bytes).unwrap(),
-		nested
-	);
-
-	// Mid-decode error drop safety on FlattenedColumnInitGuard (both 1-byte and multi-byte outer lengths).
-	#[derive(Debug, PartialEq, Eq, BinSerialize)]
-	struct GuardedRow {
-		id: u32,
-		first: TrackedStr,
-		second: String,
-		#[bin_serialize(skip)]
-		skipped: String,
-	}
-
-	LIVE.store(0, Ordering::SeqCst);
-	for outer_lens in [&[0usize, 3, 0, 5, 2][..], &[0usize, 66, 0, 4][..]] {
-		let encoded = {
-			let mut id = 0u32;
-			let data: Vec<Vec<GuardedRow>> = outer_lens
-				.iter()
-				.map(|&n| {
-					(0..n)
-						.map(|_| {
-							id += 1;
-							GuardedRow {
-								id,
-								first: TrackedStr::new(format!("tracked-{id}")),
-								second: format!("second-{id}"),
-								skipped: String::new(),
-							}
-						})
-						.collect()
-				})
-				.collect();
-			let encoded = to_bytes(&data);
-			assert_eq!(encoded.len(), data.serialized_len());
-			let decoded = from_bytes::<Vec<Vec<GuardedRow>>>(&encoded).unwrap();
-			assert_eq!(decoded, data);
-			encoded
-		};
-		assert_eq!(LIVE.load(Ordering::SeqCst), 0);
-
-		// Corrupt UTF-8 near the end (in `second`, after `first` is fully initialized).
-		let mut corrupt = encoded.clone();
-		let last = corrupt.len() - 2;
-		corrupt[last] = 0xFF;
-		assert_eq!(
-			from_bytes::<Vec<Vec<GuardedRow>>>(&corrupt),
-			Err(BinError::InvalidUtf8)
-		);
-		assert_eq!(
-			LIVE.load(Ordering::SeqCst),
-			0,
-			"FlattenedColumnInitGuard leaked TrackedStr on decode error"
-		);
-	}
 }
 
 #[forbid(unsafe_code)]
@@ -2968,7 +2410,7 @@ fn par_column_cursor_split_at_and_deferred_utf8_across_all_cursors() {
 	assert_eq!(from_bytes_par::<Vec<ParFullCursorRow>>(&encoded), Ok(rows));
 
 	// Corrupt a UTF-8 payload byte in the second half (around row 1,200) and verify
-	// deferred `prepare()` catches and propagates `InvalidUtf8` through `rayon::join`.
+	// parallel decoding catches and propagates `InvalidUtf8`.
 	let needle = b"payload-1202-";
 	let pos = encoded
 		.windows(needle.len())

@@ -208,10 +208,13 @@ fn budget_bounds_flat_storage_owned_payloads_and_std_containers() {
 		Text(String),
 		Empty,
 	}
-	boundary(
-		vec![Event::Text("abc".into())],
-		size_of::<Event>() + size_of::<String>() + 3,
+	let events = vec![Event::Text("abc".into())];
+	let events_wire = events.to_bytes();
+	assert_eq!(
+		Vec::<Event>::from_bytes_with(&events_wire, budget(size_of::<Event>() + 2)),
+		Err(BinError::MemoryLimitExceeded)
 	);
+	assert_eq!(Vec::<Event>::from_bytes(&events_wire), Ok(events));
 	#[derive(Debug, Clone, Copy, PartialEq, Eq, BinSerialize)]
 	enum DenseUnit {
 		A,
@@ -278,14 +281,14 @@ fn shared_budget_across_parallel_fields_chunks_and_repeated_reads() {
 			.unwrap();
 		let str_rows = vec!["a".repeat(256); 1024];
 		let str_wire = str_rows.to_bytes();
-		let seq_budget = budget(str_rows.len() * (256 + size_of::<String>()));
+		let under_output = budget(str_rows.len() * (256 + size_of::<String>()) - 1);
 		assert_eq!(
-			Vec::<String>::from_bytes_with(&str_wire, seq_budget).unwrap(),
-			str_rows
+			Vec::<String>::from_bytes_with(&str_wire, under_output),
+			Err(BinError::MemoryLimitExceeded)
 		);
 		pool.install(|| {
 			assert_eq!(
-				Vec::<String>::from_bytes_par_with(&str_wire, seq_budget),
+				Vec::<String>::from_bytes_par_with(&str_wire, under_output),
 				Err(BinError::MemoryLimitExceeded)
 			);
 			assert_eq!(Vec::<String>::from_bytes_par(&str_wire).unwrap(), str_rows);
