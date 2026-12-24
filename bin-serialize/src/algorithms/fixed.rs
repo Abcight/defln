@@ -1,10 +1,11 @@
 //! Fixed-width, raw-byte, and bit-packed boolean sequence/array algorithms.
 
 use std::marker::PhantomData;
+use std::ops::Range;
 
 use crate::api::{
 	BinaryArrayAlgorithm, BinarySequenceAlgorithm, ColumnCursor, FixedWidth,
-	ParColumnCursor, SequenceColumnExt, sealed,
+	ParColumnCursor, SequenceColumnExt, collect_cursor, sealed,
 };
 use crate::direct::{
 	DirectEncode, DirectLayout, OutputRegion, SliceWriter, append_reserved_vec,
@@ -28,6 +29,16 @@ pub struct FixedSequenceAlgorithm;
 
 impl sealed::Sealed for FixedSequenceAlgorithm {}
 
+#[inline(always)]
+fn write_fixed_region<T: FixedWidth>(value: &T, slot: &mut [u8]) {
+	if value.encode_region(slot).is_err() {
+		// Discard any partial write. Serialization is infallible and must
+		// produce exactly T::WIDTH bytes for a FixedWidth implementation.
+		let bytes = crate::to_bytes(value);
+		slot.copy_from_slice(&bytes);
+	}
+}
+
 #[inline]
 fn write_fixed_regions<'a, T: FixedWidth + 'a>(
 	writer: &mut SliceWriter<'_>,
@@ -37,13 +48,12 @@ fn write_fixed_regions<'a, T: FixedWidth + 'a>(
 	let width = T::WIDTH;
 	if width == 0 {
 		for value in values {
-			let _ = value.encode_region(&mut []);
+			write_fixed_region(value, &mut []);
 		}
 	} else {
 		let dst = writer.next_slice_mut(count * width);
 		for (value, slot) in values.zip(dst.chunks_exact_mut(width)) {
-			let res = value.encode_region(slot);
-			debug_assert!(res.is_ok());
+			write_fixed_region(value, slot);
 		}
 	}
 }
@@ -119,8 +129,7 @@ impl<T: FixedWidth> DirectEncode<T> for FixedDirect {
 
 	#[inline(always)]
 	fn write_one(writer: &mut SliceWriter<'_>, value: &T) {
-		let res = value.encode_region(writer.next_slice_mut(T::WIDTH));
-		debug_assert!(res.is_ok());
+		write_fixed_region(value, writer.next_slice_mut(T::WIDTH));
 	}
 }
 
@@ -615,68 +624,6 @@ pub fn count_bitmap_ones(bitmap: &[u8], count: usize) -> usize {
 	total
 }
 
-pub(crate) struct BitmapSetBitScanner<'a> {
-	words: &'a [[u8; 8]],
-	tail: &'a [u8],
-	count: usize,
-	word_idx: usize,
-	current_word: u64,
-	word_base: usize,
-	tail_loaded: bool,
-}
-
-impl<'a> BitmapSetBitScanner<'a> {
-	#[inline]
-	pub(crate) fn new(bitmap: &'a [u8], count: usize) -> Self {
-		let full_word_bytes = (count / 64) * 8;
-		let (words, _) = bitmap[..full_word_bytes].as_chunks::<8>();
-		Self {
-			words,
-			tail: &bitmap[full_word_bytes..count.div_ceil(8)],
-			count,
-			word_idx: 0,
-			current_word: 0,
-			word_base: 0,
-			tail_loaded: false,
-		}
-	}
-
-	#[inline(always)]
-	pub(crate) fn next_set_bit(&mut self) -> Option<usize> {
-		while self.current_word == 0 {
-			if let Some(&chunk) = self.words.get(self.word_idx) {
-				self.word_base = self.word_idx * 64;
-				self.word_idx += 1;
-				self.current_word = u64::from_le_bytes(chunk);
-			} else if !self.tail_loaded {
-				self.tail_loaded = true;
-				let base = self.words.len() * 64;
-				let valid_bits = self.count.saturating_sub(base);
-				if valid_bits == 0 {
-					return None;
-				}
-				let mut w = 0u64;
-				for (i, &b) in self.tail.iter().enumerate() {
-					w |= u64::from(b) << (i * 8);
-				}
-				if valid_bits < 64 {
-					w &= (1u64 << valid_bits) - 1;
-				}
-				self.word_base = base;
-				self.current_word = w;
-				if w == 0 {
-					return None;
-				}
-			} else {
-				return None;
-			}
-		}
-		let tz = self.current_word.trailing_zeros() as usize;
-		self.current_word &= self.current_word - 1;
-		Some(self.word_base + tz)
-	}
-}
-
 #[inline]
 pub fn read_bit_at(bitmap: &[u8], index: usize) -> bool {
 	(bitmap[index / 8] >> (index % 8)) & 1 != 0
@@ -735,115 +682,44 @@ impl DirectEncode<bool> for BoolDirect {
 #[doc(hidden)]
 pub struct BitmapCursor<'a> {
 	bytes: &'a [u8],
-	cur: u8,
-	bits_left: u8,
+	bits: Range<usize>,
 }
 
 impl<'a> BitmapCursor<'a> {
 	#[inline]
-	pub(crate) fn new(bytes: &'a [u8]) -> Self {
-		Self {
-			bytes,
-			cur: 0,
-			bits_left: 0,
-		}
+	pub(super) fn new(bytes: &'a [u8], bits: Range<usize>) -> Self {
+		debug_assert!(bits.end.div_ceil(8) <= bytes.len());
+		Self { bytes, bits }
 	}
 
 	#[inline(always)]
-	pub(crate) fn next_bit(&mut self) -> BinResult<bool> {
-		if self.bits_left == 0 {
-			let Some((&b, tail)) = self.bytes.split_first() else {
-				return Err(BinError::UnexpectedEof {
-					needed: 1,
-					remaining: 0,
-				});
-			};
-			self.bytes = tail;
-			self.cur = b;
-			self.bits_left = 8;
-		}
-		let bit = (self.cur & 1) != 0;
-		self.cur >>= 1;
-		self.bits_left -= 1;
-		Ok(bit)
+	pub(super) fn next_bit(&mut self) -> BinResult<bool> {
+		let index = self.bits.next().ok_or(BinError::UnexpectedEof {
+			needed: 1,
+			remaining: 0,
+		})?;
+		Ok(read_bit_at(self.bytes, index))
 	}
 
 	#[inline]
-	pub(crate) fn count_ones_prefix(&self, count: usize) -> BinResult<usize> {
-		let b = usize::from(self.bits_left);
-		if count <= b {
-			let mask = if count == 8 { u8::MAX } else { (1u8 << count) - 1 };
-			return Ok((self.cur & mask).count_ones() as usize);
-		}
-		let mut ones = if b == 8 {
-			self.cur.count_ones() as usize
-		} else {
-			(self.cur & ((1u8 << b) - 1)).count_ones() as usize
-		};
-		let rem = count - b;
-		let need_bytes = rem.div_ceil(8);
-		if need_bytes > self.bytes.len() {
-			return Err(BinError::UnexpectedEof {
-				needed: need_bytes,
-				remaining: self.bytes.len(),
-			});
-		}
-		ones += count_bitmap_ones(self.bytes, rem);
-		Ok(ones)
+	pub(super) fn count_ones(&self) -> usize {
+		// Only the first byte can contain bits preceding this cursor.
+		let bytes = &self.bytes[self.bits.start / 8..];
+		let skip = self.bits.start % 8;
+		count_bitmap_ones(bytes, skip + self.bits.len())
+			- count_bitmap_ones(bytes, skip)
 	}
 
+	/// Borrow the next bits as packed bytes when the start is byte-aligned.
+	/// Padding in the final byte belongs to the next range.
 	#[inline]
-	pub(crate) fn split_bits(self, mid: usize) -> BinResult<(Self, Self)> {
-		if self.bits_left == 0 && mid.is_multiple_of(8) {
-			let byte_mid = mid / 8;
-			let Some((l, r)) = self.bytes.split_at_checked(byte_mid) else {
-				return Err(BinError::UnexpectedEof {
-					needed: byte_mid,
-					remaining: self.bytes.len(),
-				});
-			};
-			return Ok((Self::new(l), Self::new(r)));
+	pub(super) fn take_aligned(&mut self, count: usize) -> Option<&'a [u8]> {
+		if !self.bits.start.is_multiple_of(8) || count > self.bits.len() {
+			return None;
 		}
-		let b = usize::from(self.bits_left);
-		if mid <= b {
-			return Ok((
-				Self {
-					bytes: &[],
-					cur: self.cur,
-					bits_left: mid as u8,
-				},
-				Self {
-					bytes: self.bytes,
-					cur: if mid == 8 { 0 } else { self.cur >> mid },
-					bits_left: (b - mid) as u8,
-				},
-			));
-		}
-		let rem = mid - b;
-		let full_bytes = rem / 8;
-		let rem_bits = rem % 8;
-		let left_bytes_len = full_bytes + usize::from(rem_bits > 0);
-		if left_bytes_len > self.bytes.len() {
-			return Err(BinError::UnexpectedEof {
-				needed: left_bytes_len,
-				remaining: self.bytes.len(),
-			});
-		}
-		let left = Self {
-			bytes: &self.bytes[..left_bytes_len],
-			cur: self.cur,
-			bits_left: self.bits_left,
-		};
-		let right = if rem_bits == 0 {
-			Self::new(&self.bytes[full_bytes..])
-		} else {
-			Self {
-				bytes: &self.bytes[full_bytes + 1..],
-				cur: self.bytes[full_bytes] >> rem_bits,
-				bits_left: (8 - rem_bits) as u8,
-			}
-		};
-		Ok((left, right))
+		let start = self.bits.start / 8;
+		self.bits.start += count;
+		Some(&self.bytes[start..start + count.div_ceil(8)])
 	}
 }
 
@@ -854,6 +730,14 @@ impl ColumnCursor for BitmapCursor<'_> {
 	fn next_item(&mut self) -> BinResult<bool> {
 		self.next_bit()
 	}
+
+	#[inline]
+	fn take_items(&mut self, count: usize) -> BinResult<Vec<bool>> {
+		match self.take_aligned(count) {
+			Some(bytes) => Ok(unpack_bool_bytes(bytes, count)),
+			None => collect_cursor(self, count),
+		}
+	}
 }
 
 impl ParColumnCursor for BitmapCursor<'_> {
@@ -861,7 +745,17 @@ impl ParColumnCursor for BitmapCursor<'_> {
 
 	#[inline]
 	fn split_at(self, mid: usize, _total: usize) -> BinResult<(Self, Self)> {
-		self.split_bits(mid)
+		if mid > self.bits.len() {
+			return Err(BinError::IndexOutOfBounds {
+				index: mid - 1,
+				len: self.bits.len(),
+			});
+		}
+		let split = self.bits.start + mid;
+		Ok((
+			Self::new(self.bytes, self.bits.start..split),
+			Self::new(self.bytes, split..self.bits.end),
+		))
 	}
 
 	#[inline(always)]
@@ -882,7 +776,10 @@ impl SequenceColumnExt<bool> for PackedBoolSequenceAlgorithm {
 		reader: &mut BinReader<'a>,
 		count: usize,
 	) -> BinResult<Self::Cursor<'a>> {
-		Ok(BitmapCursor::new(reader.read_exact(count.div_ceil(8))?))
+		Ok(BitmapCursor::new(
+			reader.read_exact(count.div_ceil(8))?,
+			0..count,
+		))
 	}
 
 	#[inline]
@@ -919,23 +816,6 @@ impl SequenceColumnExt<bool> for PackedBoolSequenceAlgorithm {
 		let byte_len = count.div_ceil(8);
 		ensure_len_at(bytes, offset, byte_len)?;
 		Ok(byte_len)
-	}
-
-	fn deserialize_column(
-		reader: &mut BinReader<'_>,
-		count: usize,
-	) -> BinResult<Vec<bool>> {
-		Ok(unpack_bool_bytes(
-			reader.read_exact(count.div_ceil(8))?,
-			count,
-		))
-	}
-
-	fn deserialize_column_par(
-		reader: &mut BinReader<'_>,
-		count: usize,
-	) -> BinResult<Vec<bool>> {
-		Self::deserialize_column(reader, count)
 	}
 
 	#[inline]

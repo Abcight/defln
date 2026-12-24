@@ -124,6 +124,10 @@ pub trait FixedWidth: BinSerialize {
 
 	/// Encodes `self` directly into an exact-sized `destination` slice of
 	/// length `Self::WIDTH`.
+	///
+	/// The bytes must match ordinary serialization. If an implementation returns
+	/// an error for an exact-sized slot, bulk encoders retry with
+	/// [`BinSerialize::serialize`]. That method must write exactly `Self::WIDTH` bytes.
 	fn encode_region(&self, destination: &mut [u8]) -> BinResult<()>;
 
 	/// Decodes one value from an exact-sized `bytes` slice of length

@@ -185,13 +185,21 @@ impl<'a> SliceWriter<'a> {
 		mut bits: impl Iterator<Item = bool>,
 		tile_len: usize,
 	) {
-		let mut next_byte = |n: usize| -> u8 {
+		self.write_bitmask_bytes(tile_len, |n| {
 			let mut byte = 0u8;
 			for bit in 0..n {
 				byte |= u8::from(bits.next().unwrap_or(false)) << bit;
 			}
 			byte
-		};
+		});
+	}
+
+	#[inline]
+	pub(crate) fn write_bitmask_bytes(
+		&mut self,
+		tile_len: usize,
+		mut next_byte: impl FnMut(usize) -> u8,
+	) {
 		if tile_len == 64 {
 			let mut out = [0u8; 8];
 			for slot in &mut out {
@@ -222,7 +230,8 @@ impl<'a> SliceWriter<'a> {
 		let byte_len = count * N;
 		let pos = self.pos;
 		let end = pos + byte_len;
-		for (slot, value) in self.dst[pos..end].chunks_exact_mut(N).zip(values) {
+		let (slots, _) = self.dst[pos..end].as_chunks_mut::<N>();
+		for (slot, value) in slots.iter_mut().zip(values) {
 			slot.copy_from_slice(&to_bytes(value));
 		}
 		self.pos = end;

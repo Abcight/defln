@@ -29,6 +29,55 @@ enum FiveWayUnit {
 }
 
 #[test]
+fn nested_option_runs_ignore_bits_outside_the_selected_rows() {
+	// The first row ends inside a byte containing values for the next row.
+	// The final byte has nonzero padding, which must never consume a value.
+	let bytes = [3, 3, 5, 2, 0b1001_1101, 0b1111_1110, 1, 2, 3, 4, 5, 6];
+	let expected = vec![
+		vec![Some(1u8), None, Some(2)],
+		vec![Some(3), Some(4), None, None, Some(5)],
+		vec![None, Some(6)],
+	];
+	type Rows = Vec<Vec<Option<u8>>>;
+	assert_eq!(Rows::from_bytes(&bytes).unwrap(), expected);
+	assert_eq!(Rows::from_bytes_par(&bytes).unwrap(), expected);
+	for (i, row) in expected.iter().enumerate() {
+		assert_eq!(
+			deserialize_vec_element::<Vec<Option<u8>>>(&bytes, i).as_ref(),
+			Ok(row)
+		);
+	}
+}
+
+#[test]
+fn nested_result_projection_tracks_each_payload_bitmap() {
+	type Row = Vec<Result<Option<bool>, u8>>;
+	let mut index = 0u8;
+	let rows: Vec<Row> = [0, 3, 64, 1, 0, 65, 7]
+		.into_iter()
+		.map(|len| {
+			(0..len)
+				.map(|_| {
+					index += 1;
+					match index % 4 {
+						0 => Err(index),
+						1 => Ok(None),
+						_ => Ok(Some(index.is_multiple_of(2))),
+					}
+				})
+				.collect()
+		})
+		.collect();
+	let bytes = rows.to_bytes();
+	assert_eq!(Vec::<Row>::serialized_len_at(&bytes, 0), Ok(bytes.len()));
+	assert_eq!(Vec::<Row>::from_bytes(&bytes).unwrap(), rows);
+	assert_eq!(Vec::<Row>::from_bytes_par(&bytes).unwrap(), rows);
+	for (i, row) in rows.iter().enumerate() {
+		assert_eq!(deserialize_vec_element::<Row>(&bytes, i).as_ref(), Ok(row));
+	}
+}
+
+#[test]
 fn nested_rows_share_one_bitmap_across_empty_and_multibyte_lengths() {
 	let mut middle = vec![None; 64];
 	middle[0] = Some(3u16);
@@ -968,6 +1017,53 @@ fn zero_width_is_explicit_and_uses_the_whole_row_budget() {
 	assert!(LinkedList::<Cached>::serialized_len_at(&count, 0).is_err());
 	assert!(from_bytes::<LinkedList<Cached>>(&count).is_err());
 	assert!(from_bytes::<Vec<ManualZeroByteVar>>(&[1]).is_err());
+}
+
+#[test]
+fn fixed_columns_replace_partial_writes_on_region_errors() {
+	use bin_serialize::{FixedSequenceAlgorithm, FixedWidth};
+
+	#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+	struct Scalar(u16);
+
+	impl BinSerialize for Scalar {
+		type DeserTarget = Self;
+		type SequenceAlgorithm = FixedSequenceAlgorithm;
+		type ArrayAlgorithm<const N: usize> = StandardArrayAlgorithm;
+		const WIRE_WIDTH: WireWidth = WireWidth::fixed(2);
+
+		fn serialize(&self, buffer: &mut Vec<u8>) {
+			self.0.serialize(buffer);
+		}
+
+		fn deserialize(reader: &mut BinReader<'_>) -> BinResult<Self> {
+			u16::deserialize(reader).map(Self)
+		}
+	}
+
+	impl FixedWidth for Scalar {
+		const WIDTH: usize = 2;
+
+		fn encode_region(&self, destination: &mut [u8]) -> BinResult<()> {
+			destination[0] = 0xff;
+			Err(BinError::InvalidValue {
+				type_name: "Scalar",
+				detail: "direct encoding unavailable",
+			})
+		}
+
+		fn decode_region(bytes: &[u8]) -> BinResult<Self> {
+			u16::decode_region(bytes).map(Self)
+		}
+	}
+
+	let value = Scalar(0x1234);
+	assert!(value.encode_region(&mut [0; 2]).is_err());
+	assert_eq!(vec![value].to_bytes(), [1, 0x34, 0x12]);
+	let options = vec![None, Some(value), Some(Scalar(7))];
+	let bytes = options.to_bytes();
+	assert_eq!(bytes, [3, 6, 0x34, 0x12, 7, 0]);
+	assert_eq!(Vec::<Option<Scalar>>::from_bytes(&bytes), Ok(options));
 }
 
 #[test]
