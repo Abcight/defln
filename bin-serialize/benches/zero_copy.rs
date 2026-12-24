@@ -323,6 +323,15 @@ mod selective_multi_field {
 	}
 }
 
+#[divan::bench(args = [0, 4096, 8191])]
+fn scanning_boxed_u32_index(bencher: Bencher, index: usize) {
+	let values: Vec<_> = (0..8192u32).map(Box::new).collect();
+	let bytes = to_bytes(&values);
+	bencher.bench_local(|| {
+		deserialize_vec_element::<Box<u32>>(black_box(&bytes), index).expect("elem")
+	});
+}
+
 // ---------------------------------------------------------------------------
 // 1d. Random Vec element indexing (index N - 1)
 // ---------------------------------------------------------------------------

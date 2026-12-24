@@ -10,7 +10,8 @@ use std::ops::Range;
 use crate::api::{
 	BinSerialize, BinaryArrayAlgorithm, BinarySequenceAlgorithm, ColumnarSequence,
 	FixedWidth, ParColumnCursor, SequenceColumnExt, VecDequeCursor,
-	deserialize_column_scanning_with, len_at_via_skip, sealed, skip_value_checked,
+	deserialize_column_scanning_with, ensure_progress, len_at_via_skip, sealed,
+	skip_value_checked,
 };
 use crate::direct::Fallback;
 use crate::error::{BinError, BinResult};
@@ -129,6 +130,19 @@ impl<T: BinSerialize> SequenceColumnExt<T> for ScanningSequenceAlgorithm {
 		)?;
 		<Self as SequenceColumnExt<T>>::skip_column(reader, count - range.end)?;
 		Ok(VecDequeCursor(rows.into()))
+	}
+
+	#[inline]
+	fn project_element(
+		reader: &mut BinReader<'_>,
+		_count: usize,
+		index: usize,
+	) -> BinResult<T::DeserTarget> {
+		<Self as SequenceColumnExt<T>>::skip_column(reader, index)?;
+		let before = reader.remaining();
+		let value = T::deserialize(reader)?;
+		ensure_progress::<T>(before, reader.remaining())?;
+		Ok(value)
 	}
 
 	fn deserialize_column_par(

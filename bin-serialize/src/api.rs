@@ -507,6 +507,17 @@ pub trait SequenceColumnExt<T: BinSerialize>: sealed::Sealed {
 			.take_items(count)
 	}
 
+	/// Terminal projection. The caller checked the index and will discard the
+	/// reader, so this operation need not consume the rest of the column.
+	#[inline]
+	fn project_element(
+		reader: &mut BinReader<'_>,
+		count: usize,
+		index: usize,
+	) -> BinResult<T::DeserTarget> {
+		Self::open_cursor_range(reader, count, index..index + 1)?.next_item()
+	}
+
 	fn read_column_range(
 		reader: &mut BinReader<'_>,
 		count: usize,
@@ -605,7 +616,7 @@ pub trait BinarySequenceAlgorithm<T: BinSerialize>: SequenceColumnExt<T> {
 		if index >= count {
 			return Err(BinError::IndexOutOfBounds { index, len: count });
 		}
-		Self::open_cursor_range(&mut reader, count, index..index + 1)?.next_item()
+		Self::project_element(&mut reader, count, index)
 	}
 }
 
@@ -916,6 +927,11 @@ pub fn from_bytes_par<T: BinSerialize>(bytes: &[u8]) -> BinResult<T::DeserTarget
 }
 
 /// Projects element `index` from a serialized `Vec<T>`.
+///
+/// This is a partial read. For elements stored back-to-back by
+/// [`ScanningSequenceAlgorithm`](crate::ScanningSequenceAlgorithm), the reader
+/// stops after the requested value. Other layouts may require the entire
+/// column. Use [`from_bytes`] to validate the complete vector.
 pub fn deserialize_vec_element<T>(
 	bytes: &[u8],
 	index: usize,

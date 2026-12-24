@@ -1202,6 +1202,44 @@ fn zero_width_options_preserve_every_bitmap_and_partial_tail() {
 }
 
 #[test]
+fn scanning_projection_stops_after_the_requested_element() {
+	let mut bytes = vec![Box::new(42u32), Box::new(77), Box::new(99)].to_bytes();
+	assert_eq!(
+		deserialize_vec_element::<Box<u32>>(&bytes, 2),
+		Ok(Box::new(99))
+	);
+	bytes.truncate(1 + 2 * 4);
+	assert_eq!(
+		deserialize_vec_element::<Box<u32>>(&bytes, 0),
+		Ok(Box::new(42))
+	);
+	assert_eq!(
+		deserialize_vec_element::<Box<u32>>(&bytes, 1),
+		Ok(Box::new(77))
+	);
+	assert!(matches!(
+		deserialize_vec_element::<Box<u32>>(&bytes, 2),
+		Err(BinError::UnexpectedEof { .. })
+	));
+	assert_eq!(
+		deserialize_vec_element::<Box<u32>>(&bytes, 3),
+		Err(BinError::IndexOutOfBounds { index: 3, len: 3 })
+	);
+	assert!(Vec::<Box<u32>>::from_bytes(&bytes).is_err());
+	assert!(deserialize_vec_element::<ManualZeroByteVar>(&[1], 0).is_err());
+}
+
+#[test]
+fn nested_scanning_range_consumes_the_suffix_before_the_next_column() {
+	let rows = vec![(Box::new(11u32), 42u8), (Box::new(22), 77)];
+	let bytes = rows.to_bytes();
+	assert_eq!(
+		deserialize_vec_element::<(Box<u32>, u8)>(&bytes, 0).as_ref(),
+		Ok(&rows[0])
+	);
+}
+
+#[test]
 fn scanning_reservation_is_bounded_for_an_outlier() {
 	let mut rows = vec![Box::new(String::new()); 4096];
 	*rows[0] = "x".repeat(65536);
