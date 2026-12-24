@@ -4,7 +4,7 @@
 //! and matching typed writer (`DirectEncode::Writer<'a>`), eliminating untyped
 //! slot-machine structs and runtime stub errors.
 
-use crate::format::{MAX_8BYTE_VARINT, serialized_len_prefix};
+use crate::format::{MAX_8BYTE_VARINT, serialized_len_prefix, write_len};
 
 /// Safe, disjoint slice of output bytes reserved by [`append_reserved_vec`].
 #[doc(hidden)]
@@ -206,14 +206,24 @@ impl<'a> SliceWriter<'a> {
 				*slot = next_byte(8);
 			}
 			self.write_fixed(out);
-		} else {
-			for _ in 0..(tile_len / 8) {
-				self.write_u8(next_byte(8));
+			return;
+		}
+		if tile_len > 64 {
+			for _ in 0..(tile_len / 64) {
+				let mut out = [0u8; 8];
+				for slot in &mut out {
+					*slot = next_byte(8);
+				}
+				self.write_fixed(out);
 			}
-			let rem = tile_len % 8;
-			if rem > 0 {
-				self.write_u8(next_byte(rem));
-			}
+		}
+		let tail = tile_len % 64;
+		for _ in 0..(tail / 8) {
+			self.write_u8(next_byte(8));
+		}
+		let rem = tail % 8;
+		if rem > 0 {
+			self.write_u8(next_byte(rem));
 		}
 	}
 
@@ -276,11 +286,6 @@ impl DirectLayout {
 	pub const fn byte_aligned(self) -> bool {
 		matches!(self, Self::Fixed | Self::Lengths)
 	}
-
-	#[inline(always)]
-	pub const fn is_fixed(self) -> bool {
-		matches!(self, Self::Fixed)
-	}
 }
 
 /// Marker trait for typed direct-column writers that verify exact fill in debug builds.
@@ -320,6 +325,46 @@ pub trait DirectEncode<T>: Default {
 	fn write_one(writer: &mut Self::Writer<'_>, value: &T) {
 		Self::write_tile(writer, std::iter::once(value), 1);
 	}
+
+	#[inline]
+	fn write_slice(writer: &mut Self::Writer<'_>, values: &[T]) {
+		Self::write_tile(writer, values.iter(), values.len());
+	}
+}
+
+#[inline]
+pub(crate) fn serialize_direct<'a, T, D, I>(
+	values: I,
+	count: usize,
+	with_len: bool,
+	buffer: &mut Vec<u8>,
+) where
+	T: 'a,
+	D: DirectEncode<T>,
+	I: Iterator<Item = &'a T> + Clone,
+{
+	if count == 0 {
+		if with_len {
+			write_len(buffer, 0);
+		}
+		return;
+	}
+	let mut measure = D::default();
+	if const { D::LAYOUT.needs_measure() } {
+		for value in values.clone() {
+			measure.measure(value);
+		}
+	}
+	let payload_len = measure.measured_len(count);
+	if with_len {
+		buffer.reserve(serialized_len_prefix(count) + payload_len);
+		write_len(buffer, count);
+	}
+	append_reserved_vec(buffer, payload_len, |region| {
+		let mut writer = measure.init_writer(region, count);
+		D::write_tile(&mut writer, values, count);
+		writer.finish();
+	});
 }
 
 /// Zero-sized fallback encoder for columns that do not support direct scatter.
@@ -367,6 +412,15 @@ pub struct Lengths {
 }
 
 impl Lengths {
+	#[inline]
+	pub(crate) fn measure_iter(lens: impl Iterator<Item = usize>) -> Self {
+		let mut m = Self::default();
+		for len in lens {
+			m.add(len);
+		}
+		m
+	}
+
 	#[inline(always)]
 	pub(crate) fn add(&mut self, len: usize) {
 		self.total += len;

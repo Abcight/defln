@@ -1291,3 +1291,175 @@ fn nested_projection_only_constructs_selected_rows() {
 		1,
 	);
 }
+
+#[test]
+fn fixed_range_projection_uses_sequential_decode_region() {
+	use bin_serialize::{FixedSequenceAlgorithm, FixedWidth};
+	use std::sync::atomic::{AtomicUsize, Ordering};
+
+	static PAR_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+	#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+	struct TrackedFixed(u32);
+
+	impl BinSerialize for TrackedFixed {
+		type DeserTarget = Self;
+		type ArrayAlgorithm<const N: usize> = StandardArrayAlgorithm;
+		type SequenceAlgorithm = FixedSequenceAlgorithm;
+		const WIRE_WIDTH: WireWidth = WireWidth::fixed(4);
+
+		fn serialize(&self, buffer: &mut Vec<u8>) {
+			self.0.serialize(buffer);
+		}
+
+		fn deserialize(reader: &mut BinReader<'_>) -> BinResult<Self> {
+			u32::deserialize(reader).map(Self)
+		}
+
+		fn deserialize_par(reader: &mut BinReader<'_>) -> BinResult<Self> {
+			PAR_CALLS.fetch_add(1, Ordering::Relaxed);
+			Self::deserialize(reader)
+		}
+	}
+
+	impl FixedWidth for TrackedFixed {
+		const WIDTH: usize = 4;
+
+		fn encode_region(&self, destination: &mut [u8]) -> BinResult<()> {
+			self.0.encode_region(destination)
+		}
+
+		fn decode_region(bytes: &[u8]) -> BinResult<Self> {
+			u32::decode_region(bytes).map(Self)
+		}
+	}
+
+	let rows = vec![
+		vec![TrackedFixed(1), TrackedFixed(2)],
+		vec![TrackedFixed(3), TrackedFixed(4), TrackedFixed(5)],
+		vec![TrackedFixed(6)],
+	];
+	let bytes = rows.to_bytes();
+	PAR_CALLS.store(0, Ordering::Relaxed);
+	assert_eq!(
+		deserialize_vec_element::<Vec<TrackedFixed>>(&bytes, 1),
+		Ok(rows[1].clone())
+	);
+	assert_eq!(PAR_CALLS.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn direct_nested_vec_columns_and_varint_error_consistency() {
+	#[derive(Debug, Clone, PartialEq, Eq, BinSerialize)]
+	struct NestedDirectRow {
+		raw: Vec<u8>,
+		labels: Vec<String>,
+		tags: Vec<FiveWayUnit>,
+		grid: Vec<Vec<u16>>,
+	}
+
+	let rows = vec![
+		NestedDirectRow {
+			raw: vec![1, 2, 3],
+			labels: vec![String::from("short"), "x".repeat(70)],
+			tags: vec![FiveWayUnit::V0, FiveWayUnit::V4],
+			grid: vec![vec![10, 20], vec![]],
+		},
+		NestedDirectRow {
+			raw: vec![],
+			labels: vec![],
+			tags: vec![],
+			grid: vec![],
+		},
+		NestedDirectRow {
+			raw: vec![9; 80],
+			labels: vec![String::from("🦀"), String::new()],
+			tags: vec![FiveWayUnit::V2],
+			grid: vec![vec![7]],
+		},
+	];
+	let bytes = rows.to_bytes();
+	assert_eq!(bytes.len(), rows.serialized_len());
+	assert_eq!(
+		Vec::<NestedDirectRow>::serialized_len_at(&bytes, 0),
+		Ok(bytes.len())
+	);
+	assert_eq!(from_bytes::<Vec<NestedDirectRow>>(&bytes), Ok(rows.clone()));
+	assert_eq!(
+		from_bytes_par::<Vec<NestedDirectRow>>(&bytes),
+		Ok(rows.clone())
+	);
+	for (i, row) in rows.iter().enumerate() {
+		assert_eq!(
+			deserialize_vec_element::<NestedDirectRow>(&bytes, i).as_ref(),
+			Ok(row)
+		);
+	}
+
+	// Truncated multibyte varint yields identical UnexpectedEof in both paths.
+	let truncated = [0x80u8, 0x01];
+	assert_eq!(
+		from_bytes::<Vec<u8>>(&truncated).unwrap_err(),
+		Vec::<u8>::serialized_len_at(&truncated, 0).unwrap_err()
+	);
+}
+
+#[test]
+fn custom_array_algorithm_default_region_methods_do_not_panic() {
+	use bin_serialize::{BinaryArrayAlgorithm, FixedWidth};
+
+	struct CustomArrayAlg;
+
+	impl<const N: usize> BinaryArrayAlgorithm<u16, N> for CustomArrayAlg {
+		const WIRE_WIDTH: WireWidth = WireWidth::fixed(N * 2);
+
+		fn serialize(values: &[u16; N], buffer: &mut Vec<u8>) {
+			for v in values {
+				v.serialize(buffer);
+			}
+		}
+
+		fn serialized_len(_values: &[u16; N]) -> usize {
+			N * 2
+		}
+
+		fn serialized_len_at(bytes: &[u8], offset: usize) -> BinResult<usize> {
+			if bytes.len().saturating_sub(offset) < N * 2 {
+				return Err(BinError::UnexpectedEof {
+					needed: N * 2,
+					remaining: bytes.len().saturating_sub(offset),
+				});
+			}
+			Ok(N * 2)
+		}
+
+		fn deserialize(reader: &mut BinReader<'_>) -> BinResult<[u16; N]> {
+			let mut out = [0u16; N];
+			for slot in &mut out {
+				*slot = u16::deserialize(reader)?;
+			}
+			Ok(out)
+		}
+	}
+
+	let arr = [10u16, 20, 30];
+	let mut buf = [0u8; 6];
+	CustomArrayAlg::encode_region(&arr, &mut buf).unwrap();
+	assert_eq!(CustomArrayAlg::decode_region(&buf), Ok(arr));
+	assert_eq!(
+		CustomArrayAlg::encode_region(&arr, &mut [0u8; 4]),
+		Err(BinError::InvalidRegionLength {
+			expected: 6,
+			actual: 4,
+		})
+	);
+	assert_eq!(
+		<CustomArrayAlg as BinaryArrayAlgorithm<u16, 3>>::decode_region(&[0u8; 4]),
+		Err(BinError::InvalidRegionLength {
+			expected: 6,
+			actual: 4,
+		})
+	);
+	// Also verify FixedWidth::decode_region on a built-in array still works identically.
+	assert_eq!(<[u16; 3] as FixedWidth>::decode_region(&buf), Ok(arr));
+}

@@ -9,6 +9,7 @@ use crate::api::{
 };
 use crate::direct::{
 	DirectEncode, DirectLayout, OutputRegion, SliceWriter, append_reserved_vec,
+	serialize_direct,
 };
 use crate::error::{BinError, BinResult};
 use crate::format::{
@@ -175,7 +176,7 @@ impl<T: FixedWidth> ParColumnCursor for FixedCursor<'_, T> {
 	type Cursor = Self;
 
 	#[inline]
-	fn split_at(mut self, mid: usize, _total: usize) -> BinResult<(Self, Self)> {
+	fn split_at(mut self, mid: usize) -> BinResult<(Self, Self)> {
 		let left = self.reader.read_exact(fixed_bytes::<T>(mid)?)?;
 		Ok((
 			Self {
@@ -224,17 +225,28 @@ impl<T: FixedWidth> SequenceColumnExt<T> for FixedSequenceAlgorithm {
 	}
 
 	#[inline]
+	fn open_cursor_range<'a>(
+		reader: &mut BinReader<'a>,
+		count: usize,
+		range: Range<usize>,
+	) -> BinResult<Self::Cursor<'a>> {
+		let bytes = reader.read_exact(fixed_bytes::<T>(count)?)?;
+		Ok(FixedCursor {
+			reader: BinReader::new(
+				&bytes[range.start * T::WIDTH..range.end * T::WIDTH],
+			),
+			use_par: false,
+			_marker: PhantomData,
+		})
+	}
+
+	#[inline]
 	fn serialize_column<'a, I>(values: I, count: usize, buffer: &mut Vec<u8>)
 	where
 		T: 'a,
 		I: Iterator<Item = &'a T> + Clone,
 	{
-		let width = T::WIDTH;
-		append_reserved_vec(buffer, count * width, |region| {
-			let mut w = region.into_writer();
-			write_fixed_regions(&mut w, values, count);
-			w.finish();
-		});
+		serialize_direct::<T, FixedDirect, _>(values, count, false, buffer);
 	}
 
 	#[inline]
@@ -257,57 +269,12 @@ impl<T: FixedWidth> SequenceColumnExt<T> for FixedSequenceAlgorithm {
 		ensure_len_at(bytes, offset, payload_len)?;
 		Ok(payload_len)
 	}
-
-	#[inline]
-	fn deserialize_column_element(
-		bytes: &[u8],
-		offset: usize,
-		count: usize,
-		index: usize,
-	) -> BinResult<T::DeserTarget> {
-		let (elem, _) =
-			<Self as SequenceColumnExt<T>>::deserialize_column_element_with_len(
-				bytes, offset, count, index,
-			)?;
-		Ok(elem)
-	}
-
-	#[inline]
-	fn deserialize_column_element_with_len(
-		bytes: &[u8],
-		offset: usize,
-		count: usize,
-		index: usize,
-	) -> BinResult<(T::DeserTarget, usize)> {
-		let width = T::WIDTH;
-		if index >= count {
-			return Err(BinError::IndexOutOfBounds { index, len: count });
-		}
-		let payload_len = <Self as SequenceColumnExt<T>>::column_serialized_len_at(
-			bytes, offset, count,
-		)?;
-		// The entire column fits and index < count, so this region fits too.
-		let elem_offset = offset + index * width;
-		let elem = T::decode_region(&bytes[elem_offset..elem_offset + width])?;
-		Ok((elem, payload_len))
-	}
-
-	#[inline]
-	fn direct_write_slice(writer: &mut SliceWriter<'_>, values: &[T]) {
-		write_fixed_regions(writer, values.iter(), values.len());
-	}
 }
 
 impl<T: FixedWidth> BinarySequenceAlgorithm<T> for FixedSequenceAlgorithm {
 	#[inline]
 	fn serialize(values: &[T], buffer: &mut Vec<u8>) {
-		buffer.reserve(serialized_len_prefix(values.len()) + values.len() * T::WIDTH);
-		write_len(buffer, values.len());
-		<Self as SequenceColumnExt<T>>::serialize_column(
-			values.iter(),
-			values.len(),
-			buffer,
-		);
+		serialize_direct::<T, FixedDirect, _>(values.iter(), values.len(), true, buffer);
 	}
 }
 
@@ -322,6 +289,49 @@ impl<T: FixedWidth> BinarySequenceAlgorithm<T> for FixedSequenceAlgorithm {
 pub struct ByteSequenceAlgorithm;
 
 impl sealed::Sealed for ByteSequenceAlgorithm {}
+
+#[doc(hidden)]
+#[derive(Default)]
+pub struct ByteDirect;
+
+impl DirectEncode<u8> for ByteDirect {
+	type Writer<'a> = SliceWriter<'a>;
+	const LAYOUT: DirectLayout = DirectLayout::Fixed;
+
+	#[inline(always)]
+	fn measured_len(&self, count: usize) -> usize {
+		count
+	}
+
+	#[inline(always)]
+	fn init_writer<'a>(&self, dst: OutputRegion<'a>, _count: usize) -> SliceWriter<'a> {
+		dst.into_writer()
+	}
+
+	#[inline]
+	fn write_tile<'a>(
+		writer: &mut SliceWriter<'_>,
+		values: impl Iterator<Item = &'a u8> + Clone,
+		tile_len: usize,
+	) where
+		u8: 'a,
+	{
+		let dst = writer.next_slice_mut(tile_len);
+		for (slot, &value) in dst.iter_mut().zip(values) {
+			*slot = value;
+		}
+	}
+
+	#[inline(always)]
+	fn write_one(writer: &mut SliceWriter<'_>, value: &u8) {
+		writer.write_u8(*value);
+	}
+
+	#[inline]
+	fn write_slice(writer: &mut SliceWriter<'_>, values: &[u8]) {
+		writer.write_bytes(values);
+	}
+}
 
 #[doc(hidden)]
 pub struct ByteCursor<'a>(BinReader<'a>);
@@ -343,7 +353,7 @@ impl ColumnCursor for ByteCursor<'_> {
 impl ParColumnCursor for ByteCursor<'_> {
 	type Cursor = Self;
 
-	fn split_at(mut self, mid: usize, _total: usize) -> BinResult<(Self, Self)> {
+	fn split_at(mut self, mid: usize) -> BinResult<(Self, Self)> {
 		Ok((Self(BinReader::new(self.0.read_exact(mid)?)), self))
 	}
 
@@ -356,8 +366,9 @@ impl ParColumnCursor for ByteCursor<'_> {
 impl SequenceColumnExt<u8> for ByteSequenceAlgorithm {
 	type Cursor<'a> = ByteCursor<'a>;
 	type ParCursor<'a> = ByteCursor<'a>;
-	type Direct = FixedDirect;
+	type Direct = ByteDirect;
 	type ArraySequenceAlgorithm<const N: usize> = FixedSequenceAlgorithm;
+	const HAS_BULK_SLICE_EXTEND: bool = true;
 
 	#[inline]
 	fn open_cursor<'a>(
@@ -373,6 +384,16 @@ impl SequenceColumnExt<u8> for ByteSequenceAlgorithm {
 		count: usize,
 	) -> BinResult<Self::ParCursor<'a>> {
 		Self::open_cursor(reader, count)
+	}
+
+	#[inline]
+	fn open_cursor_range<'a>(
+		reader: &mut BinReader<'a>,
+		count: usize,
+		range: Range<usize>,
+	) -> BinResult<Self::Cursor<'a>> {
+		let bytes = reader.read_exact(count)?;
+		Ok(ByteCursor(BinReader::new(&bytes[range])))
 	}
 
 	#[inline]
@@ -417,35 +438,6 @@ impl SequenceColumnExt<u8> for ByteSequenceAlgorithm {
 	) -> BinResult<usize> {
 		ensure_len_at(bytes, offset, count)?;
 		Ok(count)
-	}
-
-	#[inline]
-	fn deserialize_column_element(
-		bytes: &[u8],
-		offset: usize,
-		count: usize,
-		index: usize,
-	) -> BinResult<u8> {
-		if index >= count {
-			return Err(BinError::IndexOutOfBounds { index, len: count });
-		}
-		ensure_len_at(bytes, offset, count)?;
-		Ok(bytes[offset + index])
-	}
-
-	#[inline]
-	fn deserialize_column_element_with_len(
-		bytes: &[u8],
-		offset: usize,
-		count: usize,
-		index: usize,
-	) -> BinResult<(u8, usize)> {
-		Ok((Self::deserialize_column_element(bytes, offset, count, index)?, count))
-	}
-
-	#[inline]
-	fn direct_write_slice(writer: &mut SliceWriter<'_>, values: &[u8]) {
-		writer.write_bytes(values);
 	}
 }
 
@@ -511,17 +503,22 @@ fn push_packed_bools(values: &[bool], buffer: &mut Vec<u8>) {
 }
 
 #[inline]
-fn decode_packed_bools<const N: usize>(bytes: &[u8]) -> [bool; N] {
-	let mut out = [false; N];
+fn unpack_bools_into(bytes: &[u8], out: &mut [bool]) {
 	let (chunks, rem) = out.as_chunks_mut::<8>();
 	for (chunk, &byte) in chunks.iter_mut().zip(bytes) {
 		*chunk = UNPACK_BOOL_TABLE[usize::from(byte)];
 	}
-	if const { !N.is_multiple_of(8) } {
+	if !rem.is_empty() {
 		rem.copy_from_slice(
-			&UNPACK_BOOL_TABLE[usize::from(bytes[const { N / 8 }])][..rem.len()],
+			&UNPACK_BOOL_TABLE[usize::from(bytes[chunks.len()])][..rem.len()],
 		);
 	}
+}
+
+#[inline]
+fn decode_packed_bools<const N: usize>(bytes: &[u8]) -> [bool; N] {
+	let mut out = [false; N];
+	unpack_bools_into(bytes, &mut out);
 	out
 }
 
@@ -592,7 +589,7 @@ impl<const N: usize> BinaryArrayAlgorithm<bool, N> for PackedBoolArrayAlgorithm 
 }
 
 #[inline]
-pub fn write_bitmask_iter(
+pub(super) fn write_bitmask_iter(
 	bits: impl Iterator<Item = bool>,
 	count: usize,
 	buffer: &mut Vec<u8>,
@@ -605,7 +602,7 @@ pub fn write_bitmask_iter(
 }
 
 #[inline]
-pub fn count_bitmap_ones(bitmap: &[u8], count: usize) -> usize {
+pub(super) fn count_bitmap_ones(bitmap: &[u8], count: usize) -> usize {
 	let full = count / 8;
 	let rem = count % 8;
 	let (words, tail) = bitmap[..full].as_chunks::<8>();
@@ -625,22 +622,14 @@ pub fn count_bitmap_ones(bitmap: &[u8], count: usize) -> usize {
 }
 
 #[inline]
-pub fn read_bit_at(bitmap: &[u8], index: usize) -> bool {
+pub(super) fn read_bit_at(bitmap: &[u8], index: usize) -> bool {
 	(bitmap[index / 8] >> (index % 8)) & 1 != 0
 }
 
 #[inline]
 fn unpack_bool_bytes(bytes: &[u8], count: usize) -> Vec<bool> {
 	let mut out = vec![false; count];
-	let (chunks, rem) = out.as_chunks_mut::<8>();
-	for (chunk, &byte) in chunks.iter_mut().zip(bytes) {
-		*chunk = UNPACK_BOOL_TABLE[usize::from(byte)];
-	}
-	if !rem.is_empty() {
-		rem.copy_from_slice(
-			&UNPACK_BOOL_TABLE[usize::from(bytes[count / 8])][..rem.len()],
-		);
-	}
+	unpack_bools_into(bytes, &mut out);
 	out
 }
 
@@ -744,7 +733,7 @@ impl ParColumnCursor for BitmapCursor<'_> {
 	type Cursor = Self;
 
 	#[inline]
-	fn split_at(self, mid: usize, _total: usize) -> BinResult<(Self, Self)> {
+	fn split_at(self, mid: usize) -> BinResult<(Self, Self)> {
 		if mid > self.bits.len() {
 			return Err(BinError::IndexOutOfBounds {
 				index: mid - 1,
@@ -776,10 +765,7 @@ impl SequenceColumnExt<bool> for PackedBoolSequenceAlgorithm {
 		reader: &mut BinReader<'a>,
 		count: usize,
 	) -> BinResult<Self::Cursor<'a>> {
-		Ok(BitmapCursor::new(
-			reader.read_exact(count.div_ceil(8))?,
-			0..count,
-		))
+		Self::open_cursor_range(reader, count, 0..count)
 	}
 
 	#[inline]
@@ -788,6 +774,18 @@ impl SequenceColumnExt<bool> for PackedBoolSequenceAlgorithm {
 		count: usize,
 	) -> BinResult<Self::ParCursor<'a>> {
 		Self::open_cursor(reader, count)
+	}
+
+	#[inline]
+	fn open_cursor_range<'a>(
+		reader: &mut BinReader<'a>,
+		count: usize,
+		range: Range<usize>,
+	) -> BinResult<Self::Cursor<'a>> {
+		Ok(BitmapCursor::new(
+			reader.read_exact(count.div_ceil(8))?,
+			range,
+		))
 	}
 
 	fn serialize_column<'a, I>(values: I, count: usize, buffer: &mut Vec<u8>)
@@ -821,29 +819,6 @@ impl SequenceColumnExt<bool> for PackedBoolSequenceAlgorithm {
 	#[inline]
 	fn min_column_bytes(count: usize) -> Option<usize> {
 		Some(count.div_ceil(8))
-	}
-
-	fn deserialize_column_element(
-		bytes: &[u8],
-		offset: usize,
-		count: usize,
-		index: usize,
-	) -> BinResult<bool> {
-		Ok(Self::deserialize_column_element_with_len(bytes, offset, count, index)?.0)
-	}
-
-	fn deserialize_column_element_with_len(
-		bytes: &[u8],
-		offset: usize,
-		count: usize,
-		index: usize,
-	) -> BinResult<(bool, usize)> {
-		if index >= count {
-			return Err(BinError::IndexOutOfBounds { index, len: count });
-		}
-		let byte_len = count.div_ceil(8);
-		ensure_len_at(bytes, offset, byte_len)?;
-		Ok((read_bit_at(&bytes[offset..offset + byte_len], index), byte_len))
 	}
 }
 

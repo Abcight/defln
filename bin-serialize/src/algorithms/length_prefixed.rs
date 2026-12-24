@@ -1,6 +1,5 @@
 //! Length-table helpers and columnar algorithms for `String` and `Vec<T>`.
 
-use std::marker::PhantomData;
 use std::ops::Range;
 
 use crate::api::{
@@ -10,7 +9,7 @@ use crate::api::{
 };
 use crate::direct::{
 	DirectEncode, DirectLayout, LengthWriter, Lengths, OutputRegion, SliceWriter,
-	append_reserved_vec,
+	serialize_direct,
 };
 use crate::error::{BinError, BinResult};
 use crate::format::{
@@ -25,141 +24,24 @@ use super::{ScanningSequenceAlgorithm, split_optional_cursor, try_init_array};
 // Shared QUIC length-table helpers
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Copy)]
-enum LengthClass {
-	All1Byte,
-	All2Byte,
-	Mixed,
-}
-
-#[derive(Clone, Copy)]
-struct LengthTableMetrics {
-	prefixes_len: usize,
-	total_items: usize,
-	class: LengthClass,
-}
-
-impl LengthTableMetrics {
-	#[inline(always)]
-	fn total_len(self) -> usize {
-		self.prefixes_len + self.total_items
-	}
-}
-
-struct LengthTableLayout {
-	payload_offset: usize,
-	total_items: usize,
-	element: Option<(usize, usize)>,
-}
-
-impl LengthTableLayout {
-	fn string_payload<'a>(&self, bytes: &'a [u8]) -> BinResult<&'a [u8]> {
-		ensure_len_at(bytes, self.payload_offset, self.total_items)?;
-		Ok(&bytes[self.payload_offset..self.payload_offset + self.total_items])
-	}
-
-	fn vec_column_len<T: BinSerialize>(
-		&self,
-		bytes: &[u8],
-		offset: usize,
-	) -> BinResult<usize> {
-		let payload_len = T::SequenceAlgorithm::column_serialized_len_at(
-			bytes,
-			self.payload_offset,
-			self.total_items,
-		)?;
-		(self.payload_offset - offset)
-			.checked_add(payload_len)
-			.ok_or(BinError::LengthOverflow(payload_len as u64))
-	}
-}
-
-fn measure_lengths<I>(lens: I, count: usize) -> LengthTableMetrics
-where
-	I: Iterator<Item = usize> + Clone,
-{
-	let (mut total_items, mut len_or, mut len_min) = (0usize, 0usize, usize::MAX);
-	for len in lens.clone() {
-		len_or |= len;
-		len_min = len_min.min(len);
-		total_items += len;
-	}
-	if len_or <= 0x3f {
-		return LengthTableMetrics {
-			prefixes_len: count,
-			total_items,
-			class: LengthClass::All1Byte,
-		};
-	}
-	if len_min >= 0x40 && len_or <= 0x3fff {
-		return LengthTableMetrics {
-			prefixes_len: count * 2,
-			total_items,
-			class: LengthClass::All2Byte,
-		};
-	}
-	LengthTableMetrics {
-		prefixes_len: lens.map(serialized_len_prefix).sum(),
-		total_items,
-		class: LengthClass::Mixed,
-	}
-}
-
-fn write_quic_lengths<I>(lens: I, count: usize, buffer: &mut Vec<u8>) -> usize
-where
-	I: Iterator<Item = usize> + Clone,
-{
-	let metrics = measure_lengths(lens.clone(), count);
-	match metrics.class {
-		LengthClass::All1Byte => {
-			buffer.reserve(count);
-			buffer.extend(lens.map(|len| len as u8));
-		}
-		LengthClass::All2Byte => {
-			buffer.reserve(count * 2);
-			buffer.extend(
-				lens.flat_map(|len| ((len as u16) | (0b01 << 14)).to_be_bytes()),
-			);
-		}
-		LengthClass::Mixed => {
-			buffer.reserve(metrics.prefixes_len);
-			for len in lens {
-				write_len(buffer, len);
-			}
-		}
-	}
-	metrics.total_items
-}
-
-fn sum_quic_lengths(lens: impl Iterator<Item = usize>) -> (usize, usize) {
-	let (mut prefixes_len, mut total_items) = (0usize, 0usize);
-	for len in lens {
-		prefixes_len += serialized_len_prefix(len);
-		total_items += len;
-	}
-	(prefixes_len, total_items)
-}
-
 /// Scans `count` QUIC varint lengths from `reader`, returning `(encoded_lengths, sum)`.
 #[inline]
 fn scan_lengths<'a>(
 	reader: &mut BinReader<'a>,
 	count: usize,
 ) -> BinResult<(&'a [u8], usize)> {
-	let layout = scan_lengths_at(reader.rest(), 0, count, None)?;
-	let slice = reader.read_exact(layout.payload_offset)?;
-	Ok((slice, layout.total_items))
+	let (consumed, total_items) = scan_lengths_at(reader.rest(), 0, count)?;
+	let slice = reader.read_exact(consumed)?;
+	Ok((slice, total_items))
 }
 
-/// Scans `count` QUIC varint lengths starting at `offset`, optionally recording
-/// the `(prefix_sum, elem_len)` for `target_index`.
+/// Scans `count` QUIC varint lengths starting at `offset`, returning `(payload_offset, sum)`.
 #[inline(always)]
 fn scan_lengths_at(
 	bytes: &[u8],
 	offset: usize,
 	count: usize,
-	target_index: Option<usize>,
-) -> BinResult<LengthTableLayout> {
+) -> BinResult<(usize, usize)> {
 	ensure_len_at(bytes, offset, count)?;
 	let candidate = &bytes[offset..offset + count];
 	// A maximum below 64 proves every length occupies one byte. Unlike a
@@ -168,27 +50,12 @@ fn scan_lengths_at(
 	if max < 0x40 && count <= usize::MAX / 64 {
 		let total_items: usize =
 			candidate.iter().map(|&byte| usize::from(byte)).sum();
-		let element = target_index.map(|idx| {
-			let start: usize = candidate[..idx]
-				.iter()
-				.map(|&byte| usize::from(byte))
-				.sum();
-			(start, usize::from(candidate[idx]))
-		});
-		return Ok(LengthTableLayout {
-			payload_offset: offset + count,
-			total_items,
-			element,
-		});
+		return Ok((offset + count, total_items));
 	}
 	let mut cursor = offset;
 	let mut total_items = 0usize;
-	let mut element = None;
-	for current in 0..count {
+	for _ in 0..count {
 		let (len, prefix_len) = read_len_at_with_prefix_len(bytes, cursor)?;
-		if target_index == Some(current) {
-			element = Some((total_items, len));
-		}
 		total_items = total_items
 			.checked_add(len)
 			.ok_or(BinError::LengthOverflow(len as u64))?;
@@ -196,11 +63,73 @@ fn scan_lengths_at(
 			.checked_add(prefix_len)
 			.ok_or(BinError::LengthOverflow(prefix_len as u64))?;
 	}
-	Ok(LengthTableLayout {
-		payload_offset: cursor,
-		total_items,
-		element,
-	})
+	Ok((cursor, total_items))
+}
+
+/// Scans `count` QUIC varint lengths from `reader` in a single pass, returning
+/// `(selected_lengths, all_1byte, total_items, item_range)` for `range`.
+#[inline]
+fn scan_lengths_range<'a>(
+	reader: &mut BinReader<'a>,
+	count: usize,
+	range: Range<usize>,
+) -> BinResult<(&'a [u8], bool, usize, Range<usize>)> {
+	let bytes = reader.rest();
+	ensure_len_at(bytes, 0, count)?;
+	let candidate = &bytes[..count];
+	if candidate.iter().copied().max().unwrap_or(0) < 0x40
+		&& count <= usize::MAX / 64
+	{
+		let sum = |s: &[u8]| -> usize { s.iter().map(|&b| usize::from(b)).sum() };
+		let start = sum(&candidate[..range.start]);
+		let span = sum(&candidate[range.clone()]);
+		let total = start + span + sum(&candidate[range.end..]);
+		let encoded = reader.read_exact(count)?;
+		return Ok((&encoded[range], true, total, start..start + span));
+	}
+	let (mut cursor, mut total) = (0usize, 0usize);
+	let (mut sel_start, mut sel_end) = (0usize, 0usize);
+	let (mut item_start, mut item_end) = (0usize, 0usize);
+	for i in 0..count {
+		if i == range.start {
+			sel_start = cursor;
+			item_start = total;
+		}
+		let (len, prefix_len) = read_len_at_with_prefix_len(bytes, cursor)?;
+		total = total
+			.checked_add(len)
+			.ok_or(BinError::LengthOverflow(len as u64))?;
+		cursor = cursor
+			.checked_add(prefix_len)
+			.ok_or(BinError::LengthOverflow(prefix_len as u64))?;
+		if i + 1 == range.end {
+			sel_end = cursor;
+			item_end = total;
+		}
+	}
+	if range.is_empty() {
+		sel_end = sel_start;
+		item_end = item_start;
+	}
+	let encoded = reader.read_exact(cursor)?;
+	Ok((&encoded[sel_start..sel_end], false, total, item_start..item_end))
+}
+
+fn write_quic_lengths<I>(lens: I, count: usize, buffer: &mut Vec<u8>) -> usize
+where
+	I: Iterator<Item = usize> + Clone,
+{
+	let lengths = Lengths::measure_iter(lens.clone());
+	if lengths.all_1byte() {
+		buffer.reserve(count);
+		buffer.extend(lens.map(|len| len as u8));
+	} else {
+		buffer.reserve(lengths.prefix_bytes(count));
+		for len in lens {
+			write_len(buffer, len);
+		}
+	}
+	lengths.total
 }
 
 /// Splits an encoded QUIC length table at entry `mid`, returning `(left, right, left_sum)`.
@@ -281,7 +210,7 @@ impl<'a> ParColumnCursor for RawStringCursor<'a> {
 	type Cursor = StringCursor<'a>;
 
 	#[inline]
-	fn split_at(self, mid: usize, _total: usize) -> BinResult<(Self, Self)> {
+	fn split_at(self, mid: usize) -> BinResult<(Self, Self)> {
 		let (left_lens, right_lens, byte_off) =
 			split_quic_lengths(self.lengths, self.all_1byte, mid)?;
 		let Some((left_p, right_p)) = self.payload.split_at_checked(byte_off) else {
@@ -352,20 +281,27 @@ impl DirectEncode<String> for Lengths {
 			}
 		} else {
 			for value in values {
-				writer.lengths.write_quic_len(value.len());
-				writer.data.write_bytes(value.as_bytes());
+				let bytes = value.as_bytes();
+				if bytes.len() <= 0x3f {
+					writer.lengths.write_u8(bytes.len() as u8);
+					writer.data.write_short_bytes(bytes);
+				} else {
+					writer.lengths.write_quic_len(bytes.len());
+					writer.data.write_bytes(bytes);
+				}
 			}
 		}
 	}
 
 	#[inline(always)]
 	fn write_one(writer: &mut Self::Writer<'_>, value: &String) {
-		if writer.all_1byte {
-			writer.lengths.write_u8(value.len() as u8);
-			writer.data.write_short_bytes(value.as_bytes());
+		let bytes = value.as_bytes();
+		if writer.all_1byte || bytes.len() <= 0x3f {
+			writer.lengths.write_u8(bytes.len() as u8);
+			writer.data.write_short_bytes(bytes);
 		} else {
-			writer.lengths.write_quic_len(value.len());
-			writer.data.write_bytes(value.as_bytes());
+			writer.lengths.write_quic_len(bytes.len());
+			writer.data.write_bytes(bytes);
 		}
 	}
 }
@@ -398,15 +334,32 @@ impl SequenceColumnExt<String> for StringCollectionAlgorithm {
 		})
 	}
 
+	fn open_cursor_range<'a>(
+		reader: &mut BinReader<'a>,
+		count: usize,
+		range: Range<usize>,
+	) -> BinResult<Self::Cursor<'a>> {
+		let (selected_lens, all_1byte, payload_len, byte_range) =
+			scan_lengths_range(reader, count, range)?;
+		let payload = reader.read_exact(payload_len)?;
+		let rest = if byte_range.is_empty() {
+			""
+		} else {
+			validate_utf8(&payload[byte_range])?
+		};
+		Ok(StringCursor {
+			lengths: BinReader::new(selected_lens),
+			all_1byte,
+			rest,
+		})
+	}
+
 	fn serialize_column<'a, I>(values: I, count: usize, buffer: &mut Vec<u8>)
 	where
 		String: 'a,
 		I: Iterator<Item = &'a String> + Clone,
 	{
-		let metrics = measure_lengths(values.clone().map(String::len), count);
-		let payload_len = metrics.total_len();
-		buffer.reserve(payload_len);
-		serialize_string_payload_iter(values, metrics, payload_len, buffer);
+		serialize_direct::<String, Lengths, _>(values, count, false, buffer);
 	}
 
 	fn column_serialized_len<'a, I>(values: I, count: usize) -> usize
@@ -414,7 +367,7 @@ impl SequenceColumnExt<String> for StringCollectionAlgorithm {
 		String: 'a,
 		I: Iterator<Item = &'a String> + Clone,
 	{
-		measure_lengths(values.map(String::len), count).total_len()
+		Lengths::measure_iter(values.map(String::len)).measured_len(count)
 	}
 
 	fn column_serialized_len_at(
@@ -422,9 +375,9 @@ impl SequenceColumnExt<String> for StringCollectionAlgorithm {
 		offset: usize,
 		count: usize,
 	) -> BinResult<usize> {
-		let layout = scan_lengths_at(bytes, offset, count, None)?;
-		let payload = layout.string_payload(bytes)?;
-		Ok(layout.payload_offset - offset + payload.len())
+		let (payload_offset, total_items) = scan_lengths_at(bytes, offset, count)?;
+		ensure_len_at(bytes, payload_offset, total_items)?;
+		Ok(payload_offset - offset + total_items)
 	}
 
 	fn deserialize_column_par(
@@ -438,7 +391,7 @@ impl SequenceColumnExt<String> for StringCollectionAlgorithm {
 			cursor,
 			count,
 			wire_bytes,
-			|c, mid, total| c.split_at(mid, total),
+			ParColumnCursor::split_at,
 			|raw, n| raw.into_cursor()?.take_items(n),
 		)
 	}
@@ -450,42 +403,16 @@ impl SequenceColumnExt<String> for StringCollectionAlgorithm {
 	{
 		Self::column_serialized_len(values, count)
 	}
-
-	fn deserialize_column_element(
-		bytes: &[u8],
-		offset: usize,
-		count: usize,
-		index: usize,
-	) -> BinResult<String> {
-		Ok(Self::deserialize_column_element_with_len(bytes, offset, count, index)?.0)
-	}
-
-	fn deserialize_column_element_with_len(
-		bytes: &[u8],
-		offset: usize,
-		count: usize,
-		index: usize,
-	) -> BinResult<(String, usize)> {
-		if index >= count {
-			return Err(BinError::IndexOutOfBounds { index, len: count });
-		}
-		let layout = scan_lengths_at(bytes, offset, count, Some(index))?;
-		let payload = layout.string_payload(bytes)?;
-		let col_len = layout.payload_offset - offset + payload.len();
-		let (start, len) = layout
-			.element
-			.ok_or(BinError::IndexOutOfBounds { index, len: count })?;
-		Ok((decode_owned_utf8(&payload[start..start + len])?, col_len))
-	}
 }
 
 impl BinarySequenceAlgorithm<String> for StringCollectionAlgorithm {
 	fn serialize(values: &[String], buffer: &mut Vec<u8>) {
-		let metrics = measure_lengths(values.iter().map(String::len), values.len());
-		let payload_len = metrics.total_len();
-		buffer.reserve(serialized_len_prefix(values.len()) + payload_len);
-		write_len(buffer, values.len());
-		serialize_string_payload_iter(values.iter(), metrics, payload_len, buffer);
+		serialize_direct::<String, Lengths, _>(
+			values.iter(),
+			values.len(),
+			true,
+			buffer,
+		);
 	}
 }
 
@@ -519,56 +446,6 @@ fn take_utf8_str(rest: &mut &str, len: usize) -> BinResult<String> {
 	let (slice, tail) = rest.split_at_checked(len).ok_or(BinError::InvalidUtf8)?;
 	*rest = tail;
 	Ok(slice.to_owned())
-}
-
-fn serialize_string_payload_iter<'a, I>(
-	values: I,
-	metrics: LengthTableMetrics,
-	payload_len: usize,
-	buffer: &mut Vec<u8>,
-) where
-	I: Iterator<Item = &'a String>,
-{
-	if payload_len == 0 {
-		return;
-	}
-	append_reserved_vec(buffer, payload_len, |region| {
-		let (len_dst, data_dst) = region.split(metrics.prefixes_len);
-		let mut len_w = len_dst.into_writer();
-		let mut data_w = data_dst.into_writer();
-		match metrics.class {
-			LengthClass::All1Byte => {
-				for value in values {
-					let bytes = value.as_bytes();
-					len_w.write_u8(bytes.len() as u8);
-					data_w.write_short_bytes(bytes);
-				}
-			}
-			LengthClass::All2Byte => {
-				for value in values {
-					let bytes = value.as_bytes();
-					len_w.write_fixed(
-						((bytes.len() as u16) | (0b01 << 14)).to_be_bytes(),
-					);
-					data_w.write_bytes(bytes);
-				}
-			}
-			LengthClass::Mixed => {
-				for value in values {
-					let bytes = value.as_bytes();
-					if bytes.len() <= 0x3f {
-						len_w.write_u8(bytes.len() as u8);
-						data_w.write_short_bytes(bytes);
-					} else {
-						len_w.write_quic_len(bytes.len());
-						data_w.write_bytes(bytes);
-					}
-				}
-			}
-		}
-		len_w.finish();
-		data_w.finish();
-	});
 }
 
 #[inline]
@@ -625,7 +502,7 @@ impl sealed::Sealed for ColumnarVecAlgorithm {}
 #[doc(hidden)]
 pub struct VecDirect<T: BinSerialize> {
 	lengths: Lengths,
-	_marker: PhantomData<fn() -> T>,
+	inner: <T::SequenceAlgorithm as SequenceColumnExt<T>>::Direct,
 }
 
 impl<T: BinSerialize> Default for VecDirect<T> {
@@ -633,15 +510,19 @@ impl<T: BinSerialize> Default for VecDirect<T> {
 	fn default() -> Self {
 		Self {
 			lengths: Lengths::default(),
-			_marker: PhantomData,
+			inner: Default::default(),
 		}
 	}
 }
 
 impl<T: BinSerialize> DirectEncode<Vec<T>> for VecDirect<T> {
-	type Writer<'a> = LengthWriter<'a, SliceWriter<'a>>;
+	type Writer<'a> = LengthWriter<
+		'a,
+		<<T::SequenceAlgorithm as SequenceColumnExt<T>>::Direct as DirectEncode<T>>::Writer<'a>,
+	>;
 	const LAYOUT: DirectLayout =
-		if <T::SequenceAlgorithm as SequenceColumnExt<T>>::Direct::LAYOUT.is_fixed() {
+		if <T::SequenceAlgorithm as SequenceColumnExt<T>>::Direct::LAYOUT.byte_aligned()
+		{
 			DirectLayout::Lengths
 		} else {
 			DirectLayout::Fallback
@@ -650,14 +531,20 @@ impl<T: BinSerialize> DirectEncode<Vec<T>> for VecDirect<T> {
 	#[inline(always)]
 	fn measure(&mut self, value: &Vec<T>) {
 		self.lengths.add(value.len());
+		if const {
+			<T::SequenceAlgorithm as SequenceColumnExt<T>>::Direct::LAYOUT
+				.needs_measure()
+		} {
+			for item in value {
+				self.inner.measure(item);
+			}
+		}
 	}
 
 	#[inline]
 	fn measured_len(&self, count: usize) -> usize {
-		let inner_direct =
-			<T::SequenceAlgorithm as SequenceColumnExt<T>>::Direct::default();
 		let payload_len = if self.lengths.total > 0 {
-			inner_direct.measured_len(self.lengths.total)
+			self.inner.measured_len(self.lengths.total)
 		} else {
 			0
 		};
@@ -670,7 +557,13 @@ impl<T: BinSerialize> DirectEncode<Vec<T>> for VecDirect<T> {
 		dst: OutputRegion<'a>,
 		count: usize,
 	) -> Self::Writer<'a> {
-		self.lengths.split(dst, count, OutputRegion::into_writer)
+		self.lengths.split(dst, count, |data| {
+			if self.lengths.total == 0 {
+				Default::default()
+			} else {
+				self.inner.init_writer(data, self.lengths.total)
+			}
+		})
 	}
 
 	#[inline]
@@ -694,7 +587,7 @@ impl<T: BinSerialize> DirectEncode<Vec<T>> for VecDirect<T> {
 			writer.lengths.write_quic_len(value.len());
 		}
 		if !value.is_empty() {
-			T::SequenceAlgorithm::direct_write_slice(
+			<<T::SequenceAlgorithm as SequenceColumnExt<T>>::Direct as DirectEncode<T>>::write_slice(
 				&mut writer.data,
 				value.as_slice(),
 			);
@@ -746,16 +639,12 @@ impl<'a, P: ParColumnCursor> ParColumnCursor for VecCursor<'a, P> {
 	type Cursor = VecCursor<'a, P::Cursor>;
 
 	#[inline]
-	fn split_at(self, mid: usize, _total: usize) -> BinResult<(Self, Self)> {
+	fn split_at(self, mid: usize) -> BinResult<(Self, Self)> {
 		let (left_lens, right_lens, left_elems) =
 			split_quic_lengths(self.lengths.rest(), self.all_1byte, mid)?;
 		let right_elems = self.elem_total.saturating_sub(left_elems);
-		let (left_inner, right_inner) = split_optional_cursor(
-			self.inner,
-			left_elems,
-			right_elems,
-			self.elem_total,
-		)?;
+		let (left_inner, right_inner) =
+			split_optional_cursor(self.inner, left_elems, right_elems)?;
 		Ok((
 			Self {
 				lengths: BinReader::new(left_lens),
@@ -813,35 +702,6 @@ fn open_vec_cursor<'a, T: BinSerialize, C>(
 	})
 }
 
-fn decode_vec_element_at<T: BinSerialize>(
-	bytes: &[u8],
-	offset: usize,
-	count: usize,
-	index: usize,
-) -> BinResult<(Vec<T::DeserTarget>, LengthTableLayout)> {
-	if index >= count {
-		return Err(BinError::IndexOutOfBounds { index, len: count });
-	}
-	let layout = scan_lengths_at(bytes, offset, count, Some(index))?;
-	let (elem_start, elem_len) =
-		layout
-			.element
-			.ok_or(BinError::IndexOutOfBounds { index, len: count })?;
-	ensure_vec_inner_zero_width::<T>(layout.total_items)?;
-	let elem = if elem_len == 0 {
-		Vec::new()
-	} else {
-		T::SequenceAlgorithm::deserialize_column_range(
-			bytes,
-			layout.payload_offset,
-			layout.total_items,
-			elem_start,
-			elem_len,
-		)?
-	};
-	Ok((elem, layout))
-}
-
 #[allow(private_interfaces)]
 impl<T: BinSerialize> SequenceColumnExt<Vec<T>> for ColumnarVecAlgorithm {
 	type Cursor<'a> =
@@ -872,20 +732,25 @@ impl<T: BinSerialize> SequenceColumnExt<Vec<T>> for ColumnarVecAlgorithm {
 		count: usize,
 		range: Range<usize>,
 	) -> BinResult<Self::Cursor<'a>> {
-		let (encoded, total) = scan_lengths(reader, count)?;
+		let (lengths, all_1byte, total, item_range) =
+			scan_lengths_range(reader, count, range)?;
 		ensure_vec_inner_zero_width::<T>(total)?;
-		let all_1byte = encoded.len() == count;
-		let (_, rest, start) = split_quic_lengths(encoded, all_1byte, range.start)?;
-		let (lengths, _, elem_total) = split_quic_lengths(rest, all_1byte, range.len())?;
-		let inner = (total > 0)
-			.then(|| {
-				T::SequenceAlgorithm::open_cursor_range(
-					reader,
-					total,
-					start..start + elem_total,
-				)
-			})
-			.transpose()?;
+		let elem_total = item_range.len();
+		let inner = if total == 0 {
+			None
+		} else if elem_total == 0 {
+			let size = T::SequenceAlgorithm::column_serialized_len_at(
+				reader.rest(),
+				0,
+				total,
+			)?;
+			reader.skip(size)?;
+			None
+		} else {
+			Some(T::SequenceAlgorithm::open_cursor_range(
+				reader, total, item_range,
+			)?)
+		};
 		Ok(VecCursor {
 			lengths: BinReader::new(lengths),
 			all_1byte,
@@ -899,6 +764,13 @@ impl<T: BinSerialize> SequenceColumnExt<Vec<T>> for ColumnarVecAlgorithm {
 		Vec<T>: 'a,
 		I: Iterator<Item = &'a Vec<T>> + Clone,
 	{
+		if const {
+			VecDirect::<T>::LAYOUT.supported()
+				&& !<T::SequenceAlgorithm as SequenceColumnExt<T>>::HAS_BULK_SLICE_EXTEND
+		} {
+			serialize_direct::<Vec<T>, VecDirect<T>, _>(values, count, false, buffer);
+			return;
+		}
 		if count == 0 {
 			return;
 		}
@@ -921,13 +793,12 @@ impl<T: BinSerialize> SequenceColumnExt<Vec<T>> for ColumnarVecAlgorithm {
 		if count == 0 {
 			return 0;
 		}
-		let (prefixes_len, total_elems) =
-			sum_quic_lengths(values.clone().map(Vec::len));
+		let lengths = Lengths::measure_iter(values.clone().map(Vec::len));
 		let payload_len = T::SequenceAlgorithm::column_serialized_len(
 			values.flatten(),
-			total_elems,
+			lengths.total,
 		);
-		prefixes_len + payload_len
+		lengths.prefix_bytes(count) + payload_len
 	}
 
 	fn column_serialized_len_at(
@@ -935,9 +806,16 @@ impl<T: BinSerialize> SequenceColumnExt<Vec<T>> for ColumnarVecAlgorithm {
 		offset: usize,
 		count: usize,
 	) -> BinResult<usize> {
-		let layout = scan_lengths_at(bytes, offset, count, None)?;
-		ensure_vec_inner_zero_width::<T>(layout.total_items)?;
-		layout.vec_column_len::<T>(bytes, offset)
+		let (payload_offset, total_items) = scan_lengths_at(bytes, offset, count)?;
+		ensure_vec_inner_zero_width::<T>(total_items)?;
+		let payload_len = T::SequenceAlgorithm::column_serialized_len_at(
+			bytes,
+			payload_offset,
+			total_items,
+		)?;
+		(payload_offset - offset)
+			.checked_add(payload_len)
+			.ok_or(BinError::LengthOverflow(payload_len as u64))
 	}
 
 	fn column_size_hint<'a, I>(values: I, _count: usize) -> usize
@@ -958,30 +836,22 @@ impl<T: BinSerialize> SequenceColumnExt<Vec<T>> for ColumnarVecAlgorithm {
 			T::SequenceAlgorithm::column_size_hint(values.flatten(), total_elems);
 		prefixes_len.saturating_add(payload_hint)
 	}
-
-	fn deserialize_column_element(
-		bytes: &[u8],
-		offset: usize,
-		count: usize,
-		index: usize,
-	) -> BinResult<Vec<T::DeserTarget>> {
-		Ok(decode_vec_element_at::<T>(bytes, offset, count, index)?.0)
-	}
-
-	fn deserialize_column_element_with_len(
-		bytes: &[u8],
-		offset: usize,
-		count: usize,
-		index: usize,
-	) -> BinResult<(Vec<T::DeserTarget>, usize)> {
-		let (elem, layout) = decode_vec_element_at::<T>(bytes, offset, count, index)?;
-		let col_len = layout.vec_column_len::<T>(bytes, offset)?;
-		Ok((elem, col_len))
-	}
 }
 
 impl<T: BinSerialize> BinarySequenceAlgorithm<Vec<T>> for ColumnarVecAlgorithm {
 	fn serialize(values: &[Vec<T>], buffer: &mut Vec<u8>) {
+		if const {
+			VecDirect::<T>::LAYOUT.supported()
+				&& !<T::SequenceAlgorithm as SequenceColumnExt<T>>::HAS_BULK_SLICE_EXTEND
+		} {
+			serialize_direct::<Vec<T>, VecDirect<T>, _>(
+				values.iter(),
+				values.len(),
+				true,
+				buffer,
+			);
+			return;
+		}
 		let prefix = serialized_len_prefix(values.len());
 		let min_needed = prefix.saturating_add(values.len());
 		if buffer.capacity() - buffer.len() < min_needed {

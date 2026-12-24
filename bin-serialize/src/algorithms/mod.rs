@@ -10,19 +10,19 @@ use std::ops::Range;
 use crate::api::{
 	BinSerialize, BinaryArrayAlgorithm, BinarySequenceAlgorithm, ColumnarSequence,
 	FixedWidth, ParColumnCursor, SequenceColumnExt, VecDequeCursor, advance_by_value,
-	deserialize_column_scanning, deserialize_column_scanning_par, sealed,
+	deserialize_column_scanning_with, sealed,
 };
 use crate::direct::Fallback;
 use crate::error::{BinError, BinResult};
 use crate::format::{
-	WireWidth, check_zero_width_collection_len, ensure_len_at, serialized_len_prefix,
-	write_len,
+	WireWidth, check_zero_width_collection_len, ensure_len_at,
+	read_len_at_with_prefix_len, serialized_len_prefix, write_len,
 };
 use crate::reader::BinReader;
 
 pub use fixed::{
 	ByteSequenceAlgorithm, FixedSequenceAlgorithm, PackedBoolArrayAlgorithm,
-	PackedBoolSequenceAlgorithm, count_bitmap_ones, read_bit_at, write_bitmask_iter,
+	PackedBoolSequenceAlgorithm,
 };
 pub use length_prefixed::{ColumnarVecAlgorithm, StringCollectionAlgorithm};
 pub(crate) use length_prefixed::{decode_owned_utf8, validate_utf8};
@@ -36,7 +36,6 @@ fn split_optional_cursor<P: ParColumnCursor>(
 	cursor: Option<P>,
 	left_count: usize,
 	right_count: usize,
-	total: usize,
 ) -> BinResult<(Option<P>, Option<P>)> {
 	if left_count == 0 {
 		Ok((None, cursor))
@@ -47,7 +46,7 @@ fn split_optional_cursor<P: ParColumnCursor>(
 			needed: 1,
 			remaining: 0,
 		})?;
-		let (l, r) = c.split_at(left_count, total)?;
+		let (l, r) = c.split_at(left_count)?;
 		Ok((Some(l), Some(r)))
 	}
 }
@@ -119,7 +118,11 @@ impl<T: BinSerialize> SequenceColumnExt<T> for ScanningSequenceAlgorithm {
 			reader.skip(size)
 		};
 		skip(reader, range.start)?;
-		let rows = deserialize_column_scanning::<T>(reader, range.len())?;
+		let rows = deserialize_column_scanning_with::<T>(
+			reader,
+			range.len(),
+			T::deserialize,
+		)?;
 		skip(reader, count - range.end)?;
 		Ok(VecDequeCursor(rows.into()))
 	}
@@ -128,14 +131,14 @@ impl<T: BinSerialize> SequenceColumnExt<T> for ScanningSequenceAlgorithm {
 		reader: &mut BinReader<'_>,
 		count: usize,
 	) -> BinResult<Vec<T::DeserTarget>> {
-		deserialize_column_scanning_par::<T>(reader, count)
+		deserialize_column_scanning_with::<T>(reader, count, T::deserialize_par)
 	}
 
 	fn deserialize_column(
 		reader: &mut BinReader<'_>,
 		count: usize,
 	) -> BinResult<Vec<T::DeserTarget>> {
-		deserialize_column_scanning::<T>(reader, count)
+		deserialize_column_scanning_with::<T>(reader, count, T::deserialize)
 	}
 }
 
@@ -416,21 +419,6 @@ impl<T: ColumnarSequence> SequenceColumnExt<T> for ColumnarSequenceAlgorithm {
 	fn min_column_bytes(count: usize) -> Option<usize> {
 		T::min_column_bytes(count)
 	}
-
-	#[inline]
-	fn deserialize_column_element(
-		bytes: &[u8],
-		offset: usize,
-		count: usize,
-		index: usize,
-	) -> BinResult<T::DeserTarget> {
-		if index >= count {
-			return Err(BinError::IndexOutOfBounds { index, len: count });
-		}
-		ensure_len_at(bytes, offset, 0)?;
-		ensure_columnar_min_bytes::<T>(count, bytes.len() - offset)?;
-		T::deserialize_column_element(bytes, offset, count, index)
-	}
 }
 
 impl<T: ColumnarSequence> BinarySequenceAlgorithm<T> for ColumnarSequenceAlgorithm {
@@ -447,5 +435,27 @@ impl<T: ColumnarSequence> BinarySequenceAlgorithm<T> for ColumnarSequenceAlgorit
 			T::column_serialized_len_items(values)
 		};
 		serialized_len_prefix(values.len()) + col_len
+	}
+
+	#[inline]
+	fn deserialize_element(
+		bytes: &[u8],
+		offset: usize,
+		index: usize,
+	) -> BinResult<T::DeserTarget> {
+		let (count, prefix_len) = read_len_at_with_prefix_len(bytes, offset)?;
+		if T::HAS_ZERO_WIRE_WIDTH {
+			check_zero_width_collection_len::<T::DeserTarget>(count)?;
+		}
+		if index >= count {
+			return Err(BinError::IndexOutOfBounds { index, len: count });
+		}
+		let col_offset = offset
+			.checked_add(prefix_len)
+			.ok_or(BinError::LengthOverflow(prefix_len as u64))?;
+		ensure_len_at(bytes, col_offset, 0)?;
+		ensure_columnar_min_bytes::<T>(count, bytes.len() - col_offset)?;
+		let mut reader = BinReader::new(&bytes[col_offset..]);
+		T::deserialize_column_element(&mut reader, count, index)
 	}
 }

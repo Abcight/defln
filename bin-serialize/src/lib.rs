@@ -97,8 +97,7 @@ pub mod __private {
 		ColumnarOptionAlgorithm, ColumnarResultAlgorithm, ColumnarSequenceAlgorithm,
 		ColumnarVecAlgorithm, EnumTagIter, PackedBoolArrayAlgorithm,
 		PackedBoolSequenceAlgorithm, StringCollectionAlgorithm,
-		UnitEnumSequenceAlgorithm, count_bitmap_ones, read_bit_at,
-		read_enum_tags_and_tally, scan_enum_tags_at, write_bitmask_iter,
+		UnitEnumSequenceAlgorithm, read_enum_tags_and_tally, scan_enum_tags_at,
 	};
 	pub use crate::api::{
 		ColumnCursor, ColumnarSequence, ParColumnCursor, SequenceColumnExt,

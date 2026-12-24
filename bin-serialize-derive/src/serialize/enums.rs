@@ -362,7 +362,6 @@ fn expand_enum_columnar(
 	let mut variant_deser_par_blocks = Vec::new();
 	let mut range_fields = Vec::new();
 	let mut reconstruct_arms = Vec::new();
-	let mut elem_blocks = Vec::new();
 
 	// Zero-alloc direct-scatter pieces (when every variant field is byte-aligned direct).
 	let mut direct_field_checks = Vec::new();
@@ -394,11 +393,6 @@ fn expand_enum_columnar(
 				reconstruct_arms.push(quote! {
 					#v_idx => #type_ident::#variant_ident
 				});
-				elem_blocks.push(quote! {
-					if __bin_target_tag == #v_idx {
-						return ::std::result::Result::Ok(#type_ident::#variant_ident);
-					}
-				});
 			}
 			Fields::Named(_) | Fields::Unnamed(_) => {
 				let is_named = matches!(variant.fields, Fields::Named(_));
@@ -408,14 +402,11 @@ fn expand_enum_columnar(
 				let mut field_deser = Vec::new();
 				let mut field_deser_par = Vec::new();
 				let mut field_reconstruct = Vec::new();
-				let mut field_elem_decode = Vec::new();
-				let mut elem_inits = Vec::new();
 				let mut direct_pat_fields = Vec::new();
 				let mut direct_variant_needs_measure = Vec::new();
 				let mut direct_measure_steps = Vec::new();
 				let mut direct_write_steps = Vec::new();
 
-				let field_count = variant.fields.len();
 				for (f_idx, field) in variant.fields.iter().enumerate() {
 					let ty = &field.ty;
 					let seq_alg = quote! { <#ty as #crate_path::BinSerialize>::SequenceAlgorithm };
@@ -424,7 +415,6 @@ fn expand_enum_columnar(
 					};
 					let pat = enum_variant_field_pattern(type_ident, variant, f_idx);
 					let col_iter = format_ident!("__bin_v{v_idx}_f{f_idx}");
-					let elem_var = format_ident!("__bin_elem_v{v_idx}_f{f_idx}");
 					let f_bind = format_ident!("__bin_f{f_idx}");
 					let m_ident = format_ident!("__bin_m_v{v_idx}_f{f_idx}");
 					let dlen_ident = format_ident!("__bin_dlen_v{v_idx}_f{f_idx}");
@@ -542,27 +532,8 @@ fn expand_enum_columnar(
 					};
 					if let Some(f_ident) = &field.ident {
 						field_reconstruct.push(quote! { #f_ident: #next_val });
-						elem_inits.push(quote! { #f_ident: #elem_var });
 					} else {
 						field_reconstruct.push(next_val);
-						elem_inits.push(quote! { #elem_var });
-					}
-					if f_idx + 1 < field_count {
-						field_elem_decode.push(quote! {
-							let (#elem_var, __bin_len) =
-								<#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::deserialize_column_element_with_len(
-									bytes, __bin_cursor, __bin_vcount, __bin_target_rank,
-								)?;
-							__bin_cursor = __bin_cursor
-								.checked_add(__bin_len)
-								.ok_or(#crate_path::BinError::LengthOverflow(__bin_len as u64))?;
-						});
-					} else {
-						field_elem_decode.push(quote! {
-							let #elem_var = <#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::deserialize_column_element(
-								bytes, __bin_cursor, __bin_vcount, __bin_target_rank,
-							)?;
-						});
 					}
 				}
 
@@ -575,7 +546,6 @@ fn expand_enum_columnar(
 				};
 				let direct_pat = wrap_variant(&direct_pat_fields);
 				let reconstruct_expr = wrap_variant(&field_reconstruct);
-				let elem_expr = wrap_variant(&elem_inits);
 
 				direct_measure_ifs.push(quote! {
 					if const { false #(#direct_variant_needs_measure)* } {
@@ -612,15 +582,6 @@ fn expand_enum_columnar(
 				variant_deser_blocks.push(quote! { #(#field_deser)* });
 				variant_deser_par_blocks.push(quote! { #(#field_deser_par)* });
 				reconstruct_arms.push(quote! { #v_idx => #reconstruct_expr });
-				elem_blocks.push(quote! {
-					let __bin_vcount = __bin_counts[#v_idx];
-					if __bin_target_tag == #v_idx {
-						#(#field_elem_decode)*
-						return ::std::result::Result::Ok(#elem_expr);
-					} else if __bin_vcount > 0 {
-						#(#field_len_at)*
-					}
-				});
 			}
 		}
 	}
@@ -773,12 +734,11 @@ fn expand_enum_columnar(
 				offset: usize,
 				count: usize,
 			) -> #crate_path::BinResult<usize> {
-				let (mut __bin_cursor, __bin_counts, _, _) =
+				let (mut __bin_cursor, __bin_counts) =
 					#crate_path::__private::scan_enum_tags_at::<#variant_count, #all_tags_1byte>(
 						bytes,
 						offset,
 						count,
-						::std::option::Option::None,
 						::std::any::type_name::<Self>(),
 						#map_tag_fn,
 					)?;
@@ -844,28 +804,6 @@ fn expand_enum_columnar(
 				}
 				::std::result::Result::Ok(__bin_out)
 			}
-
-			fn deserialize_column_element(
-				bytes: &[u8],
-				offset: usize,
-				count: usize,
-				index: usize,
-			) -> #crate_path::BinResult<Self> {
-				let (mut __bin_cursor, __bin_counts, __bin_target_tag, __bin_target_rank) =
-					#crate_path::__private::scan_enum_tags_at::<#variant_count, #all_tags_1byte>(
-						bytes,
-						offset,
-						count,
-						::std::option::Option::Some(index),
-						::std::any::type_name::<Self>(),
-						#map_tag_fn,
-					)?;
-				#(#elem_blocks)*
-				::std::result::Result::Err(#crate_path::BinError::InvalidEnumTag {
-					type_name: ::std::any::type_name::<Self>(),
-					tag: __bin_target_tag as u32,
-				})
-			}
 		}
 	}
 }
@@ -907,9 +845,10 @@ fn expand_empty_enum_columnar(
 					})
 				}
 			}
-			fn deserialize_column(
+			fn deserialize_column_range(
 				_reader: &mut #crate_path::BinReader<'_>,
 				count: usize,
+				_range: ::std::ops::Range<usize>,
 			) -> #crate_path::BinResult<::std::vec::Vec<Self>> {
 				if count == 0 {
 					::std::result::Result::Ok(::std::vec::Vec::new())
@@ -919,17 +858,6 @@ fn expand_empty_enum_columnar(
 						tag: 0,
 					})
 				}
-			}
-			fn deserialize_column_element(
-				_bytes: &[u8],
-				_offset: usize,
-				_count: usize,
-				_index: usize,
-			) -> #crate_path::BinResult<Self> {
-				::std::result::Result::Err(#crate_path::BinError::InvalidEnumTag {
-					type_name: ::std::any::type_name::<Self>(),
-					tag: 0,
-				})
 			}
 		}
 	}

@@ -4,7 +4,7 @@ use std::ops::Range;
 #[cfg(feature = "parallel")]
 use std::sync::{Arc, mpsc};
 
-use crate::direct::{DirectEncode, SliceWriter};
+use crate::direct::DirectEncode;
 use crate::error::{BinError, BinReflectError, BinResult};
 use crate::format::{
 	WireWidth, bounded_capacity_for, ensure_collection_len, ensure_len_at, read_len,
@@ -217,29 +217,6 @@ pub(crate) fn advance_by_value<T: BinSerialize + ?Sized>(
 		.ok_or(BinError::LengthOverflow(len as u64))
 }
 
-pub(crate) fn sequence_value_offset<T: BinSerialize>(
-	bytes: &[u8],
-	values_offset: usize,
-	index: usize,
-) -> BinResult<usize> {
-	if let Some(width) = T::WIRE_WIDTH.as_fixed() {
-		let distance = index
-			.checked_mul(width)
-			.ok_or(BinError::LengthOverflow(index as u64))?;
-		let offset = values_offset
-			.checked_add(distance)
-			.ok_or(BinError::LengthOverflow(distance as u64))?;
-		ensure_len_at(bytes, offset, width)?;
-		Ok(offset)
-	} else {
-		let mut offset = values_offset;
-		for _ in 0..index {
-			offset = advance_by_value::<T>(bytes, offset)?;
-		}
-		Ok(offset)
-	}
-}
-
 pub(crate) fn serialized_len_of_sequence<T: BinSerialize>(
 	bytes: &[u8],
 	offset: usize,
@@ -306,7 +283,7 @@ pub(crate) fn collect_cursor<C: ColumnCursor>(
 pub trait ParColumnCursor: Sized {
 	type Cursor: ColumnCursor;
 
-	fn split_at(self, mid: usize, total: usize) -> BinResult<(Self, Self)>;
+	fn split_at(self, mid: usize) -> BinResult<(Self, Self)>;
 
 	fn into_cursor(self) -> BinResult<Self::Cursor>;
 }
@@ -330,7 +307,7 @@ impl<T> ParColumnCursor for VecDequeCursor<T> {
 	type Cursor = Self;
 
 	#[inline]
-	fn split_at(mut self, mid: usize, _total: usize) -> BinResult<(Self, Self)> {
+	fn split_at(mut self, mid: usize) -> BinResult<(Self, Self)> {
 		if mid > self.0.len() {
 			return Err(BinError::UnexpectedEof {
 				needed: mid,
@@ -359,6 +336,7 @@ pub trait SequenceColumnExt<T: BinSerialize>: sealed::Sealed {
 	where
 		T: Sized;
 	const IS_ZERO_WIRE_WIDTH: bool = false;
+	const HAS_BULK_SLICE_EXTEND: bool = false;
 
 	fn open_cursor<'a>(
 		reader: &mut BinReader<'a>,
@@ -379,10 +357,10 @@ pub trait SequenceColumnExt<T: BinSerialize>: sealed::Sealed {
 	) -> BinResult<Self::Cursor<'a>> {
 		let mut par = Self::open_par_cursor(reader, count)?;
 		if range.start > 0 {
-			par = par.split_at(range.start, count)?.1;
+			par = par.split_at(range.start)?.1;
 		}
 		if range.end < count {
-			par = par.split_at(range.len(), count - range.start)?.0;
+			par = par.split_at(range.len())?.0;
 		}
 		par.into_cursor()
 	}
@@ -449,57 +427,6 @@ pub trait SequenceColumnExt<T: BinSerialize>: sealed::Sealed {
 		Self::open_par_cursor(reader, count)?
 			.into_cursor()?
 			.take_items(count)
-	}
-
-	fn deserialize_column_element(
-		bytes: &[u8],
-		offset: usize,
-		count: usize,
-		index: usize,
-	) -> BinResult<T::DeserTarget> {
-		deserialize_column_element_scanning::<T>(bytes, offset, count, index)
-	}
-
-	/// Projects element `index` and returns the column's total byte length in a
-	/// single pass where supported.
-	fn deserialize_column_element_with_len(
-		bytes: &[u8],
-		offset: usize,
-		count: usize,
-		index: usize,
-	) -> BinResult<(T::DeserTarget, usize)> {
-		let elem = Self::deserialize_column_element(bytes, offset, count, index)?;
-		let len = Self::column_serialized_len_at(bytes, offset, count)?;
-		Ok((elem, len))
-	}
-
-	#[inline]
-	fn direct_write_slice(_writer: &mut SliceWriter<'_>, _values: &[T]) {
-		unreachable!("direct_write_slice called on non-fixed-slice algorithm")
-	}
-
-	fn deserialize_column_range(
-		bytes: &[u8],
-		offset: usize,
-		count: usize,
-		start: usize,
-		len: usize,
-	) -> BinResult<Vec<T::DeserTarget>> {
-		let end = start
-			.checked_add(len)
-			.ok_or(BinError::LengthOverflow(len as u64))?;
-		if end > count {
-			return Err(BinError::IndexOutOfBounds {
-				index: end.saturating_sub(1),
-				len: count,
-			});
-		}
-		ensure_len_at(bytes, offset, 0)?;
-		if len == 0 {
-			return Ok(Vec::new());
-		}
-		let mut reader = BinReader::new(&bytes[offset..]);
-		Self::read_column_range(&mut reader, count, start..end)
 	}
 
 	fn read_column_range(
@@ -610,7 +537,12 @@ pub trait BinarySequenceAlgorithm<T: BinSerialize>: SequenceColumnExt<T> {
 	) -> BinResult<T::DeserTarget> {
 		let (count, _, col_offset) =
 			read_seq_count_at::<T>(bytes, offset, Self::IS_ZERO_WIRE_WIDTH)?;
-		Self::deserialize_column_element(bytes, col_offset, count, index)
+		if index >= count {
+			return Err(BinError::IndexOutOfBounds { index, len: count });
+		}
+		ensure_len_at(bytes, col_offset, 0)?;
+		let mut reader = BinReader::new(&bytes[col_offset..]);
+		Self::open_cursor_range(&mut reader, count, index..index + 1)?.next_item()
 	}
 }
 
@@ -636,10 +568,14 @@ pub trait ColumnarSequence: BinSerialize + Sized {
 		offset: usize,
 		count: usize,
 	) -> BinResult<usize>;
+
 	fn deserialize_column(
 		reader: &mut BinReader<'_>,
 		count: usize,
-	) -> BinResult<Vec<Self::DeserTarget>>;
+	) -> BinResult<Vec<Self::DeserTarget>> {
+		Self::deserialize_column_range(reader, count, 0..count)
+	}
+
 	fn deserialize_column_par(
 		reader: &mut BinReader<'_>,
 		count: usize,
@@ -651,20 +587,21 @@ pub trait ColumnarSequence: BinSerialize + Sized {
 		reader: &mut BinReader<'_>,
 		count: usize,
 		range: Range<usize>,
-	) -> BinResult<Vec<Self::DeserTarget>> {
-		let slice = reader.rest();
-		reader.skip(Self::column_serialized_len_at(slice, 0, count)?)?;
-		range
-			.map(|index| Self::deserialize_column_element(slice, 0, count, index))
-			.collect()
-	}
+	) -> BinResult<Vec<Self::DeserTarget>>;
 
 	fn deserialize_column_element(
-		bytes: &[u8],
-		offset: usize,
+		reader: &mut BinReader<'_>,
 		count: usize,
 		index: usize,
-	) -> BinResult<Self::DeserTarget>;
+	) -> BinResult<Self::DeserTarget> {
+		Self::deserialize_column_range(reader, count, index..index + 1)?
+			.into_iter()
+			.next()
+			.ok_or(BinError::UnexpectedEof {
+				needed: 1,
+				remaining: 0,
+			})
+	}
 }
 
 /// Column interface for unit-only derived enums using stable canonical QUIC
@@ -701,7 +638,7 @@ pub fn decode_column_cursor_par<C, T, S, D>(
 where
 	C: Send,
 	T: Send,
-	S: Fn(C, usize, usize) -> BinResult<(C, C)> + Sync,
+	S: Fn(C, usize) -> BinResult<(C, C)> + Sync,
 	D: Fn(C, usize) -> BinResult<Vec<T>> + Sync,
 {
 	#[cfg(feature = "parallel")]
@@ -719,7 +656,7 @@ where
 					let mut remaining = cursor;
 					let mut rem_count = count;
 					while rem_count > chunk_size {
-						let (left, right) = split(remaining, chunk_size, rem_count)?;
+						let (left, right) = split(remaining, chunk_size)?;
 						chunks.push((left, chunk_size));
 						remaining = right;
 						rem_count -= chunk_size;
@@ -774,7 +711,7 @@ fn column_serialized_len_at_scanning<T: BinSerialize>(
 	Ok(cursor - offset)
 }
 
-fn deserialize_column_scanning_with<T: BinSerialize>(
+pub(crate) fn deserialize_column_scanning_with<T: BinSerialize>(
 	reader: &mut BinReader<'_>,
 	count: usize,
 	mut decode: impl FnMut(&mut BinReader<'_>) -> BinResult<T::DeserTarget>,
@@ -797,43 +734,16 @@ fn deserialize_column_scanning_with<T: BinSerialize>(
 	Ok(items)
 }
 
-pub(crate) fn deserialize_column_scanning<T: BinSerialize>(
-	reader: &mut BinReader<'_>,
-	count: usize,
-) -> BinResult<Vec<T::DeserTarget>> {
-	deserialize_column_scanning_with::<T>(reader, count, T::deserialize)
-}
-
-pub(crate) fn deserialize_column_scanning_par<T: BinSerialize>(
-	reader: &mut BinReader<'_>,
-	count: usize,
-) -> BinResult<Vec<T::DeserTarget>> {
-	deserialize_column_scanning_with::<T>(reader, count, T::deserialize_par)
-}
-
-pub(crate) fn deserialize_column_element_scanning<T: BinSerialize>(
-	bytes: &[u8],
-	offset: usize,
-	count: usize,
-	index: usize,
-) -> BinResult<T::DeserTarget> {
-	if index >= count {
-		return Err(BinError::IndexOutOfBounds { index, len: count });
+fn fixed_array_width<A: BinaryArrayAlgorithm<T, N> + ?Sized, T: BinSerialize, const N: usize>(
+	actual: usize,
+) -> BinResult<usize> {
+	let expected = A::WIRE_WIDTH
+		.as_fixed()
+		.ok_or(BinError::LengthOverflow(N as u64))?;
+	if actual != expected {
+		return Err(BinError::InvalidRegionLength { expected, actual });
 	}
-	ensure_len_at(bytes, offset, 0)?;
-	ensure_collection_len::<T::DeserTarget>(
-		count,
-		bytes.len() - offset,
-		T::WIRE_WIDTH,
-		0,
-	)?;
-	let value_offset = sequence_value_offset::<T>(bytes, offset, index)?;
-	ensure_len_at(bytes, value_offset, 0)?;
-	let slice = &bytes[value_offset..];
-	let mut reader = BinReader::new(slice);
-	let item = T::deserialize(&mut reader)?;
-	ensure_progress::<T>(slice.len(), reader.remaining())?;
-	Ok(item)
+	Ok(expected)
 }
 
 /// Selects how a fixed-length array `[T; N]` is encoded and decoded.
@@ -848,18 +758,32 @@ pub trait BinaryArrayAlgorithm<T: BinSerialize, const N: usize> {
 		Self::deserialize(reader)
 	}
 
-	fn encode_region(_values: &[T; N], _destination: &mut [u8]) -> BinResult<()>
+	fn encode_region(values: &[T; N], destination: &mut [u8]) -> BinResult<()>
 	where
 		T: FixedWidth,
 	{
-		unreachable!("encode_region called on non-fixed array algorithm")
+		let expected = fixed_array_width::<Self, T, N>(destination.len())?;
+		let mut buffer = Vec::with_capacity(expected);
+		Self::serialize(values, &mut buffer);
+		fixed_array_width::<Self, T, N>(buffer.len())?;
+		destination.copy_from_slice(&buffer);
+		Ok(())
 	}
 
-	fn decode_region(_bytes: &[u8]) -> BinResult<[T::DeserTarget; N]>
+	fn decode_region(bytes: &[u8]) -> BinResult<[T::DeserTarget; N]>
 	where
 		T: FixedWidth,
 	{
-		unreachable!("decode_region called on non-fixed array algorithm")
+		let expected = fixed_array_width::<Self, T, N>(bytes.len())?;
+		let mut reader = BinReader::new(bytes);
+		let value = Self::deserialize(&mut reader)?;
+		if !reader.is_empty() {
+			return Err(BinError::InvalidRegionLength {
+				expected: expected - reader.remaining(),
+				actual: expected,
+			});
+		}
+		Ok(value)
 	}
 }
 

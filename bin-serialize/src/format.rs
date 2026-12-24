@@ -102,17 +102,11 @@ pub(crate) fn bounded_capacity_for<T>(len: usize, remaining_bytes: usize) -> usi
 #[inline]
 pub(crate) const fn max_zero_width_len<T>(extra_bytes_per_elem: usize) -> usize {
 	let elem_bytes = std::mem::size_of::<T>().saturating_add(extra_bytes_per_elem);
-	if elem_bytes == 0 {
-		MAX_ZERO_WIDTH_ELEMENTS
-	} else {
-		let by_mem = MAX_ZERO_WIDTH_BYTES / elem_bytes;
-		if by_mem == 0 {
-			1
-		} else if by_mem < MAX_ZERO_WIDTH_ELEMENTS {
-			by_mem
-		} else {
-			MAX_ZERO_WIDTH_ELEMENTS
-		}
+	match MAX_ZERO_WIDTH_BYTES.checked_div(elem_bytes) {
+		None => MAX_ZERO_WIDTH_ELEMENTS,
+		Some(0) => 1,
+		Some(by_mem) if by_mem < MAX_ZERO_WIDTH_ELEMENTS => by_mem,
+		Some(_) => MAX_ZERO_WIDTH_ELEMENTS,
 	}
 }
 
@@ -308,6 +302,18 @@ fn read_varint_u64_at_with_prefix_len(
 	read_varint_u64_at_multibyte(bytes, offset, first)
 }
 
+#[cold]
+fn read_varint_u64_at_multibyte(
+	bytes: &[u8],
+	offset: usize,
+	first: u8,
+) -> BinResult<(u64, usize)> {
+	let slice = &bytes[offset + 1..];
+	let mut reader = BinReader::new(slice);
+	let value = read_varint_u64_multibyte(&mut reader, first)?;
+	Ok((value, 1 + (slice.len() - reader.remaining())))
+}
+
 #[inline]
 pub fn read_len_at_with_prefix_len(
 	bytes: &[u8],
@@ -326,32 +332,6 @@ pub fn read_varint_u32_at_with_prefix_len(
 	let (value, prefix_len) = read_varint_u64_at_with_prefix_len(bytes, offset)?;
 	let val = u32::try_from(value).map_err(|_| length_overflow(value))?;
 	Ok((val, prefix_len))
-}
-
-#[cold]
-fn read_varint_u64_at_multibyte(
-	bytes: &[u8],
-	offset: usize,
-	first: u8,
-) -> BinResult<(u64, usize)> {
-	if first == 0xff {
-		ensure_len_at(bytes, offset, 9)?;
-		let mut arr = [0u8; 8];
-		arr.copy_from_slice(&bytes[offset + 1..offset + 9]);
-		let value = u64::from_be_bytes(arr);
-		if value < MIN_9BYTE_VARINT {
-			return Err(non_canonical_length(value));
-		}
-		return Ok((value, 9));
-	}
-	let tag = first >> 6;
-	let prefix_len = 1usize << tag;
-	ensure_len_at(bytes, offset, prefix_len)?;
-	let mut value = u64::from(first & 0x3f);
-	for byte in &bytes[offset + 1..offset + prefix_len] {
-		value = (value << 8) | u64::from(*byte);
-	}
-	Ok((validate_varint_u64(value, tag)?, prefix_len))
 }
 
 #[inline]

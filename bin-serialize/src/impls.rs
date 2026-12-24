@@ -1390,13 +1390,6 @@ macro_rules! impl_tuple {
 				Ok(cursor - offset)
 			}
 
-			fn deserialize_column(
-				reader: &mut BinReader<'_>,
-				count: usize,
-			) -> BinResult<Vec<Self::DeserTarget>> {
-				Self::deserialize_column_range(reader, count, 0..count)
-			}
-
 			#[allow(non_snake_case)]
 			fn deserialize_column_range(
 				reader: &mut BinReader<'_>,
@@ -1415,7 +1408,7 @@ macro_rules! impl_tuple {
 				let mut out = Vec::with_capacity(range.len());
 				for _ in range {
 					let item = ($($name.next_item()?,)+);
-					// Safe-Rust hint: proves `out.len() < out.capacity()` so LLVM elides `Vec::grow_one`.
+					// Prove spare capacity to LLVM so it can elide Vec::grow_one.
 					if out.len() == out.capacity() {
 						return Err(BinError::LengthOverflow(count as u64));
 					}
@@ -1447,22 +1440,16 @@ macro_rules! impl_tuple {
 
 			#[allow(non_snake_case)]
 			fn deserialize_column_element(
-				bytes: &[u8],
-				offset: usize,
+				reader: &mut BinReader<'_>,
 				count: usize,
 				index: usize,
 			) -> BinResult<Self::DeserTarget> {
-				let mut cursor = offset;
 				$(
-					let ($name, len) = <$name::SequenceAlgorithm as SequenceColumnExt<$name>>::deserialize_column_element_with_len(
-						bytes, cursor, count, index,
+					let mut $name = <$name::SequenceAlgorithm as SequenceColumnExt<$name>>::open_cursor_range(
+						reader, count, index..index + 1,
 					)?;
-					cursor = cursor
-						.checked_add(len)
-						.ok_or(BinError::LengthOverflow(len as u64))?;
 				)+
-				let _ = cursor;
-				Ok(($($name,)+))
+				Ok(($($name.next_item()?,)+))
 			}
 		}
 	};
