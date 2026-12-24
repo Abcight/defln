@@ -59,40 +59,18 @@ pub fn append_reserved_vec(
 
 /// Exact-sized sequential writer over a reserved [`OutputRegion`].
 #[doc(hidden)]
+#[derive(Default)]
 pub struct SliceWriter<'a> {
 	dst: &'a mut [u8],
 	pos: usize,
 }
 
-impl Default for SliceWriter<'_> {
-	#[inline(always)]
-	fn default() -> Self {
-		Self::empty()
-	}
-}
-
 impl<'a> SliceWriter<'a> {
-	#[inline(always)]
-	pub fn empty() -> Self {
-		Self {
-			dst: &mut [],
-			pos: 0,
-		}
-	}
-
 	#[inline(always)]
 	pub fn write_u8(&mut self, byte: u8) {
 		let pos = self.pos;
 		self.dst[pos] = byte;
 		self.pos = pos + 1;
-	}
-
-	#[inline(always)]
-	pub fn write_fixed<const N: usize>(&mut self, bytes: [u8; N]) {
-		let pos = self.pos;
-		let end = pos + N;
-		self.dst[pos..end].copy_from_slice(&bytes);
-		self.pos = end;
 	}
 
 	#[inline(always)]
@@ -166,44 +144,18 @@ impl<'a> SliceWriter<'a> {
 		encode_varint_u64(len as u64, |slice| self.write_bytes(slice));
 	}
 
-	/// Packs `tile_len` booleans LSB-first into `tile_len.div_ceil(8)` bytes.
-	#[inline]
-	pub fn write_bitmask_tile(
-		&mut self,
-		mut bits: impl Iterator<Item = bool>,
-		tile_len: usize,
-	) {
-		self.write_bitmask_bytes(tile_len, |n| {
-			let mut byte = 0u8;
-			for bit in 0..n {
-				byte |= u8::from(bits.next().unwrap_or(false)) << bit;
-			}
-			byte
-		});
-	}
-
 	#[inline]
 	pub(crate) fn write_bitmask_bytes(
 		&mut self,
 		tile_len: usize,
 		mut next_byte: impl FnMut(usize) -> u8,
 	) {
-		if tile_len == 64 {
+		for _ in 0..(tile_len / 64) {
 			let mut out = [0u8; 8];
 			for slot in &mut out {
 				*slot = next_byte(8);
 			}
-			self.write_fixed(out);
-			return;
-		}
-		if tile_len > 64 {
-			for _ in 0..(tile_len / 64) {
-				let mut out = [0u8; 8];
-				for slot in &mut out {
-					*slot = next_byte(8);
-				}
-				self.write_fixed(out);
-			}
+			self.write_bytes(&out);
 		}
 		let tail = tile_len % 64;
 		for _ in 0..(tail / 8) {
@@ -213,26 +165,6 @@ impl<'a> SliceWriter<'a> {
 		if rem > 0 {
 			self.write_u8(next_byte(rem));
 		}
-	}
-
-	#[inline]
-	pub fn write_arrays_iter<T, const N: usize>(
-		&mut self,
-		count: usize,
-		values: impl Iterator<Item = T>,
-		mut to_bytes: impl FnMut(T) -> [u8; N],
-	) {
-		if N == 0 {
-			return;
-		}
-		let byte_len = count * N;
-		let pos = self.pos;
-		let end = pos + byte_len;
-		let (slots, _) = self.dst[pos..end].as_chunks_mut::<N>();
-		for (slot, value) in slots.iter_mut().zip(values) {
-			slot.copy_from_slice(&to_bytes(value));
-		}
-		self.pos = end;
 	}
 
 	#[inline(always)]

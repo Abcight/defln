@@ -8,12 +8,12 @@ use crate::api::{
 	ParColumnCursor, SequenceColumnExt, collect_cursor, sealed,
 };
 use crate::direct::{
-	BitWriter, DirectEncode, DirectLayout, OutputRegion, SliceWriter,
+	BitWriter, DirectEncode, DirectLayout, Finish, OutputRegion, SliceWriter,
 	append_reserved_vec, serialize_direct,
 };
 use crate::error::{BinError, BinResult};
-use crate::format::{WireWidth, ensure_len_at, serialized_len_prefix, write_len};
-use crate::reader::{BinReader, DecodeOptions};
+use crate::format::{WireWidth, serialized_len_prefix, write_len};
+use crate::reader::BinReader;
 
 // ---------------------------------------------------------------------------
 // FixedSequenceAlgorithm
@@ -573,22 +573,6 @@ impl<const N: usize> BinaryArrayAlgorithm<bool, N> for PackedBoolArrayAlgorithm 
 	}
 
 	#[inline]
-	fn serialized_len_at(bytes: &[u8], offset: usize) -> BinResult<usize> {
-		let width = const { N.div_ceil(8) };
-		ensure_len_at(bytes, offset, width)?;
-		Ok(width)
-	}
-
-	#[inline]
-	fn serialized_len_at_with(
-		bytes: &[u8],
-		offset: usize,
-		_options: DecodeOptions,
-	) -> BinResult<usize> {
-		<Self as BinaryArrayAlgorithm<bool, N>>::serialized_len_at(bytes, offset)
-	}
-
-	#[inline]
 	fn skip(reader: &mut BinReader<'_>) -> BinResult<()> {
 		reader.skip(const { N.div_ceil(8) })
 	}
@@ -635,8 +619,8 @@ pub(super) fn write_bitmask_iter(
 	buffer: &mut Vec<u8>,
 ) {
 	append_reserved_vec(buffer, count.div_ceil(8), |region| {
-		let mut w = region.into_writer();
-		w.write_bitmask_tile(bits, count);
+		let mut w = BitWriter::new(region);
+		w.write_bits_tile(bits, count);
 		w.finish();
 	});
 }

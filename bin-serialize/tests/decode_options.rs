@@ -476,6 +476,41 @@ fn zero_width_work_limit_is_configurable_and_bounds_nested_arrays() {
 	#[derive(Debug, PartialEq, BinSerialize)]
 	struct Cache(#[bin_serialize(skip)] [u8; 32]);
 	boundary(vec![Cache([0; 32]), Cache([0; 32])], 64);
+
+	// Parallel struct pre-scan must enforce zero-width limits without double-charging
+	// valid inputs against the shared counter.
+	#[derive(Debug, PartialEq, BinSerialize)]
+	#[bin_serialize(par)]
+	struct ParZeroFields {
+		left: Vec<()>,
+		right: Vec<()>,
+	}
+	let exact_par = ParZeroFields {
+		left: vec![(); 5],
+		right: vec![(); 5],
+	};
+	let exact_par_wire = exact_par.to_bytes();
+	let limit_10 = DecodeOptions::DEFAULT.with_max_zero_width_elements(10);
+	let limit_9 = DecodeOptions::DEFAULT.with_max_zero_width_elements(9);
+	assert_eq!(
+		ParZeroFields::from_bytes_with(&exact_par_wire, limit_10),
+		Ok(ParZeroFields {
+			left: vec![(); 5],
+			right: vec![(); 5],
+		})
+	);
+	assert_eq!(
+		ParZeroFields::from_bytes_par_with(&exact_par_wire, limit_10),
+		Ok(exact_par)
+	);
+	assert_eq!(
+		ParZeroFields::from_bytes_with(&exact_par_wire, limit_9),
+		Err(BinError::ZeroWidthLimitExceeded)
+	);
+	assert_eq!(
+		ParZeroFields::from_bytes_par_with(&exact_par_wire, limit_9),
+		Err(BinError::ZeroWidthLimitExceeded)
+	);
 }
 
 #[test]

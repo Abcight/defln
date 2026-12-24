@@ -142,93 +142,85 @@ fn push_non_path_child_types<'a>(ty: &'a Type, out: &mut Vec<&'a Type>) {
 	}
 }
 
-pub(crate) fn type_mentions_param(root: &Type, params: &HashSet<String>) -> bool {
+fn push_child_types<'a>(
+	ty: &'a Type,
+	children: &mut Vec<&'a Type>,
+	stack: &mut Vec<&'a Type>,
+) {
+	children.clear();
+	match ty {
+		Type::Path(type_path) => {
+			if let Some(qself) = &type_path.qself {
+				children.push(&qself.ty);
+			}
+			let segment_args: Vec<&PathArguments> = type_path
+				.path
+				.segments
+				.iter()
+				.map(|segment| &segment.arguments)
+				.collect();
+			push_path_arg_list(segment_args, children);
+		}
+		_ => push_non_path_child_types(ty, children),
+	}
+	stack.extend(children.drain(..).rev());
+}
+
+fn type_mentions_ident(
+	root: &Type,
+	mut pred: impl FnMut(&syn::Ident) -> bool,
+) -> bool {
 	let mut stack = vec![root];
 	let mut children = Vec::new();
 	while let Some(ty) = stack.pop() {
-		match ty {
-			Type::Path(type_path) => {
-				if type_path.qself.is_none()
-					&& type_path.path.leading_colon.is_none()
-					&& let Some(first) = type_path.path.segments.first()
-					&& params.contains(&first.ident.to_string())
-				{
-					return true;
-				}
-				if let Some(qself) = &type_path.qself {
-					stack.push(&qself.ty);
-				}
-				let segment_args: Vec<&PathArguments> = type_path
-					.path
-					.segments
-					.iter()
-					.map(|segment| &segment.arguments)
-					.collect();
-				children.clear();
-				push_path_arg_list(segment_args, &mut children);
-				stack.extend(children.drain(..).rev());
-			}
-			_ => {
-				children.clear();
-				push_non_path_child_types(ty, &mut children);
-				stack.extend(children.drain(..).rev());
-			}
+		if let Type::Path(type_path) = ty
+			&& type_path.qself.is_none()
+			&& type_path.path.leading_colon.is_none()
+			&& let Some(first) = type_path.path.segments.first()
+			&& pred(&first.ident)
+		{
+			return true;
 		}
+		push_child_types(ty, &mut children, &mut stack);
 	}
 	false
 }
 
+pub(crate) fn type_mentions_param(root: &Type, params: &HashSet<String>) -> bool {
+	type_mentions_ident(root, |ident| params.contains(&ident.to_string()))
+}
+
 fn type_contains_self_keyword(ty: &Type) -> bool {
-	let targets: HashSet<String> = [String::from("Self")].into_iter().collect();
-	type_mentions_param(ty, &targets)
+	type_mentions_ident(ty, |ident| ident == "Self")
 }
 
 fn type_references_self_type(ty: &Type, self_ident: &syn::Ident) -> bool {
-	let targets: HashSet<String> = [String::from("Self"), self_ident.to_string()]
-		.into_iter()
-		.collect();
-	type_mentions_param(ty, &targets)
+	type_mentions_ident(ty, |ident| ident == "Self" || ident == self_ident)
 }
 
 fn collect_bound_targets(root: &Type, params: &HashSet<String>, out: &mut Vec<Type>) {
 	let mut stack = vec![root];
 	let mut children = Vec::new();
 	while let Some(ty) = stack.pop() {
-		match ty {
-			Type::Path(type_path) => {
-				if type_path.qself.is_some() {
-					if type_mentions_param(ty, params)
-						&& !type_contains_self_keyword(ty)
-					{
-						out.push(ty.clone());
-					}
-					continue;
-				}
-				if type_path.path.leading_colon.is_none()
-					&& let Some(first) = type_path.path.segments.first()
-					&& params.contains(&first.ident.to_string())
+		if let Type::Path(type_path) = ty {
+			if type_path.qself.is_some() {
+				if type_mentions_param(ty, params) && !type_contains_self_keyword(ty)
 				{
-					if !type_contains_self_keyword(ty) {
-						out.push(ty.clone());
-					}
-					continue;
+					out.push(ty.clone());
 				}
-				let segment_args: Vec<&PathArguments> = type_path
-					.path
-					.segments
-					.iter()
-					.map(|segment| &segment.arguments)
-					.collect();
-				children.clear();
-				push_path_arg_list(segment_args, &mut children);
-				stack.extend(children.drain(..).rev());
+				continue;
 			}
-			_ => {
-				children.clear();
-				push_non_path_child_types(ty, &mut children);
-				stack.extend(children.drain(..).rev());
+			if type_path.path.leading_colon.is_none()
+				&& let Some(first) = type_path.path.segments.first()
+				&& params.contains(&first.ident.to_string())
+			{
+				if !type_contains_self_keyword(ty) {
+					out.push(ty.clone());
+				}
+				continue;
 			}
 		}
+		push_child_types(ty, &mut children, &mut stack);
 	}
 }
 
@@ -251,69 +243,69 @@ fn is_std_root(ident: &str) -> bool {
 }
 
 fn is_known_std_type_name(name: &str) -> bool {
-	matches!(
-		name,
-		"bool"
-			| "char"
-			| "str"
-			| "u8"
-			| "u16"
-			| "u32"
-			| "u64"
-			| "u128"
-			| "usize"
-			| "i8"
-			| "i16"
-			| "i32"
-			| "i64"
-			| "i128"
-			| "isize"
-			| "f32"
-			| "f64"
-			| "Option"
-			| "Result"
-			| "Box"
-			| "Rc"
-			| "Arc"
-			| "Weak"
-			| "Cow"
-			| "Pin"
-			| "Cell"
-			| "RefCell"
-			| "UnsafeCell"
-			| "OnceCell"
-			| "OnceLock"
-			| "Mutex"
-			| "RwLock"
-			| "ManuallyDrop"
-			| "Wrapping"
-			| "Saturating"
-			| "Reverse"
-			| "ControlFlow"
-			| "Poll"
-			| "PhantomData"
-			| "String"
-			| "Vec"
-			| "VecDeque"
-			| "LinkedList"
-			| "BinaryHeap"
-			| "BTreeMap"
-			| "BTreeSet"
-			| "HashMap"
-			| "HashSet"
-			| "Range"
-			| "RangeFrom"
-			| "RangeTo"
-			| "RangeInclusive"
-			| "RangeToInclusive"
-			| "Duration"
-			| "IpAddr"
-			| "Ipv4Addr"
-			| "Ipv6Addr"
-			| "SocketAddr"
-			| "SocketAddrV4"
-			| "SocketAddrV6"
-	)
+	const STD_NAMES: &[&str] = &[
+		"bool",
+		"char",
+		"str",
+		"u8",
+		"u16",
+		"u32",
+		"u64",
+		"u128",
+		"usize",
+		"i8",
+		"i16",
+		"i32",
+		"i64",
+		"i128",
+		"isize",
+		"f32",
+		"f64",
+		"Option",
+		"Result",
+		"Box",
+		"Rc",
+		"Arc",
+		"Weak",
+		"Cow",
+		"Pin",
+		"Cell",
+		"RefCell",
+		"UnsafeCell",
+		"OnceCell",
+		"OnceLock",
+		"Mutex",
+		"RwLock",
+		"ManuallyDrop",
+		"Wrapping",
+		"Saturating",
+		"Reverse",
+		"ControlFlow",
+		"Poll",
+		"PhantomData",
+		"String",
+		"Vec",
+		"VecDeque",
+		"LinkedList",
+		"BinaryHeap",
+		"BTreeMap",
+		"BTreeSet",
+		"HashMap",
+		"HashSet",
+		"Range",
+		"RangeFrom",
+		"RangeTo",
+		"RangeInclusive",
+		"RangeToInclusive",
+		"Duration",
+		"IpAddr",
+		"Ipv4Addr",
+		"Ipv6Addr",
+		"SocketAddr",
+		"SocketAddrV4",
+		"SocketAddrV6",
+	];
+	STD_NAMES.contains(&name)
 }
 
 fn is_unconditional_std_default(ty: &Type) -> bool {
@@ -368,45 +360,28 @@ fn type_uses_only_std_or_param_paths(root: &Type, params: &HashSet<String>) -> b
 	let mut stack = vec![root];
 	let mut children = Vec::new();
 	while let Some(ty) = stack.pop() {
-		match ty {
-			Type::Path(type_path) => {
-				if type_path.qself.is_some() {
-					return false;
-				}
-				let Some(first) = type_path.path.segments.first() else {
-					return false;
-				};
-				let first_name = first.ident.to_string();
-				let allowed = if type_path.path.segments.len() == 1
-					&& type_path.path.leading_colon.is_none()
-				{
-					params.contains(&first_name)
-						|| is_known_std_type_name(&first_name)
-				} else if is_std_root(&first_name) {
-					true
-				} else {
-					type_path.path.leading_colon.is_none()
-						&& params.contains(&first_name)
-				};
-				if !allowed {
-					return false;
-				}
-				let segment_args: Vec<&PathArguments> = type_path
-					.path
-					.segments
-					.iter()
-					.map(|segment| &segment.arguments)
-					.collect();
-				children.clear();
-				push_path_arg_list(segment_args, &mut children);
-				stack.append(&mut children);
+		if let Type::Path(type_path) = ty {
+			if type_path.qself.is_some() {
+				return false;
 			}
-			_ => {
-				children.clear();
-				push_non_path_child_types(ty, &mut children);
-				stack.append(&mut children);
+			let Some(first) = type_path.path.segments.first() else {
+				return false;
+			};
+			let first_name = first.ident.to_string();
+			let allowed = if type_path.path.segments.len() == 1
+				&& type_path.path.leading_colon.is_none()
+			{
+				params.contains(&first_name) || is_known_std_type_name(&first_name)
+			} else if is_std_root(&first_name) {
+				true
+			} else {
+				type_path.path.leading_colon.is_none() && params.contains(&first_name)
+			};
+			if !allowed {
+				return false;
 			}
 		}
+		push_child_types(ty, &mut children, &mut stack);
 	}
 	true
 }
@@ -456,73 +431,45 @@ fn collect_skipped_default_targets(
 	}
 }
 
-fn reflect_field_types(input: &DeriveInput) -> syn::Result<Vec<Type>> {
-	match &input.data {
-		Data::Struct(data) => {
-			let mut types = Vec::new();
-			for field in &data.fields {
-				if !field_skip_reflect(field)? {
-					types.push(field.ty.clone());
-				}
-			}
-			Ok(types)
-		}
-		Data::Enum(data) => Ok(data
-			.variants
-			.iter()
-			.flat_map(|variant| variant.fields.iter().map(|field| field.ty.clone()))
-			.collect()),
-		Data::Union(_) => Ok(Vec::new()),
-	}
-}
-
 struct SkippedField {
 	ty: Type,
 	vis_covers: bool,
 }
 
-struct SerializeFieldTypes {
-	serialized: Vec<Type>,
+struct FieldTypes {
+	active: Vec<Type>,
 	skipped: Vec<SkippedField>,
 }
 
-fn split_serialize_field_types(
+fn split_field_types(
 	input: &DeriveInput,
-) -> syn::Result<SerializeFieldTypes> {
+	is_skipped: fn(&syn::Field) -> syn::Result<bool>,
+) -> syn::Result<FieldTypes> {
+	let mut active = Vec::new();
+	let mut skipped = Vec::new();
 	match &input.data {
 		Data::Struct(data) => {
-			let mut serialized = Vec::new();
-			let mut skipped = Vec::new();
 			for field in &data.fields {
-				if field_skip_serialize(field)? {
+				if is_skipped(field)? {
 					skipped.push(SkippedField {
 						ty: field.ty.clone(),
 						vis_covers: vis_covers_struct(&field.vis, &input.vis),
 					});
 				} else {
-					serialized.push(field.ty.clone());
+					active.push(field.ty.clone());
 				}
 			}
-			Ok(SerializeFieldTypes {
-				serialized,
-				skipped,
-			})
 		}
-		Data::Enum(data) => Ok(SerializeFieldTypes {
-			serialized: data
-				.variants
-				.iter()
-				.flat_map(|variant| {
-					variant.fields.iter().map(|field| field.ty.clone())
-				})
-				.collect(),
-			skipped: Vec::new(),
-		}),
-		Data::Union(_) => Ok(SerializeFieldTypes {
-			serialized: Vec::new(),
-			skipped: Vec::new(),
-		}),
+		Data::Enum(data) => {
+			active.extend(
+				data.variants
+					.iter()
+					.flat_map(|v| v.fields.iter().map(|f| f.ty.clone())),
+			);
+		}
+		Data::Union(_) => {}
 	}
+	Ok(FieldTypes { active, skipped })
 }
 
 fn apply_bounds(
@@ -598,18 +545,18 @@ pub(crate) fn add_serialize_bounds(
 	parallel_struct_enabled: bool,
 ) -> syn::Result<syn::Generics> {
 	let fields = if options.custom_bounds.is_some() {
-		SerializeFieldTypes {
-			serialized: Vec::new(),
+		FieldTypes {
+			active: Vec::new(),
 			skipped: Vec::new(),
 		}
 	} else {
-		split_serialize_field_types(input)?
+		split_field_types(input, field_skip_serialize)?
 	};
 	Ok(apply_bounds(
 		input,
 		&options.crate_path,
 		&options.custom_bounds,
-		&fields.serialized,
+		&fields.active,
 		&fields.skipped,
 		options.fixed,
 		parallel_struct_enabled,
@@ -624,9 +571,9 @@ pub(crate) fn add_accessor_bounds(
 	if let Some(custom) = &options.custom_bounds {
 		return Ok(apply_custom_bounds(input.generics.clone(), custom));
 	}
-	let fields = split_serialize_field_types(input)?;
+	let fields = split_field_types(input, field_skip_serialize)?;
 	if fields
-		.serialized
+		.active
 		.iter()
 		.any(|ty| type_references_self_type(ty, &input.ident))
 	{
@@ -638,7 +585,7 @@ pub(crate) fn add_accessor_bounds(
 		input,
 		&options.crate_path,
 		&None,
-		&fields.serialized,
+		&fields.active,
 		&[],
 		false,
 		false,
@@ -687,7 +634,7 @@ pub(crate) fn add_reflect_bounds(
 	let fields = if options.custom_bounds.is_some() {
 		Vec::new()
 	} else {
-		reflect_field_types(input)?
+		split_field_types(input, field_skip_reflect)?.active
 	};
 	Ok(apply_bounds(
 		input,

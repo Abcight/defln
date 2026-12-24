@@ -452,6 +452,26 @@ impl<'a> BinReader<'a> {
 		}
 	}
 
+	/// Snapshot current remaining limits for a read-only pre-scan pass (such as
+	/// parallel struct field range discovery) so over-budget inputs are rejected
+	/// upfront without double-charging the parent counters during decode.
+	#[doc(hidden)]
+	#[inline(always)]
+	pub fn scan_child<'b>(&'b self, rest: &'b [u8]) -> BinReader<'b> {
+		let budget = match self.budget.counters() {
+			Some(c) => Budget::Local(Counters {
+				memory: AtomicUsize::new(c.memory.load(Ordering::Relaxed)),
+				zero_width: AtomicU32::new(c.zero_width.load(Ordering::Relaxed)),
+			}),
+			None => Budget::Unlimited,
+		};
+		BinReader {
+			rest,
+			remaining_depth: self.remaining_depth,
+			budget,
+		}
+	}
+
 	#[inline(always)]
 	pub(crate) fn decode_region<T>(
 		&self,
@@ -461,20 +481,11 @@ impl<'a> BinReader<'a> {
 	) -> BinResult<T> {
 		let mut child = self.child(region);
 		child.remaining_depth = remaining_depth;
-		child.read_region(decode)
-	}
-
-	#[inline(always)]
-	pub(crate) fn read_region<T>(
-		&mut self,
-		decode: impl FnOnce(&mut Self) -> BinResult<T>,
-	) -> BinResult<T> {
-		let width = self.remaining();
-		let value = decode(self)?;
-		if !self.is_empty() {
+		let value = decode(&mut child)?;
+		if !child.is_empty() {
 			return Err(BinError::InvalidRegionLength {
-				expected: width.saturating_sub(self.remaining()),
-				actual: width,
+				expected: region.len().saturating_sub(child.remaining()),
+				actual: region.len(),
 			});
 		}
 		Ok(value)

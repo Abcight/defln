@@ -40,6 +40,8 @@ pub(crate) fn expand_fixed_struct(
 	};
 	let serialized_len = quote! { #fixed_total_const };
 	let skip = quote! { reader.skip(#fixed_total_const) };
+	// Force compile-time overflow evaluation of `FixedWidth::WIDTH` on paths that
+	// do not otherwise reference it.
 	let deserialize = if debug_print {
 		let body = expand_declaration_order_deserialize(
 			crate_path, type_ident, &kind, &parsed, false, true,
@@ -166,6 +168,22 @@ fn expand_fixed_region_methods(
 	}
 }
 
+fn emit_reordered_passes<'a>(
+	crate_path: &Path,
+	fields: &[&StructField<'a>],
+	mut step: impl FnMut(&StructField<'a>) -> proc_macro2::TokenStream,
+) -> proc_macro2::TokenStream {
+	let mut fixed_pass = Vec::with_capacity(fields.len());
+	let mut var_pass = Vec::with_capacity(fields.len());
+	for field in fields {
+		let fixed = field_is_fixed(crate_path, field.ty);
+		let body = step(field);
+		fixed_pass.push(quote! { if #fixed { #body } });
+		var_pass.push(quote! { if !#fixed { #body } });
+	}
+	quote! { #(#fixed_pass)* #(#var_pass)* }
+}
+
 pub(crate) fn expand_reordered_struct(
 	crate_path: &Path,
 	type_ident: &syn::Ident,
@@ -178,47 +196,20 @@ pub(crate) fn expand_reordered_struct(
 	let active: Vec<&StructField<'_>> =
 		parsed.iter().filter(|f| !f.skipped).collect();
 
-	let mut fixed_ser = Vec::new();
-	let mut var_ser = Vec::new();
-	let mut len_terms = Vec::new();
-	let mut fixed_skip = Vec::new();
-	let mut var_skip = Vec::new();
-
-	for field in &active {
+	let serialize = emit_reordered_passes(crate_path, &active, |field| {
 		let access = field.access(quote! { self });
-		let ty = field.ty;
-		let fixed = field_is_fixed(crate_path, ty);
-		let skip_step = skip_field_stmt(crate_path, ty);
-		fixed_ser.push(quote! {
-			if #fixed {
-				#crate_path::BinSerialize::serialize(&#access, buffer);
-			}
-		});
-		var_ser.push(quote! {
-			if !#fixed {
-				#crate_path::BinSerialize::serialize(&#access, buffer);
-			}
-		});
-		len_terms.push(quote! {
-			+ #crate_path::BinSerialize::serialized_len(&#access)
-		});
-		fixed_skip.push(quote! {
-			if #fixed {
-				#skip_step
-			}
-		});
-		var_skip.push(quote! {
-			if !#fixed {
-				#skip_step
-			}
-		});
-	}
-
-	let serialize = quote! { #(#fixed_ser)* #(#var_ser)* };
+		quote! { #crate_path::BinSerialize::serialize(&#access, buffer); }
+	});
+	let len_terms = active.iter().map(|field| {
+		let access = field.access(quote! { self });
+		quote! { + #crate_path::BinSerialize::serialized_len(&#access) }
+	});
 	let serialized_len = quote! { 0usize #(#len_terms)* };
+	let skip_passes = emit_reordered_passes(crate_path, &active, |field| {
+		skip_field_stmt(crate_path, field.ty)
+	});
 	let skip = quote! {
-		#(#fixed_skip)*
-		#(#var_skip)*
+		#skip_passes
 		::std::result::Result::Ok(())
 	};
 	let deserialize = expand_reordered_struct_deserialize(
@@ -320,55 +311,50 @@ fn expand_reordered_struct_deserialize(
 	if matches!(kind, StructKind::Unit) {
 		return quote! { ::std::result::Result::Ok(Self) };
 	}
-	let mut slots = Vec::new();
-	let mut fixed_pass = Vec::new();
-	let mut variable_pass = Vec::new();
-	let mut build = Vec::new();
-
-	for field in fields {
-		if field.skipped {
-			build.push(field.init(quote! { ::std::default::Default::default() }));
-			continue;
-		}
+	let active: Vec<&StructField<'_>> =
+		fields.iter().filter(|f| !f.skipped).collect();
+	let slots = active.iter().map(|field| {
 		let slot = format_ident!("__bin_field_{}", field.index);
 		let ty = field.ty;
-		let fixed = field_is_fixed(crate_path, ty);
+		quote! {
+			let mut #slot: ::std::option::Option<#ty> = ::std::option::Option::None;
+		}
+	});
+	let passes = emit_reordered_passes(crate_path, &active, |field| {
+		let slot = format_ident!("__bin_field_{}", field.index);
 		let label = field.label();
 		let decode = deserialize_field_expr(
 			crate_path,
 			type_ident,
 			quote! { #label },
-			ty,
+			field.ty,
 			quote! { reader },
 			use_par,
 			debug_print,
 		);
-		slots.push(quote! {
-			let mut #slot: ::std::option::Option<#ty> = ::std::option::Option::None;
-		});
-		fixed_pass.push(quote! {
-			if #fixed {
-				#slot = ::std::option::Option::Some(#decode);
+		quote! { #slot = ::std::option::Option::Some(#decode); }
+	});
+	let build: Vec<_> = fields
+		.iter()
+		.map(|field| {
+			if field.skipped {
+				field.init(quote! { ::std::default::Default::default() })
+			} else {
+				let slot = format_ident!("__bin_field_{}", field.index);
+				field.init(quote! {
+					#slot.ok_or(#crate_path::BinError::InvalidValue {
+						type_name: ::std::any::type_name::<Self>(),
+						detail: "missing decoded struct field",
+					})?
+				})
 			}
-		});
-		variable_pass.push(quote! {
-			if !#fixed {
-				#slot = ::std::option::Option::Some(#decode);
-			}
-		});
-		build.push(field.init(quote! {
-			#slot.ok_or(#crate_path::BinError::InvalidValue {
-				type_name: ::std::any::type_name::<Self>(),
-				detail: "missing decoded struct field",
-			})?
-		}));
-	}
+		})
+		.collect();
 
 	let constructed = construct_self(kind, &build);
 	quote! {
 		#(#slots)*
-		#(#fixed_pass)*
-		#(#variable_pass)*
+		#passes
 		::std::result::Result::Ok(#constructed)
 	}
 }
@@ -508,7 +494,7 @@ fn expand_parallel_struct_deserialize(
 	quote! {
 		let __bin_bytes = reader.rest();
 		let __bin_parent = &*reader;
-		let mut __bin_scan = __bin_parent.child(__bin_bytes);
+		let mut __bin_scan = __bin_parent.scan_child(__bin_bytes);
 		let __bin_total = __bin_scan.remaining();
 		#(#scan_decls)*
 		#(#scan_fixed_fields)*

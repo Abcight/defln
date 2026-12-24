@@ -24,7 +24,8 @@ use crate::algorithms::{
 use crate::api::{
 	BinSerialize, BinaryArrayAlgorithm, BinarySequenceAlgorithm, ColumnCursor,
 	ColumnarSequence, FixedWidth, ParColumnCursor, SequenceColumnExt,
-	deserialize_column_scanning, skip_collection, skip_value_checked,
+	check_region_len, deserialize_column_scanning, skip_collection,
+	skip_value_checked,
 };
 use crate::direct::{DirectEncode, Finish, append_reserved_vec};
 use crate::error::{BinError, BinResult};
@@ -33,17 +34,6 @@ use crate::format::{
 	write_len,
 };
 use crate::reader::{BinReader, DecodeOptions};
-
-#[inline]
-fn ensure_region_len(bytes: &[u8], expected: usize) -> BinResult<()> {
-	if bytes.len() != expected {
-		return Err(BinError::InvalidRegionLength {
-			expected,
-			actual: bytes.len(),
-		});
-	}
-	Ok(())
-}
 
 // ---------------------------------------------------------------------------
 // Zero-width and fixed-width primitives
@@ -72,7 +62,7 @@ macro_rules! impl_zero_width {
 
 				#[inline]
 				fn encode_region(&self, destination: &mut [u8]) -> BinResult<()> {
-					ensure_region_len(destination, 0)
+					check_region_len(destination.len(), 0)
 				}
 
 				#[inline]
@@ -86,7 +76,7 @@ macro_rules! impl_zero_width {
 
 				#[inline]
 				fn decode_region(bytes: &[u8]) -> BinResult<Self> {
-					ensure_region_len(bytes, 0)?;
+					check_region_len(bytes.len(), 0)?;
 					Ok($val)
 				}
 			}
@@ -125,7 +115,7 @@ macro_rules! impl_fixed_number {
 
 				#[inline(always)]
 				fn encode_region(&self, destination: &mut [u8]) -> BinResult<()> {
-					ensure_region_len(destination, Self::WIDTH)?;
+					check_region_len(destination.len(), Self::WIDTH)?;
 					destination.copy_from_slice(&self.to_le_bytes());
 					Ok(())
 				}
@@ -342,20 +332,6 @@ macro_rules! impl_delegate_bin_serialize {
 			}
 
 			#[inline]
-			fn serialized_len_at(bytes: &[u8], offset: usize) -> BinResult<usize> {
-				<$inner as BinSerialize>::serialized_len_at(bytes, offset)
-			}
-
-			#[inline]
-			fn serialized_len_at_with(
-				bytes: &[u8],
-				offset: usize,
-				options: DecodeOptions,
-			) -> BinResult<usize> {
-				<$inner as BinSerialize>::serialized_len_at_with(bytes, offset, options)
-			}
-
-			#[inline]
 			fn skip(reader: &mut BinReader<'_>) -> BinResult<()> {
 				<$inner as BinSerialize>::skip(reader)
 			}
@@ -410,24 +386,6 @@ impl<T: BinSerialize> BinSerialize for [T] {
 	#[inline]
 	fn serialized_len(&self) -> usize {
 		<T::SequenceAlgorithm as BinarySequenceAlgorithm<T>>::serialized_len(self)
-	}
-
-	#[inline]
-	fn serialized_len_at(bytes: &[u8], offset: usize) -> BinResult<usize> {
-		<T::SequenceAlgorithm as BinarySequenceAlgorithm<T>>::serialized_len_at(
-			bytes, offset,
-		)
-	}
-
-	#[inline]
-	fn serialized_len_at_with(
-		bytes: &[u8],
-		offset: usize,
-		options: DecodeOptions,
-	) -> BinResult<usize> {
-		<T::SequenceAlgorithm as BinarySequenceAlgorithm<T>>::serialized_len_at_with(
-			bytes, offset, options,
-		)
 	}
 
 	#[inline]
@@ -1225,7 +1183,7 @@ macro_rules! impl_fixed_composite {
 
 			#[inline]
 			fn encode_region(&self, destination: &mut [u8]) -> BinResult<()> {
-				ensure_region_len(destination, $width)?;
+				check_region_len(destination.len(), $width)?;
 				$({
 					let $s = self;
 					($get).encode_region(&mut destination[$start..$end])?;
@@ -1244,7 +1202,7 @@ macro_rules! impl_fixed_composite {
 
 			#[inline]
 			fn decode_region(bytes: &[u8]) -> BinResult<Self> {
-				ensure_region_len(bytes, $width)?;
+				check_region_len(bytes.len(), $width)?;
 				$(let $f = <$fty as FixedWidth>::decode_region(&bytes[$start..$end])?;)+
 				let ($($arg,)+) = ($($f,)+);
 				$build

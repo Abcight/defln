@@ -42,6 +42,24 @@ fn read_tags<'a, Clear: BinSerialize, Set: BinSerialize>(
 	Ok((bitmap, clear, set))
 }
 
+#[inline(always)]
+fn bitmap_ones_range(
+	bitmap: &[u8],
+	count: usize,
+	total_ones: usize,
+	range: Range<usize>,
+) -> Range<usize> {
+	let start = count_bitmap_ones(bitmap, range.start);
+	let end = if range.end == count {
+		total_ones
+	} else if range.len() == 1 {
+		start + usize::from(read_bit_at(bitmap, range.start))
+	} else {
+		count_bitmap_ones(bitmap, range.end)
+	};
+	start..end
+}
+
 // ---------------------------------------------------------------------------
 // ColumnarOptionAlgorithm
 // ---------------------------------------------------------------------------
@@ -319,15 +337,7 @@ impl<T: BinSerialize> SequenceColumnExt<Option<T>> for ColumnarOptionAlgorithm {
 		let selected = if range.len() == 1 && !read_bit_at(bitmap, range.start) {
 			0..0
 		} else {
-			let start = count_bitmap_ones(bitmap, range.start);
-			let end = if range.end == count {
-				total
-			} else if range.len() == 1 {
-				start + 1
-			} else {
-				count_bitmap_ones(bitmap, range.end)
-			};
-			start..end
+			bitmap_ones_range(bitmap, count, total, range.clone())
 		};
 		let some_total = selected.len();
 		let inner = if total > 0 {
@@ -637,15 +647,7 @@ impl<T: BinSerialize, E: BinSerialize> SequenceColumnExt<Result<T, E>>
 		range: Range<usize>,
 	) -> BinResult<Self::Cursor<'a>> {
 		let (bitmap, ok_count, err_count) = read_tags::<T, E>(reader, count)?;
-		let err_start = count_bitmap_ones(bitmap, range.start);
-		let err_end = if range.end == count {
-			err_count
-		} else if range.len() == 1 {
-			err_start + usize::from(read_bit_at(bitmap, range.start))
-		} else {
-			count_bitmap_ones(bitmap, range.end)
-		};
-		let err_range = err_start..err_end;
+		let err_range = bitmap_ones_range(bitmap, count, err_count, range.clone());
 		let ok_range = range.start - err_range.start..range.end - err_range.end;
 		let ok_total = ok_range.len();
 		let err_total = err_range.len();
@@ -1003,7 +1005,10 @@ impl<T: UnitEnumColumn> DirectEncode<T> for UnitEnumDirect<T> {
 		T: 'a,
 	{
 		if T::ALL_TAGS_1BYTE {
-			writer.write_arrays_iter(tile_len, values, |v| [v.to_wire_tag() as u8]);
+			let dst = writer.next_slice_mut(tile_len);
+			for (slot, value) in dst.iter_mut().zip(values) {
+				*slot = value.to_wire_tag() as u8;
+			}
 		} else {
 			for v in values {
 				writer.write_quic_len(v.to_wire_tag() as usize);
@@ -1152,13 +1157,6 @@ impl<T: UnitEnumColumn> SequenceColumnExt<T> for UnitEnumSequenceAlgorithm {
 		range: Range<usize>,
 	) -> BinResult<Self::Cursor<'a>> {
 		let cursor = Self::open_cursor(reader, count)?;
-		if cursor.all_1byte {
-			return Ok(UnitEnumCursor {
-				tags: &cursor.tags[range],
-				all_1byte: true,
-				_marker: PhantomData,
-			});
-		}
 		split_par_cursor_range(cursor, reader, count, range)
 	}
 
