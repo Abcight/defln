@@ -1,5 +1,5 @@
 use std::ops::{Deref, DerefMut};
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::error::{BinError, BinResult};
 use crate::format::MAX_ZERO_WIDTH_ELEMENTS;
@@ -113,7 +113,7 @@ impl DecodeOptions {
 
 struct Counters {
 	memory: AtomicUsize,
-	zero_width: AtomicU32,
+	zero_width: AtomicUsize,
 }
 
 // Children borrow the root counters for the duration of a scoped decode.
@@ -145,12 +145,6 @@ fn unexpected_eof(needed: usize, remaining: usize) -> BinError {
 #[inline(never)]
 fn max_depth_exceeded() -> BinError {
 	BinError::MaxDepthExceeded
-}
-
-#[cold]
-#[inline(never)]
-fn zero_width_limit_exceeded() -> BinError {
-	BinError::ZeroWidthLimitExceeded
 }
 
 /// A validated collection count and a conservative initial capacity hint.
@@ -239,16 +233,20 @@ fn array_bytes<T>(count: usize) -> BinResult<usize> {
 }
 
 #[inline]
-fn charge_memory_atomic(counter: &AtomicUsize, bytes: usize) -> BinResult<()> {
-	if bytes == 0 {
+fn charge_atomic(
+	counter: &AtomicUsize,
+	amount: usize,
+	error: BinError,
+) -> BinResult<()> {
+	if amount == 0 {
 		return Ok(());
 	}
 	counter
 		.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-			n.checked_sub(bytes)
+			n.checked_sub(amount)
 		})
 		.map(|_| ())
-		.map_err(|_| BinError::MemoryLimitExceeded)
+		.map_err(|_| error)
 }
 
 impl<'a> BinReader<'a> {
@@ -270,32 +268,19 @@ impl<'a> BinReader<'a> {
 	/// Starts a new budget. All reads from this reader share that budget.
 	#[inline(always)]
 	pub fn with_options(bytes: &'a [u8], options: DecodeOptions) -> Self {
-		match options {
-			DecodeOptions::Configured {
-				max_recursion_depth,
-				max_memory_bytes,
-				max_zero_width_elements,
-			} => {
-				let zw = u32::try_from(max_zero_width_elements).unwrap_or(u32::MAX);
-				let budget = if max_memory_bytes == usize::MAX && zw == u32::MAX {
-					Budget::Unlimited
-				} else {
-					Budget::Local(Counters {
-						memory: AtomicUsize::new(max_memory_bytes),
-						zero_width: AtomicU32::new(zw),
-					})
-				};
-				Self {
-					rest: bytes,
-					remaining_depth: max_recursion_depth,
-					budget,
-				}
-			}
-			DecodeOptions::Trusted => Self {
-				rest: bytes,
-				remaining_depth: u32::MAX,
-				budget: Budget::Unlimited,
-			},
+		let (remaining_depth, memory, zero_width) = options.into_parts();
+		let budget = if memory == usize::MAX && zero_width == usize::MAX {
+			Budget::Unlimited
+		} else {
+			Budget::Local(Counters {
+				memory: AtomicUsize::new(memory),
+				zero_width: AtomicUsize::new(zero_width),
+			})
+		};
+		Self {
+			rest: bytes,
+			remaining_depth,
+			budget,
 		}
 	}
 
@@ -310,7 +295,9 @@ impl<'a> BinReader<'a> {
 					.ok_or(BinError::MemoryLimitExceeded)?;
 				Ok(())
 			}
-			Budget::Shared(c) => charge_memory_atomic(&c.memory, bytes),
+			Budget::Shared(c) => {
+				charge_atomic(&c.memory, bytes, BinError::MemoryLimitExceeded)
+			}
 			Budget::Unlimited => Ok(()),
 		}
 	}
@@ -321,7 +308,7 @@ impl<'a> BinReader<'a> {
 		let Some(c) = self.budget.counters() else {
 			return Ok(());
 		};
-		charge_memory_atomic(&c.memory, bytes)
+		charge_atomic(&c.memory, bytes, BinError::MemoryLimitExceeded)
 	}
 
 	#[doc(hidden)]
@@ -405,16 +392,10 @@ impl<'a> BinReader<'a> {
 		let Some(c) = self.budget.counters() else {
 			return Ok(());
 		};
-		if len == 0 || c.zero_width.load(Ordering::Relaxed) == u32::MAX {
+		if c.zero_width.load(Ordering::Relaxed) == usize::MAX {
 			return Ok(());
 		}
-		let amount = u32::try_from(len).map_err(|_| zero_width_limit_exceeded())?;
-		c.zero_width
-			.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-				n.checked_sub(amount)
-			})
-			.map(|_| ())
-			.map_err(|_| zero_width_limit_exceeded())
+		charge_atomic(&c.zero_width, len, BinError::ZeroWidthLimitExceeded)
 	}
 
 	#[doc(hidden)]
@@ -423,14 +404,11 @@ impl<'a> BinReader<'a> {
 		match &mut self.budget {
 			Budget::Local(c) => {
 				let remaining = c.zero_width.get_mut();
-				if len == 0 || *remaining == u32::MAX {
-					return Ok(());
+				if *remaining != usize::MAX {
+					*remaining = remaining
+						.checked_sub(len)
+						.ok_or(BinError::ZeroWidthLimitExceeded)?;
 				}
-				let amount =
-					u32::try_from(len).map_err(|_| zero_width_limit_exceeded())?;
-				*remaining = remaining
-					.checked_sub(amount)
-					.ok_or_else(zero_width_limit_exceeded)?;
 				Ok(())
 			}
 			Budget::Shared(_) => self.charge_zero_width(len),
@@ -461,7 +439,7 @@ impl<'a> BinReader<'a> {
 		let budget = match self.budget.counters() {
 			Some(c) => Budget::Local(Counters {
 				memory: AtomicUsize::new(c.memory.load(Ordering::Relaxed)),
-				zero_width: AtomicU32::new(c.zero_width.load(Ordering::Relaxed)),
+				zero_width: AtomicUsize::new(c.zero_width.load(Ordering::Relaxed)),
 			}),
 			None => Budget::Unlimited,
 		};

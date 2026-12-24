@@ -86,6 +86,38 @@ fn row_bitmaps_follow_unaligned_ranges_and_parallel_chunks() {
 }
 
 #[test]
+fn nested_length_tables_split_at_the_same_row_as_the_payload() {
+	#[derive(Debug, PartialEq, BinSerialize)]
+	#[bin_serialize(par)]
+	struct Row {
+		labels: Vec<String>,
+	}
+	let rows: Vec<_> = (0..1024)
+		.map(|i| Row {
+			labels: match i {
+				511 => vec![format!("left-{i}"); 64],
+				512 => Vec::new(),
+				513 => vec!["right".repeat(4_000)],
+				_ => vec![format!("row-{i}"), "é".repeat(64)],
+			},
+		})
+		.collect();
+	let bytes = rows.to_bytes();
+	for (i, row) in rows.iter().enumerate().skip(510).take(5) {
+		assert_eq!(deserialize_vec_element::<Row>(&bytes, i).as_ref(), Ok(row));
+	}
+	#[cfg(feature = "parallel")]
+	let decoded = rayon::ThreadPoolBuilder::new()
+		.num_threads(2)
+		.build()
+		.unwrap()
+		.install(|| Vec::<Row>::from_bytes_par(&bytes));
+	#[cfg(not(feature = "parallel"))]
+	let decoded = Vec::<Row>::from_bytes_par(&bytes);
+	assert_eq!(decoded.unwrap(), rows);
+}
+
+#[test]
 fn nested_option_runs_ignore_bits_outside_the_selected_rows() {
 	// The first row ends inside a byte containing values for the next row.
 	// The final byte has nonzero padding, which must never consume a value.

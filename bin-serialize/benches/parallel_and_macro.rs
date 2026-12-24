@@ -212,6 +212,31 @@ fn main() {
 // 5a. #[bin_serialize(par)] crossover: best case vs adversarial cases
 // ---------------------------------------------------------------------------
 
+#[derive(BinSerialize)]
+#[bin_serialize(par)]
+struct LabelRow {
+	labels: Vec<String>,
+}
+
+#[divan::bench]
+fn nested_labels_bin_serialize_par(bencher: Bencher) {
+	let rows: Vec<_> = (0..4096)
+		.map(|i| LabelRow {
+			labels: match i % 16 {
+				0 => Vec::new(),
+				1 => vec!["tag".into(); 64],
+				_ => vec![format!("row-{i}"), "x".repeat(80)],
+			},
+		})
+		.collect();
+	let bytes = to_bytes(&rows);
+	bencher
+		.counter(ItemsCount::new(rows.len()))
+		.bench_local(|| {
+			from_bytes_par::<Vec<LabelRow>>(black_box(&bytes)).expect("decode")
+		});
+}
+
 #[divan::bench_group(name = "par_best_case_4_heavy_fields")]
 mod par_best_case {
 	use super::*;

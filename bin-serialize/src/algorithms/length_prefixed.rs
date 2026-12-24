@@ -245,7 +245,7 @@ impl DirectEncode<String> for Lengths {
 		self.split(dst, count, OutputRegion::into_writer)
 	}
 
-	#[inline]
+	#[inline(always)]
 	fn write_tile<'a>(
 		writer: &mut Self::Writer<'_>,
 		values: impl Iterator<Item = &'a String> + Clone,
@@ -260,14 +260,7 @@ impl DirectEncode<String> for Lengths {
 			}
 		} else {
 			for value in values {
-				let bytes = value.as_bytes();
-				if bytes.len() <= 0x3f {
-					writer.lengths.write_u8(bytes.len() as u8);
-					writer.data.write_short_bytes(bytes);
-				} else {
-					writer.lengths.write_quic_len(bytes.len());
-					writer.data.write_bytes(bytes);
-				}
+				Self::write_one(writer, value);
 			}
 		}
 	}

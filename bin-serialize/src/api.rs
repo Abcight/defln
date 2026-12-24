@@ -774,6 +774,21 @@ pub trait UnitEnumColumn: BinSerialize<DeserTarget = Self> + Sized {
 #[inline(always)]
 pub fn assert_send<T: Send>() {}
 
+#[cfg(feature = "parallel")]
+#[inline]
+fn parallel_chunk_size(count: usize, wire_bytes: usize) -> Option<usize> {
+	if count < 512 || wire_bytes < 128 * 1024 {
+		return None;
+	}
+	let threads = rayon::current_num_threads();
+	if threads <= 1 {
+		return None;
+	}
+	// Round to whole bitmap words, with at least four words per chunk.
+	let rows = (count / threads).div_ceil(64).max(4) * 64;
+	(rows < count).then_some(rows)
+}
+
 /// Iteratively splits a parallel column cursor into row chunks and decodes them
 /// in parallel when the `parallel` feature is enabled and the workload exceeds
 /// the parallelism threshold; otherwise decodes sequentially in a single allocation.
@@ -794,43 +809,33 @@ where
 	D: Fn(C, usize) -> BinResult<Vec<T>> + Sync,
 {
 	#[cfg(feature = "parallel")]
-	{
+	if let Some(chunk_size) = parallel_chunk_size(count, wire_bytes) {
 		use rayon::prelude::*;
 
-		const PAR_MIN_ROWS: usize = 512;
-		const PAR_MIN_BYTES: usize = 128 * 1024;
-		if count >= PAR_MIN_ROWS && wire_bytes >= PAR_MIN_BYTES {
-			let threads = rayon::current_num_threads().max(1);
-			if threads > 1 {
-				let chunk_size = (count / threads).div_ceil(64).max(4) * 64;
-				if count > chunk_size {
-					let num_chunks = count.div_ceil(chunk_size);
-					let mut chunks = reader.alloc_vec(num_chunks)?;
-					reader.charge_array::<Vec<T>>(num_chunks)?;
-					let mut remaining = cursor;
-					let mut rem_count = count;
-					while rem_count > chunk_size {
-						let (left, right) = split(remaining, chunk_size)?;
-						chunks.push((left, chunk_size));
-						remaining = right;
-						rem_count -= chunk_size;
-					}
-					chunks.push((remaining, rem_count));
-
-					let parts: BinResult<Vec<Vec<T>>> = chunks
-						.into_par_iter()
-						.map(|(c, n)| decode_chunk(c, n))
-						.collect();
-					let parts = parts?;
-					let mut out = reader.alloc_vec(count)?;
-					for part in parts {
-						out.extend(part);
-					}
-					return Ok(out);
-				}
-			}
+		let num_chunks = count.div_ceil(chunk_size);
+		let mut chunks = reader.alloc_vec(num_chunks)?;
+		reader.charge_array::<Vec<T>>(num_chunks)?;
+		let mut remaining = cursor;
+		let mut rows = count;
+		while rows > chunk_size {
+			let (left, right) = split(remaining, chunk_size)?;
+			chunks.push((left, chunk_size));
+			remaining = right;
+			rows -= chunk_size;
 		}
+		chunks.push((remaining, rows));
+
+		let parts = chunks
+			.into_par_iter()
+			.map(|(chunk, len)| decode_chunk(chunk, len))
+			.collect::<BinResult<Vec<_>>>()?;
+		let mut out = reader.alloc_vec(count)?;
+		for part in parts {
+			out.extend(part);
+		}
+		return Ok(out);
 	}
+	#[cfg(not(feature = "parallel"))]
 	let _ = (reader, wire_bytes, split);
 	decode_chunk(cursor, count)
 }

@@ -75,14 +75,9 @@ impl<'a> SliceWriter<'a> {
 
 	#[inline(always)]
 	pub fn write_bytes(&mut self, src: &[u8]) {
-		let len = src.len();
-		if len == 0 {
-			return;
+		if !src.is_empty() {
+			self.next_slice_mut(src.len()).copy_from_slice(src);
 		}
-		let pos = self.pos;
-		let end = pos + len;
-		self.dst[pos..end].copy_from_slice(src);
-		self.pos = end;
 	}
 
 	#[inline(always)]
@@ -113,9 +108,7 @@ impl<'a> SliceWriter<'a> {
 	#[inline(always)]
 	pub fn write_short_bytes(&mut self, src: &[u8]) {
 		let len = src.len();
-		let pos = self.pos;
-		let end = pos + len;
-		let dst = &mut self.dst[pos..end];
+		let dst = self.next_slice_mut(len);
 		if len >= 16 {
 			let (sc, _) = src.as_chunks::<16>();
 			let (dc, _) = dst.as_chunks_mut::<16>();
@@ -136,7 +129,6 @@ impl<'a> SliceWriter<'a> {
 		} else if let (Some(&b), Some(slot)) = (src.first(), dst.first_mut()) {
 			*slot = b;
 		}
-		self.pos = end;
 	}
 
 	#[inline(always)]

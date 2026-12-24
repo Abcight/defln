@@ -720,6 +720,19 @@ mod string_cliffs {
 mod malformed_rejection {
 	use super::*;
 
+	#[divan::bench]
+	fn zero_width_limit_bin_serialize(bencher: Bencher) {
+		let mut bytes = Vec::new();
+		bin_serialize::__private::write_len(
+			&mut bytes,
+			bin_serialize::MAX_ZERO_WIDTH_ELEMENTS + 1,
+		);
+		assert!(Vec::<()>::serialized_len_at(&bytes, 0).is_err());
+		bencher.bench_local(|| {
+			black_box(Vec::<()>::serialized_len_at(black_box(&bytes), 0))
+		});
+	}
+
 	/// Tiny 16-byte buffer claiming maximum possible Vec<u64> length.
 	#[divan::bench]
 	fn huge_len_prefix_bin_serialize(bencher: Bencher) {

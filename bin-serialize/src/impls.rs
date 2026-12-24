@@ -30,8 +30,7 @@ use crate::api::{
 use crate::direct::{DirectEncode, Finish, append_reserved_vec};
 use crate::error::{BinError, BinResult};
 use crate::format::{
-	WireWidth, bounded_capacity_for, read_len, serialized_len_prefix, skip_bytes,
-	write_len,
+	WireWidth, read_len, serialized_len_prefix, skip_bytes, write_len,
 };
 use crate::reader::{BinReader, DecodeOptions};
 
@@ -833,13 +832,13 @@ fn deserialize_collection<T, C>(
 	mut insert: impl FnMut(&mut C, T),
 ) -> BinResult<C> {
 	let mut reader = reader.enter_nested()?;
-	let len = reader.read_count::<T>(width)?.len();
+	let count = reader.read_count::<T>(width)?;
+	let len = count.len();
 	if len == 0 {
 		return Ok(items);
 	}
 	reader.charge_memory_mut(bytes_for(len)?)?;
-	let mut reserved =
-		bounded_capacity_for::<T>(len, width, reader.remaining()).max(1);
+	let mut reserved = count.initial_capacity().max(1);
 	try_reserve(&mut items, reserved)?;
 	for i in 0..len {
 		if i == reserved {

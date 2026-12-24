@@ -420,6 +420,32 @@ fn last_nested_row_does_not_retain_whole_column_allocation() {
 }
 
 #[test]
+#[cfg(target_pointer_width = "64")]
+fn large_zero_width_limits_remain_finite_and_shared() {
+	for limit in [u32::MAX as usize, 1 << 32, 1 << 40] {
+		let options = DecodeOptions::DEFAULT.with_max_zero_width_elements(limit);
+		let mut bytes = Vec::new();
+		bin_serialize::__private::write_len(&mut bytes, limit + 1);
+		assert_eq!(
+			Vec::<()>::serialized_len_at_with(&bytes, 0, options),
+			Err(BinError::ZeroWidthLimitExceeded)
+		);
+
+		let mut reader = BinReader::with_options(&[], options);
+		reader.charge_zero_width_mut(limit - 1).unwrap();
+		reader.child(&[]).charge_zero_width(1).unwrap();
+		assert_eq!(
+			reader.charge_zero_width_mut(1),
+			Err(BinError::ZeroWidthLimitExceeded)
+		);
+		assert_eq!(
+			reader.charge_zero_width(1),
+			Err(BinError::ZeroWidthLimitExceeded)
+		);
+	}
+}
+
+#[test]
 fn zero_width_work_limit_is_configurable_and_bounds_nested_arrays() {
 	let wire = vec![(); MAX_ZERO_WIDTH_ELEMENTS + 1].to_bytes();
 	assert_eq!(
