@@ -232,15 +232,141 @@ fn collect_bound_targets(root: &Type, params: &HashSet<String>, out: &mut Vec<Ty
 	}
 }
 
+fn vis_covers_struct(
+	field_vis: &syn::Visibility,
+	struct_vis: &syn::Visibility,
+) -> bool {
+	match (struct_vis, field_vis) {
+		(syn::Visibility::Inherited, _) | (_, syn::Visibility::Public(_)) => true,
+		(syn::Visibility::Restricted(s), syn::Visibility::Restricted(f)) => {
+			s.path.to_token_stream().to_string()
+				== f.path.to_token_stream().to_string()
+		}
+		_ => false,
+	}
+}
+
+fn is_std_root(ident: &str) -> bool {
+	matches!(ident, "std" | "core" | "alloc")
+}
+
+fn is_known_std_type_name(name: &str) -> bool {
+	matches!(
+		name,
+		"bool"
+			| "char" | "str" | "u8" | "u16" | "u32" | "u64" | "u128" | "usize"
+			| "i8" | "i16" | "i32" | "i64" | "i128" | "isize" | "f32" | "f64"
+			| "Option" | "Result" | "Box" | "Rc" | "Arc" | "Weak" | "Cow" | "Pin"
+			| "Cell" | "RefCell" | "UnsafeCell" | "OnceCell" | "OnceLock"
+			| "Mutex" | "RwLock" | "ManuallyDrop" | "Wrapping" | "Saturating"
+			| "Reverse" | "ControlFlow" | "Poll" | "PhantomData" | "String"
+			| "Vec" | "VecDeque" | "LinkedList" | "BinaryHeap" | "BTreeMap"
+			| "BTreeSet" | "HashMap" | "HashSet" | "Range" | "RangeFrom"
+			| "RangeTo" | "RangeInclusive" | "RangeToInclusive" | "Duration"
+			| "IpAddr" | "Ipv4Addr" | "Ipv6Addr" | "SocketAddr" | "SocketAddrV4"
+			| "SocketAddrV6"
+	)
+}
+
+fn is_unconditional_std_default(ty: &Type) -> bool {
+	let Type::Path(type_path) = ty else {
+		return false;
+	};
+	if type_path.qself.is_some() {
+		return false;
+	}
+	let Some(first) = type_path.path.segments.first() else {
+		return false;
+	};
+	let Some(last) = type_path.path.segments.last() else {
+		return false;
+	};
+	let is_std_path =
+		type_path.path.segments.len() == 1 || is_std_root(&first.ident.to_string());
+	if !is_std_path {
+		return false;
+	}
+	let name = last.ident.to_string();
+	if matches!(
+		name.as_str(),
+		"Option"
+			| "Vec" | "VecDeque" | "LinkedList" | "BinaryHeap" | "BTreeMap"
+			| "BTreeSet" | "PhantomData" | "Weak" | "OnceCell" | "OnceLock"
+	) {
+		return true;
+	}
+	// HashMap<K, V> and HashSet<T> without a custom hasher S use RandomState: Default.
+	let type_arg_count = match &last.arguments {
+		PathArguments::AngleBracketed(angle) => angle
+			.args
+			.iter()
+			.filter(|arg| matches!(arg, GenericArgument::Type(_)))
+			.count(),
+		_ => 0,
+	};
+	(name == "HashMap" && type_arg_count == 2)
+		|| (name == "HashSet" && type_arg_count == 1)
+}
+
+fn type_uses_only_std_or_param_paths(root: &Type, params: &HashSet<String>) -> bool {
+	let mut stack = vec![root];
+	let mut children = Vec::new();
+	while let Some(ty) = stack.pop() {
+		match ty {
+			Type::Path(type_path) => {
+				if type_path.qself.is_some() {
+					return false;
+				}
+				let Some(first) = type_path.path.segments.first() else {
+					return false;
+				};
+				let first_name = first.ident.to_string();
+				let allowed = if type_path.path.segments.len() == 1
+					&& type_path.path.leading_colon.is_none()
+				{
+					params.contains(&first_name)
+						|| is_known_std_type_name(&first_name)
+				} else if is_std_root(&first_name) {
+					true
+				} else {
+					type_path.path.leading_colon.is_none()
+						&& params.contains(&first_name)
+				};
+				if !allowed {
+					return false;
+				}
+				let segment_args: Vec<&PathArguments> = type_path
+					.path
+					.segments
+					.iter()
+					.map(|segment| &segment.arguments)
+					.collect();
+				children.clear();
+				push_path_arg_list(segment_args, &mut children);
+				stack.append(&mut children);
+			}
+			_ => {
+				children.clear();
+				push_non_path_child_types(ty, &mut children);
+				stack.append(&mut children);
+			}
+		}
+	}
+	true
+}
+
 /// Collects `Default` bound targets for `#[bin_serialize(skip)]` fields.
 ///
-/// Only bare type parameters (`U`), associated types (`T::Cache`, `<T as Trait>::Cache`),
-/// and their direct appearances inside tuples/arrays are bounded automatically. Composite
-/// container paths (`Option<T>`, `PhantomData<T>`, `Vec<T>`, `PrivateCache<T>`) are left
-/// unbounded so they neither over-constrain unconditional `Default` containers nor leak
-/// private types into public `where` clauses.
+/// Unconditional `std` defaults (`Option<T>`, `Vec<T>`, `PhantomData<T>`, etc.)
+/// are left unbounded. Conditional generic wrappers (`Box<T>`, `Arc<Mutex<T>>`,
+/// `Box<[T]>`, `HashMap<K, V, S>`, or user wrappers visible at the struct's
+/// visibility) receive a direct `FieldTy: Default` bound so they neither fail
+/// with `E0277`, over-constrain inner parameters, nor leak private types into
+/// public `where` clauses.
 fn collect_skipped_default_targets(
 	root: &Type,
+	vis_covers: bool,
+	self_ident: &syn::Ident,
 	params: &HashSet<String>,
 	out: &mut Vec<Type>,
 ) {
@@ -252,18 +378,21 @@ fn collect_skipped_default_targets(
 			Type::Tuple(tuple) => stack.extend(tuple.elems.iter().rev()),
 			Type::Array(array) => stack.push(&array.elem),
 			Type::Path(type_path) => {
-				if type_path.qself.is_some() {
-					if type_mentions_param(ty, params)
-						&& !type_contains_self_keyword(ty)
-					{
-						out.push(ty.clone());
-					}
+				if !type_mentions_param(ty, params)
+					|| type_references_self_type(ty, self_ident)
+					|| is_unconditional_std_default(ty)
+				{
 					continue;
 				}
-				if type_path.path.leading_colon.is_none()
-					&& let Some(first) = type_path.path.segments.first()
-					&& params.contains(&first.ident.to_string())
-					&& !type_contains_self_keyword(ty)
+				if type_path.qself.is_some()
+					|| (type_path.path.leading_colon.is_none()
+						&& type_path
+							.path
+							.segments
+							.first()
+							.is_some_and(|first| params.contains(&first.ident.to_string())))
+					|| vis_covers
+					|| type_uses_only_std_or_param_paths(ty, params)
 				{
 					out.push(ty.clone());
 				}
@@ -293,44 +422,65 @@ fn reflect_field_types(input: &DeriveInput) -> syn::Result<Vec<Type>> {
 	}
 }
 
+struct SkippedField {
+	ty: Type,
+	vis_covers: bool,
+}
+
+struct SerializeFieldTypes {
+	serialized: Vec<Type>,
+	skipped: Vec<SkippedField>,
+}
+
 fn split_serialize_field_types(
 	input: &DeriveInput,
-) -> syn::Result<(Vec<Type>, Vec<Type>)> {
+) -> syn::Result<SerializeFieldTypes> {
 	match &input.data {
 		Data::Struct(data) => {
 			let mut serialized = Vec::new();
 			let mut skipped = Vec::new();
 			for field in &data.fields {
 				if field_skip_serialize(field)? {
-					skipped.push(field.ty.clone());
+					skipped.push(SkippedField {
+						ty: field.ty.clone(),
+						vis_covers: vis_covers_struct(&field.vis, &input.vis),
+					});
 				} else {
 					serialized.push(field.ty.clone());
 				}
 			}
-			Ok((serialized, skipped))
+			Ok(SerializeFieldTypes {
+				serialized,
+				skipped,
+			})
 		}
-		Data::Enum(data) => Ok((
-			data.variants
+		Data::Enum(data) => Ok(SerializeFieldTypes {
+			serialized: data
+				.variants
 				.iter()
 				.flat_map(|variant| {
 					variant.fields.iter().map(|field| field.ty.clone())
 				})
 				.collect(),
-			Vec::new(),
-		)),
-		Data::Union(_) => Ok((Vec::new(), Vec::new())),
+			skipped: Vec::new(),
+		}),
+		Data::Union(_) => Ok(SerializeFieldTypes {
+			serialized: Vec::new(),
+			skipped: Vec::new(),
+		}),
 	}
 }
 
 fn apply_bounds(
-	mut generics: syn::Generics,
+	input: &DeriveInput,
 	crate_path: &syn::Path,
 	custom_bounds: &Option<Vec<syn::WherePredicate>>,
 	field_types: &[Type],
-	skipped_types: &[Type],
+	skipped_types: &[SkippedField],
 	add_fixed: bool,
 	add_send: bool,
 ) -> syn::Generics {
+	let mut generics = input.generics.clone();
 	if let Some(custom) = custom_bounds {
 		return apply_custom_bounds(generics, custom);
 	}
@@ -343,8 +493,14 @@ fn apply_bounds(
 		collect_bound_targets(ty, &type_params, &mut targets);
 	}
 	let mut skipped_targets = Vec::new();
-	for ty in skipped_types {
-		collect_skipped_default_targets(ty, &type_params, &mut skipped_targets);
+	for skipped in skipped_types {
+		collect_skipped_default_targets(
+			&skipped.ty,
+			skipped.vis_covers,
+			&input.ident,
+			&type_params,
+			&mut skipped_targets,
+		);
 	}
 	if targets.is_empty() && skipped_targets.is_empty() {
 		return generics;
@@ -387,17 +543,20 @@ pub(crate) fn add_serialize_bounds(
 	options: &SerializeTypeOptions,
 	parallel_struct_enabled: bool,
 ) -> syn::Result<syn::Generics> {
-	let (serialized, skipped) = if options.custom_bounds.is_some() {
-		(Vec::new(), Vec::new())
+	let fields = if options.custom_bounds.is_some() {
+		SerializeFieldTypes {
+			serialized: Vec::new(),
+			skipped: Vec::new(),
+		}
 	} else {
 		split_serialize_field_types(input)?
 	};
 	Ok(apply_bounds(
-		input.generics.clone(),
+		input,
 		&options.crate_path,
 		&options.custom_bounds,
-		&serialized,
-		&skipped,
+		&fields.serialized,
+		&fields.skipped,
 		options.fixed,
 		parallel_struct_enabled,
 	))
@@ -411,20 +570,21 @@ pub(crate) fn add_accessor_bounds(
 	if let Some(custom) = &options.custom_bounds {
 		return Ok(apply_custom_bounds(input.generics.clone(), custom));
 	}
-	let (serialized, _) = split_serialize_field_types(input)?;
-	if serialized
+	let fields = split_serialize_field_types(input)?;
+	if fields
+		.serialized
 		.iter()
 		.any(|ty| type_references_self_type(ty, &input.ident))
 	{
-		// Accessors invoke `<FieldTy as BinSerialize>::serialized_len_at`, which for
+		// Accessors invoke `<FieldTy as BinSerialize>::skip`, which for
 		// self-referential fields depends on `Self: BinSerialize` and its full bounds.
 		return add_serialize_bounds(input, options, parallel_struct_enabled);
 	}
 	Ok(apply_bounds(
-		input.generics.clone(),
+		input,
 		&options.crate_path,
 		&None,
-		&serialized,
+		&fields.serialized,
 		&[],
 		false,
 		false,
@@ -476,7 +636,7 @@ pub(crate) fn add_reflect_bounds(
 		reflect_field_types(input)?
 	};
 	Ok(apply_bounds(
-		input.generics.clone(),
+		input,
 		&options.crate_path,
 		&options.custom_bounds,
 		&fields,

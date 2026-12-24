@@ -34,12 +34,17 @@ use syn::{DeriveInput, parse_macro_input};
 /// - `#[bin_serialize(par)]` — opt-in parallel field decoding inside
 ///   `deserialize_par` / `from_bytes_par` (structs only).
 /// - `#[bin_serialize(skip)]` — omit a struct field from the wire format and
-///   populate it with `Default::default()` on deserialization.
+///   populate it with `Default::default()` on deserialization. `Default` bounds
+///   are inferred automatically for generic fields, standard conditional
+///   wrappers (such as `Box<T>` or `HashMap<K, V, S>`), and wrappers visible at
+///   the struct's visibility; for private conditional-`Default` wrappers inside a
+///   more visible struct, use `#[bin_serialize(bound = "...")]`.
 /// - `#[bin_serialize(no_accessor)]` — suppress generated `deserialize_<field>`
 ///   and `deserialize_column_<field>` accessors for a struct field.
 /// - `#[bin_serialize(accessor = "name")]` — override the generated accessor
 ///   suffix (`deserialize_<name>` / `deserialize_column_<name>`) for a struct
 ///   field to avoid method-name collisions (e.g. fields `x` and `column_x`).
+///   Raw identifiers such as `"r#type"` are accepted and normalized.
 /// - `#[bin_serialize(bound = "...")]` — override automatically inferred `where`
 ///   bounds (`bound = ""` suppresses automatic bounds).
 /// - `#[bin_serialize(crate = path)]` — override the path to the `bin_serialize`

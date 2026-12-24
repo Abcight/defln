@@ -435,7 +435,7 @@ impl<T: BinSerialize> BinarySequenceAlgorithm<Option<T>> for ColumnarOptionAlgor
 	fn serialize(values: &[Option<T>], buffer: &mut Vec<u8>) {
 		let count = values.len();
 		// With no payload, the presence bitmap is the complete column.
-		if const { T::SequenceAlgorithm::IS_ZERO_WIRE_WIDTH } {
+		if const { T::WIRE_WIDTH.is_zero() } {
 			buffer.reserve(serialized_len_prefix(count) + count.div_ceil(8));
 			write_len(buffer, count);
 			buffer.extend(super::fixed::packed_bits(values, Option::is_some));

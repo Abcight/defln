@@ -1,8 +1,11 @@
 #![deny(warnings)]
 #![deny(unreachable_pub)]
 
+use std::collections::HashMap;
+use std::hash::RandomState;
 use std::marker::PhantomData;
 use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 
 use bin_serialize::{
 	BinFormat, BinReader, BinReflect, BinResult, BinSerialize, BinVersioned,
@@ -387,6 +390,53 @@ struct SkippedGenericVariety<T, U, V> {
 	tuple_mixed: (U, Option<V>),
 }
 
+#[derive(Debug, BinSerialize)]
+pub struct PublicSkippedStdWrappers<T, U, S = RandomState> {
+	pub id: u8,
+	#[bin_serialize(skip)]
+	boxed: Box<T>,
+	#[bin_serialize(skip)]
+	boxed_slice: Box<[U]>,
+	#[bin_serialize(skip)]
+	shared: Arc<Mutex<T>>,
+	#[bin_serialize(skip)]
+	map_default_hasher: HashMap<U, u32>,
+	#[bin_serialize(skip)]
+	map_custom_hasher: HashMap<U, u32, S>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PubConditionalDefault<U>(pub U);
+
+#[derive(Debug, Clone, PartialEq, Eq, BinSerialize)]
+pub struct PublicSkippedPubWrapper<T> {
+	pub id: u8,
+	#[bin_serialize(skip)]
+	pub cache: PubConditionalDefault<T>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, BinSerialize)]
+struct PrivateSkippedCustomWrapper<T> {
+	id: u8,
+	#[bin_serialize(skip)]
+	cache: ConditionalDefault<T>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, BinSerialize)]
+struct RawAccessorRenamed {
+	#[bin_serialize(accessor = "r#type")]
+	id: u8,
+	label: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, BinSerialize)]
+#[bin_serialize(fixed)]
+struct FixedRawAccessorRenamed {
+	#[bin_serialize(accessor = "r#match")]
+	code: u16,
+	flags: u8,
+}
+
 #[test]
 fn skipped_fields_bound_bare_params_without_overconstraining_containers_or_accessors()
 {
@@ -417,6 +467,115 @@ fn skipped_fields_bound_bare_params_without_overconstraining_containers_or_acces
 			&bytes
 		),
 		Ok(5)
+	);
+
+	// Wrapped generic skipped fields (`Box<T>`, `Arc<Mutex<T>>`, `Box<[U]>`, `HashMap<U, _, S>`)
+	// infer conditional `Default` bounds without over-constraining `U: !Default`.
+	let std_wrapped: PublicSkippedStdWrappers<u32, NonDefaultNonSerialize> =
+		PublicSkippedStdWrappers {
+			id: 7,
+			boxed: Box::new(99),
+			boxed_slice: Box::new([NonDefaultNonSerialize]),
+			shared: Arc::new(Mutex::new(55)),
+			map_default_hasher: HashMap::new(),
+			map_custom_hasher: HashMap::new(),
+		};
+	let wrapped_bytes = to_bytes(&std_wrapped);
+	let decoded =
+		from_bytes::<PublicSkippedStdWrappers<u32, NonDefaultNonSerialize>>(
+			&wrapped_bytes,
+		)
+		.unwrap();
+	assert_eq!(decoded.id, 7);
+	assert_eq!(*decoded.boxed, 0);
+	assert!(decoded.boxed_slice.is_empty());
+	assert_eq!(*decoded.shared.lock().unwrap(), 0);
+	assert!(decoded.map_default_hasher.is_empty());
+	assert!(decoded.map_custom_hasher.is_empty());
+	assert_eq!(
+		PublicSkippedStdWrappers::<
+			NonDefaultNonSerialize,
+			NonDefaultNonSerialize,
+			NonDefaultNonSerialize,
+		>::deserialize_id(&wrapped_bytes),
+		Ok(7)
+	);
+
+	let pub_wrap = PublicSkippedPubWrapper {
+		id: 3,
+		cache: PubConditionalDefault(42u16),
+	};
+	assert_eq!(
+		from_bytes::<PublicSkippedPubWrapper<u16>>(&to_bytes(&pub_wrap)),
+		Ok(PublicSkippedPubWrapper {
+			id: 3,
+			cache: PubConditionalDefault(0),
+		})
+	);
+
+	let priv_wrap = PrivateSkippedCustomWrapper {
+		id: 4,
+		cache: ConditionalDefault(42u16),
+	};
+	assert_eq!(
+		from_bytes::<PrivateSkippedCustomWrapper<u16>>(&to_bytes(&priv_wrap)),
+		Ok(PrivateSkippedCustomWrapper {
+			id: 4,
+			cache: ConditionalDefault(0),
+		})
+	);
+}
+
+#[test]
+fn raw_accessor_renames_generate_usable_methods() {
+	let row = RawAccessorRenamed {
+		id: 9,
+		label: String::from("ok"),
+	};
+	let wire = to_bytes(&row);
+	assert_eq!(RawAccessorRenamed::deserialize_type(&wire), Ok(9));
+	assert_eq!(
+		RawAccessorRenamed::deserialize_type_with(
+			&wire,
+			bin_serialize::DecodeOptions::DEFAULT,
+		),
+		Ok(9)
+	);
+	let batch = vec![
+		row.clone(),
+		RawAccessorRenamed {
+			id: 10,
+			label: "hi".into(),
+		},
+	];
+	let batch_wire = to_bytes(&batch);
+	assert_eq!(
+		RawAccessorRenamed::deserialize_column_type(&batch_wire),
+		Ok(vec![9, 10])
+	);
+	assert_eq!(
+		RawAccessorRenamed::deserialize_column_type_with(
+			&batch_wire,
+			bin_serialize::DecodeOptions::DEFAULT,
+		),
+		Ok(vec![9, 10])
+	);
+
+	let fixed = FixedRawAccessorRenamed {
+		code: 0x1234,
+		flags: 5,
+	};
+	let fixed_wire = to_bytes(&fixed);
+	assert_eq!(
+		FixedRawAccessorRenamed::deserialize_match(&fixed_wire),
+		Ok(0x1234)
+	);
+	assert_eq!(
+		FixedRawAccessorRenamed::deserialize_match_with(
+			&fixed_wire,
+			bin_serialize::DecodeOptions::DEFAULT,
+		),
+		Ok(0x1234)
 	);
 }
 

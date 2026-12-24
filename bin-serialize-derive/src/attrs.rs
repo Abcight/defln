@@ -157,14 +157,14 @@ pub(crate) fn serialize_field_options(
 				Ok(())
 			} else if meta.path.is_ident("accessor") {
 				let lit: syn::LitStr = meta.value()?.parse()?;
-				let ident =
+				let mut ident =
 					syn::parse_str::<syn::Ident>(&lit.value()).map_err(|_| {
 						syn::Error::new(
 							lit.span(),
 							"expected valid Rust identifier for #[bin_serialize(accessor = \"...\")]",
 						)
 					})?;
-				let ident = syn::Ident::new(&ident.to_string(), lit.span());
+				ident.set_span(lit.span());
 				if options.accessor.replace(ident).is_some() {
 					return Err(
 						meta.error("duplicate #[bin_serialize(accessor = ...)]")

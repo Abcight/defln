@@ -52,8 +52,12 @@ pub trait BinSerialize {
 	where
 		Self: Sized;
 
-	/// Compile-time classification of this type's wire width: [`WireWidth::Zero`],
-	/// [`WireWidth::Fixed`], or [`WireWidth::Variable`].
+	/// Compile-time classification of this type's scalar wire width:
+	/// [`WireWidth::Zero`], [`WireWidth::Fixed`], or [`WireWidth::Variable`].
+	///
+	/// This is the single source of truth for zero-width budgeting, fixed-field
+	/// partitioning, and constant-time scalar skipping. Types implementing
+	/// [`FixedWidth`] must set this to `WireWidth::fixed(Self::WIDTH)`.
 	const WIRE_WIDTH: WireWidth;
 
 	/// Appends the serialized representation of `self` to `buffer`.
@@ -94,6 +98,10 @@ pub trait BinSerialize {
 
 	/// Returns the serialized byte length of the value starting at `offset` in
 	/// `bytes` using the supplied [`DecodeOptions`].
+	///
+	/// The default implementation delegates to [`Self::skip`]; manual
+	/// implementations must treat `skip` as canonical and avoid delegating
+	/// `skip` back to `serialized_len_at*`.
 	#[inline]
 	fn serialized_len_at_with(
 		bytes: &[u8],
@@ -106,9 +114,13 @@ pub trait BinSerialize {
 	/// Advances `reader` past one serialized value without materializing it
 	/// where possible.
 	///
-	/// Enforces decoder recursion depth where skipping recurses into nested
-	/// structure; fixed-width regions are skipped structurally in `O(1)`
-	/// without recursing into elements.
+	/// This is the canonical traversal operation used by
+	/// [`Self::serialized_len_at`] and [`Self::serialized_len_at_with`].
+	/// Implementations must advance `reader` while preserving its recursion
+	/// depth and shared budget, and must not delegate back to
+	/// `serialized_len_at*`. Enforces decoder recursion depth where skipping
+	/// recurses into nested structure; fixed-width regions are skipped
+	/// structurally in `O(1)` without recursing into elements.
 	#[inline]
 	fn skip(reader: &mut BinReader<'_>) -> BinResult<()> {
 		if let Some(width) = Self::WIRE_WIDTH.as_fixed() {
@@ -150,8 +162,10 @@ pub trait BinSerialize {
 /// Trait for types whose serialized wire representation has a compile-time
 /// constant byte width (including zero-width types like `()`).
 ///
-/// `#[bin_serialize(fixed)]` enforces `FixedWidth` on every active field at
-/// type-check time and implements `FixedWidth` for the struct.
+/// Implementations must set [`BinSerialize::WIRE_WIDTH`] to
+/// `WireWidth::fixed(Self::WIDTH)`. `#[bin_serialize(fixed)]` enforces
+/// `FixedWidth` on every active field at type-check time and implements
+/// `FixedWidth` for the struct.
 pub trait FixedWidth: BinSerialize {
 	/// Exact serialized byte width of every value of `Self`.
 	const WIDTH: usize;
@@ -467,6 +481,13 @@ impl<T> ParColumnCursor for VecDequeCursor<T> {
 /// Sealed extension trait providing columnar and direct-scatter operations
 /// invoked by `#[derive(BinSerialize)]` generated code.
 #[doc(hidden)]
+/// Internal columnar, cursor, and direct-scatter extension of
+/// [`BinarySequenceAlgorithm`].
+///
+/// Columnar representation is independent of scalar [`BinSerialize::WIRE_WIDTH`]:
+/// for example `bool` has a 1-byte scalar width (`WireWidth::Fixed(1)`) but is
+/// bit-packed in columns (`min_column_bytes(n) == n.div_ceil(8)`), while
+/// `String` has `WireWidth::Variable` yet supports measured direct writes.
 #[allow(private_bounds)]
 pub trait SequenceColumnExt<T: BinSerialize>: sealed::Sealed {
 	type Cursor<'a>: ColumnCursor<Item = T::DeserTarget>;
@@ -475,7 +496,8 @@ pub trait SequenceColumnExt<T: BinSerialize>: sealed::Sealed {
 	type ArraySequenceAlgorithm<const N: usize>: BinarySequenceAlgorithm<[T; N]>
 	where
 		T: Sized;
-	const IS_ZERO_WIRE_WIDTH: bool = false;
+	/// Marks raw byte-slice bulk extension (`u8`), where standalone nested
+	/// vectors (`Vec<Vec<u8>>`) prefer `extend_from_slice` over `VecDirect`.
 	const HAS_BULK_SLICE_EXTEND: bool = false;
 
 	fn open_cursor<'a>(
@@ -627,10 +649,12 @@ pub trait BinarySequenceAlgorithm<T: BinSerialize>: SequenceColumnExt<T> {
 			+ Self::column_serialized_len(values.iter(), values.len())
 	}
 
+	/// Canonical sequence skip advancing `reader` past one length-prefixed
+	/// sequence while preserving reader budget and recursion depth.
 	#[inline]
 	fn skip(reader: &mut BinReader<'_>) -> BinResult<()> {
 		let mut reader = reader.enter_nested()?;
-		let count = read_seq_count(&mut reader, Self::IS_ZERO_WIRE_WIDTH)?;
+		let count = read_seq_count(&mut reader, const { T::WIRE_WIDTH.is_zero() })?;
 		Self::skip_column(&mut reader, count)
 	}
 
@@ -639,6 +663,7 @@ pub trait BinarySequenceAlgorithm<T: BinSerialize>: SequenceColumnExt<T> {
 		Self::serialized_len_at_with(bytes, offset, DecodeOptions::DEFAULT)
 	}
 
+	/// Delegates to [`Self::skip`]; overrides of `skip` must not call back here.
 	#[inline]
 	fn serialized_len_at_with(
 		bytes: &[u8],
@@ -651,14 +676,14 @@ pub trait BinarySequenceAlgorithm<T: BinSerialize>: SequenceColumnExt<T> {
 	#[inline]
 	fn deserialize(reader: &mut BinReader<'_>) -> BinResult<Vec<T::DeserTarget>> {
 		let mut reader = reader.enter_nested()?;
-		let count = read_seq_count(&mut reader, Self::IS_ZERO_WIRE_WIDTH)?;
+		let count = read_seq_count(&mut reader, const { T::WIRE_WIDTH.is_zero() })?;
 		Self::deserialize_column(&mut reader, count)
 	}
 
 	#[inline]
 	fn deserialize_par(reader: &mut BinReader<'_>) -> BinResult<Vec<T::DeserTarget>> {
 		let mut reader = reader.enter_nested()?;
-		let count = read_seq_count(&mut reader, Self::IS_ZERO_WIRE_WIDTH)?;
+		let count = read_seq_count(&mut reader, const { T::WIRE_WIDTH.is_zero() })?;
 		Self::deserialize_column_par(&mut reader, count)
 	}
 
@@ -681,7 +706,7 @@ pub trait BinarySequenceAlgorithm<T: BinSerialize>: SequenceColumnExt<T> {
 		ensure_len_at(bytes, offset, 0)?;
 		let mut reader = BinReader::with_options(&bytes[offset..], options);
 		let mut reader = reader.enter_nested()?;
-		let count = read_seq_count(&mut reader, Self::IS_ZERO_WIRE_WIDTH)?;
+		let count = read_seq_count(&mut reader, const { T::WIRE_WIDTH.is_zero() })?;
 		if index >= count {
 			return Err(BinError::IndexOutOfBounds { index, len: count });
 		}
@@ -691,8 +716,6 @@ pub trait BinarySequenceAlgorithm<T: BinSerialize>: SequenceColumnExt<T> {
 
 #[doc(hidden)]
 pub trait ColumnarSequence: BinSerialize + Sized {
-	const HAS_ZERO_WIRE_WIDTH: bool = false;
-
 	#[inline]
 	fn min_column_bytes(_count: usize) -> Option<usize> {
 		Some(0)
@@ -886,6 +909,12 @@ pub trait BinaryArrayAlgorithm<T: BinSerialize, const N: usize> {
 		Self::serialized_len_at_with(bytes, offset, DecodeOptions::DEFAULT)
 	}
 
+	/// Returns the serialized byte length of `[T; N]` at `offset` using the
+	/// supplied [`DecodeOptions`].
+	///
+	/// The default implementation delegates to [`Self::skip`]; manual
+	/// implementations must treat `skip` as canonical and avoid delegating
+	/// `skip` back to `serialized_len_at*`.
 	#[inline]
 	fn serialized_len_at_with(
 		bytes: &[u8],
@@ -895,6 +924,11 @@ pub trait BinaryArrayAlgorithm<T: BinSerialize, const N: usize> {
 		len_at_via_skip_with(bytes, offset, options, Self::skip)
 	}
 
+	/// Advances `reader` past one serialized `[T; N]` while preserving reader
+	/// recursion depth and shared budget.
+	///
+	/// This is the canonical traversal operation used by
+	/// [`Self::serialized_len_at`] and [`Self::serialized_len_at_with`].
 	#[inline]
 	fn skip(reader: &mut BinReader<'_>) -> BinResult<()> {
 		if let Some(width) = Self::WIRE_WIDTH.as_fixed() {

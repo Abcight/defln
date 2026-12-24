@@ -1,7 +1,7 @@
 use quote::{format_ident, quote};
 use syn::{Fields, Path, Type};
 
-use super::columnar_struct::expand_reordered_struct_columnar;
+use super::columnar_struct::{expand_reordered_struct_columnar, fields_zero_width};
 use super::{
 	SerializeMethods, StructField, StructKind, construct_self,
 	deserialize_field_expr, field_is_fixed, parse_struct_fields, skip_field_stmt,
@@ -113,7 +113,6 @@ fn expand_fixed_region_methods(
 	let mut encode_steps = Vec::new();
 	let mut decode_steps = Vec::new();
 	let mut decode_inits = Vec::new();
-	let mut preceding_sizes: Vec<proc_macro2::TokenStream> = Vec::new();
 
 	for field in fields {
 		if field.skipped {
@@ -122,31 +121,21 @@ fn expand_fixed_region_methods(
 			continue;
 		}
 		let ty = field.ty;
-		let size = quote! { <#ty as #crate_path::FixedWidth>::WIDTH };
+		let size = quote! { const { <#ty as #crate_path::FixedWidth>::WIDTH } };
 		let access = field.access(quote! { value });
 		let slot = format_ident!("__bin_field_{}", field.index);
-		let start_const = quote! {
-			const {
-				0usize #(.checked_add(#preceding_sizes).expect("fixed binary offset overflows usize"))*
-			}
-		};
-		let end_const = quote! {
-			const {
-				0usize
-					#(.checked_add(#preceding_sizes).expect("fixed binary offset overflows usize"))*
-					.checked_add(#size)
-					.expect("fixed binary offset overflows usize")
-			}
-		};
-		preceding_sizes.push(size);
 
 		encode_steps.push(quote! {
-			<#ty as #crate_path::FixedWidth>::encode_region(&#access, &mut bytes[#start_const..#end_const])?;
+			let __bin_end = __bin_offset + #size;
+			<#ty as #crate_path::FixedWidth>::encode_region(&#access, &mut bytes[__bin_offset..__bin_end])?;
+			__bin_offset = __bin_end;
 		});
 		decode_steps.push(quote! {
+			let __bin_end = __bin_offset + #size;
 			let #slot = <#ty as #crate_path::FixedWidth>::decode_region_in(
-				&bytes[#start_const..#end_const], budget, remaining_depth,
+				&bytes[__bin_offset..__bin_end], budget, remaining_depth,
 			)?;
+			__bin_offset = __bin_end;
 		});
 		decode_inits.push(field.init(quote! { #slot }));
 	}
@@ -157,6 +146,7 @@ fn expand_fixed_region_methods(
 		fn encode_region(&self, bytes: &mut [u8]) -> #crate_path::BinResult<()> {
 			let value = self;
 			#check_len_result
+			let mut __bin_offset = 0usize;
 			#(#encode_steps)*
 			::std::result::Result::Ok(())
 		}
@@ -168,6 +158,7 @@ fn expand_fixed_region_methods(
 			remaining_depth: u32,
 		) -> #crate_path::BinResult<Self> {
 			#check_len_result
+			let mut __bin_offset = 0usize;
 			#(#decode_steps)*
 			::std::result::Result::Ok(#decode_self)
 		}
@@ -265,11 +256,11 @@ pub(crate) fn expand_reordered_struct(
 		parallel_struct_enabled,
 	);
 
-	let field_types = active.iter().map(|field| field.ty);
+	let zero_width = fields_zero_width(crate_path, active.iter().map(|field| field.ty));
 	Ok(SerializeMethods {
 		sequence_algorithm: quote! { #crate_path::__private::ColumnarSequenceAlgorithm },
 		wire_width: quote! {
-			if true #(&& <#field_types as #crate_path::BinSerialize>::WIRE_WIDTH.is_zero())* {
+			if #zero_width {
 				#crate_path::WireWidth::Zero
 			} else {
 				#crate_path::WireWidth::Variable

@@ -241,7 +241,6 @@ impl<T: FixedWidth> SequenceColumnExt<T> for FixedSequenceAlgorithm {
 	type ParCursor<'a> = FixedCursor<'a, T>;
 	type Direct = FixedDirect;
 	type ArraySequenceAlgorithm<const N: usize> = FixedSequenceAlgorithm;
-	const IS_ZERO_WIRE_WIDTH: bool = T::WIDTH == 0;
 
 	#[inline]
 	fn open_cursor<'a>(

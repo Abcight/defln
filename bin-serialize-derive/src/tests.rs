@@ -270,4 +270,24 @@ fn rejects_accessor_name_collisions_and_invalid_accessor_attributes() {
 			x: u8,
 		}
 	});
+	assert_serialize_err(parse_quote! {
+		struct BareKeyword {
+			#[bin_serialize(accessor = "type")]
+			x: u8,
+		}
+	});
+	assert_serialize_err(parse_quote! {
+		struct RawAccessorCollision {
+			#[bin_serialize(accessor = "r#type")]
+			id: u8,
+			r#type: u16,
+		}
+	});
+	let raw_ok: DeriveInput = parse_quote! {
+		struct RawAccessorOk {
+			#[bin_serialize(accessor = "r#type")]
+			id: u8,
+		}
+	};
+	assert!(expand_bin_serialize(&raw_ok).is_ok());
 }

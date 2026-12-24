@@ -320,7 +320,7 @@ impl Finish for BitWriter<'_> {
 
 /// Compile-time classification of how a column participates in direct scatter encoding.
 #[doc(hidden)]
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DirectLayout {
 	/// Not eligible for direct tiled scatter; falls back to `serialize_column`.
 	Fallback,

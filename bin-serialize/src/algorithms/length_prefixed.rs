@@ -640,7 +640,7 @@ fn ensure_vec_inner_zero_width<T: BinSerialize>(
 	reader: &mut BinReader<'_>,
 	total_elems: usize,
 ) -> BinResult<()> {
-	if <T::SequenceAlgorithm as SequenceColumnExt<T>>::IS_ZERO_WIRE_WIDTH {
+	if const { T::WIRE_WIDTH.is_zero() } {
 		reader.charge_zero_width_mut(total_elems)?;
 	}
 	Ok(())

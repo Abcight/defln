@@ -4,7 +4,8 @@ use syn::{Data, DeriveInput, Fields, Type};
 use crate::attrs::{SerializeTypeOptions, serialize_field_options};
 use crate::bounds::{add_accessor_bounds, fixed_accessor_method_where};
 
-use super::{field_is_fixed, skip_field_stmt};
+use super::columnar_struct::{fields_zero_width, min_column_bytes_expr};
+use super::field_is_fixed;
 
 fn vis_path_segments(path: &syn::Path) -> Vec<String> {
 	path.segments
@@ -84,22 +85,29 @@ pub(super) fn expand_field_accessors_impl(
 		.iter()
 		.map(serialize_field_options)
 		.collect::<syn::Result<Vec<_>>>()?;
-	let active = fields
+	let active_fields: Vec<(usize, &Type)> = fields
 		.named
 		.iter()
-		.zip(&field_options)
-		.filter(|(_, opts)| !opts.skip)
-		.map(|(field, _)| &field.ty);
-	let (zero_width, min_bytes) =
-		super::columnar_struct::column_limits(crate_path, active);
+		.enumerate()
+		.filter(|(i, _)| !field_options[*i].skip)
+		.map(|(i, field)| (i, &field.ty))
+		.collect();
+	let use_fixed_offset_table =
+		options.fixed && input.generics.type_params().next().is_none();
 
 	let mut seen_methods: std::collections::BTreeMap<
 		String,
 		(proc_macro2::Span, String),
 	> = std::collections::BTreeMap::new();
 	let mut accessors = Vec::new();
+	let mut active_pos = 0usize;
 	for (index, field) in fields.named.iter().enumerate() {
-		if field_options[index].skip || field_options[index].no_accessor {
+		if field_options[index].skip {
+			continue;
+		}
+		let current_active_pos = active_pos;
+		active_pos += 1;
+		if field_options[index].no_accessor {
 			continue;
 		}
 		let vis = effective_accessor_vis(&input.vis, &field.vis);
@@ -146,22 +154,36 @@ pub(super) fn expand_field_accessors_impl(
 		let ty = &field.ty;
 
 		if options.fixed {
-			let preceding_types: Vec<&Type> = fields
-				.named
-				.iter()
-				.enumerate()
-				.take(index)
-				.filter(|(i, _)| !field_options[*i].skip)
-				.map(|(_, f)| &f.ty)
-				.collect();
-			let preceding_sizes = preceding_types
-				.iter()
-				.map(|t| quote! { <#t as #crate_path::FixedWidth>::WIDTH });
 			let target_size = quote! { <#ty as #crate_path::FixedWidth>::WIDTH };
-			let mut bound_types = preceding_types.clone();
-			bound_types.push(ty);
-			let method_where =
-				fixed_accessor_method_where(&input.generics, options, &bound_types);
+			let (offset_expr, method_where) = if use_fixed_offset_table {
+				(
+					quote! { Self::__BIN_FIXED_OFFSETS[#current_active_pos] },
+					quote! {},
+				)
+			} else {
+				let preceding_types: Vec<&Type> = active_fields
+					.iter()
+					.take(current_active_pos)
+					.map(|(_, ty)| *ty)
+					.collect();
+				let preceding_sizes: Vec<_> = preceding_types
+					.iter()
+					.map(|t| quote! { <#t as #crate_path::FixedWidth>::WIDTH })
+					.collect();
+				let mut bound_types = preceding_types;
+				bound_types.push(ty);
+				let method_where = fixed_accessor_method_where(
+					&input.generics,
+					options,
+					&bound_types,
+				);
+				(
+					quote! {
+						0usize #(.checked_add(#preceding_sizes).expect("fixed binary offset overflows usize"))*
+					},
+					method_where,
+				)
+			};
 			accessors.push(quote! {
 				#[inline]
 				#[allow(dead_code, unused_mut, non_snake_case)]
@@ -179,9 +201,7 @@ pub(super) fn expand_field_accessors_impl(
 				) -> #crate_path::BinResult<#ty>
 				#method_where
 				{
-					let offset = const {
-						0usize #(.checked_add(#preceding_sizes).expect("fixed binary offset overflows usize"))*
-					};
+					let offset = const { #offset_expr };
 					let size = const { #target_size };
 					#crate_path::__private::ensure_len_at(bytes, offset, size)?;
 					<#ty as #crate_path::FixedWidth>::decode_region_with(
@@ -192,39 +212,6 @@ pub(super) fn expand_field_accessors_impl(
 			});
 		} else {
 			let target_fixed = field_is_fixed(crate_path, ty);
-			let make_advance = |pred: bool,
-			                    limit: usize,
-			                    step: fn(&syn::Path, &Type) -> proc_macro2::TokenStream| {
-				fields
-					.named
-					.iter()
-					.enumerate()
-					.take(limit)
-					.filter(|(i, _)| !field_options[*i].skip)
-					.map(move |(_, field)| {
-						let preceding_ty = &field.ty;
-						let preceding_fixed =
-							field_is_fixed(crate_path, preceding_ty);
-						let cond = if pred {
-							preceding_fixed
-						} else {
-							quote! { !#preceding_fixed }
-						};
-						let advance = step(crate_path, preceding_ty);
-						quote! { if #cond { #advance } }
-					})
-			};
-			let skip_col_step = |crate_path: &syn::Path, preceding_ty: &Type| {
-				let seq_alg = quote! { <#preceding_ty as #crate_path::BinSerialize>::SequenceAlgorithm };
-				quote! {
-					<#seq_alg as #crate_path::__private::SequenceColumnExt<#preceding_ty>>::skip_column(
-						reader, count,
-					)?;
-				}
-			};
-			let fixed_preceding = make_advance(true, index, skip_field_stmt);
-			let all_fixed = make_advance(true, fields.named.len(), skip_field_stmt);
-			let variable_preceding = make_advance(false, index, skip_field_stmt);
 			let col_method = format_ident!(
 				"deserialize_column_{accessor_suffix}",
 				span = accessor_span
@@ -235,9 +222,6 @@ pub(super) fn expand_field_accessors_impl(
 			);
 			check_collision(col_method.to_string(), accessor_span)?;
 			check_collision(col_method_with.to_string(), accessor_span)?;
-			let col_fixed_preceding = make_advance(true, index, skip_col_step);
-			let col_all_fixed = make_advance(true, fields.named.len(), skip_col_step);
-			let col_variable_preceding = make_advance(false, index, skip_col_step);
 			let target_seq_alg =
 				quote! { <#ty as #crate_path::BinSerialize>::SequenceAlgorithm };
 			accessors.push(quote! {
@@ -254,14 +238,8 @@ pub(super) fn expand_field_accessors_impl(
 					options: #crate_path::DecodeOptions,
 				) -> #crate_path::BinResult<#ty> {
 					let mut reader = #crate_path::BinReader::with_options(bytes, options);
-					let reader = &mut reader;
-					if #target_fixed {
-						#(#fixed_preceding)*
-					} else {
-						#(#all_fixed)*
-						#(#variable_preceding)*
-					}
-					<#ty as #crate_path::BinSerialize>::deserialize(reader)
+					Self::__bin_seek_field::<#index>(&mut reader, #target_fixed)?;
+					<#ty as #crate_path::BinSerialize>::deserialize(&mut reader)
 				}
 
 				#[inline]
@@ -277,27 +255,14 @@ pub(super) fn expand_field_accessors_impl(
 					options: #crate_path::DecodeOptions,
 				) -> #crate_path::BinResult<::std::vec::Vec<#ty>> {
 					let mut reader = #crate_path::BinReader::with_options(bytes, options);
-					let count = #crate_path::__private::read_len(&mut reader)?;
+					let count = Self::__bin_prepare_column(&mut reader)?;
 					if count == 0 {
 						return ::std::result::Result::Ok(::std::vec::Vec::new());
 					}
-					if const { #zero_width } {
-						reader.charge_zero_width_mut(count)?;
-					} else {
-						let needed = (|| #min_bytes)()
-							.ok_or(#crate_path::BinError::LengthOverflow(count as u64))?;
-						#crate_path::__private::ensure_len_at(reader.rest(), 0, needed)?;
-					}
 					let mut guard = reader.enter_nested()?;
-					let reader = &mut *guard;
-					if #target_fixed {
-						#(#col_fixed_preceding)*
-					} else {
-						#(#col_all_fixed)*
-						#(#col_variable_preceding)*
-					}
+					Self::__bin_seek_column::<#index>(&mut guard, count, #target_fixed)?;
 					<#target_seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::deserialize_column(
-						reader,
+						&mut guard,
 						count,
 					)
 				}
@@ -309,6 +274,125 @@ pub(super) fn expand_field_accessors_impl(
 		return Ok(quote! {});
 	}
 
+	let helpers = if use_fixed_offset_table {
+		let active_count = active_fields.len();
+		let offset_steps = active_fields.iter().enumerate().map(|(pos, (_, ty))| {
+			quote! {
+				__bin_offsets[#pos] = __bin_pos;
+				__bin_pos = __bin_pos
+					.checked_add(<#ty as #crate_path::FixedWidth>::WIDTH)
+					.expect("fixed binary offset overflows usize");
+			}
+		});
+		quote! {
+			#[allow(dead_code)]
+			const __BIN_FIXED_OFFSETS: [usize; #active_count] = {
+				let mut __bin_offsets = [0usize; #active_count];
+				let mut __bin_pos = 0usize;
+				#(#offset_steps)*
+				__bin_offsets
+			};
+		}
+	} else if !options.fixed {
+		let zero_width =
+			fields_zero_width(crate_path, active_fields.iter().map(|(_, ty)| *ty));
+		let min_bytes = min_column_bytes_expr(
+			crate_path,
+			active_fields.iter().map(|(_, ty)| *ty),
+		);
+		let fixed_field_skips = active_fields.iter().map(|(idx, ty)| {
+			let is_fixed = field_is_fixed(crate_path, ty);
+			quote! {
+				if (!target_fixed || #idx < __BIN_TARGET) && #is_fixed {
+					<#ty as #crate_path::BinSerialize>::skip(reader)?;
+				}
+			}
+		});
+		let var_field_skips = active_fields.iter().map(|(idx, ty)| {
+			let is_fixed = field_is_fixed(crate_path, ty);
+			quote! {
+				if #idx < __BIN_TARGET && !#is_fixed {
+					<#ty as #crate_path::BinSerialize>::skip(reader)?;
+				}
+			}
+		});
+		let fixed_col_skips = active_fields.iter().map(|(idx, ty)| {
+			let is_fixed = field_is_fixed(crate_path, ty);
+			let seq_alg =
+				quote! { <#ty as #crate_path::BinSerialize>::SequenceAlgorithm };
+			quote! {
+				if (!target_fixed || #idx < __BIN_TARGET) && #is_fixed {
+					<#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::skip_column(
+						reader,
+						count,
+					)?;
+				}
+			}
+		});
+		let var_col_skips = active_fields.iter().map(|(idx, ty)| {
+			let is_fixed = field_is_fixed(crate_path, ty);
+			let seq_alg =
+				quote! { <#ty as #crate_path::BinSerialize>::SequenceAlgorithm };
+			quote! {
+				if #idx < __BIN_TARGET && !#is_fixed {
+					<#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::skip_column(
+						reader,
+						count,
+					)?;
+				}
+			}
+		});
+		quote! {
+			#[inline(always)]
+			#[allow(dead_code, unused_variables, unused_mut)]
+			fn __bin_seek_field<const __BIN_TARGET: usize>(
+				reader: &mut #crate_path::BinReader<'_>,
+				target_fixed: bool,
+			) -> #crate_path::BinResult<()> {
+				#(#fixed_field_skips)*
+				if !target_fixed {
+					#(#var_field_skips)*
+				}
+				::std::result::Result::Ok(())
+			}
+
+			#[inline]
+			#[allow(dead_code, unused_variables, unused_mut)]
+			fn __bin_prepare_column(
+				reader: &mut #crate_path::BinReader<'_>,
+			) -> #crate_path::BinResult<usize> {
+				let count = #crate_path::__private::read_len(reader)?;
+				if count == 0 {
+					return ::std::result::Result::Ok(0);
+				}
+				if const { #zero_width } {
+					reader.charge_zero_width_mut(count)?;
+				} else {
+					let needed = (|| #min_bytes)()
+						.ok_or(#crate_path::BinError::LengthOverflow(count as u64))?;
+					#crate_path::__private::ensure_len_at(reader.rest(), 0, needed)?;
+				}
+				::std::result::Result::Ok(count)
+			}
+
+			#[inline(always)]
+			#[allow(dead_code, unused_variables, unused_mut)]
+			fn __bin_seek_column<const __BIN_TARGET: usize>(
+				reader: &mut #crate_path::BinReader<'_>,
+				count: usize,
+				target_fixed: bool,
+			) -> #crate_path::BinResult<()> {
+				#(#fixed_col_skips)*
+				if !target_fixed {
+					#(#var_col_skips)*
+				}
+				::std::result::Result::Ok(())
+			}
+		}
+	} else {
+		quote! {}
+	};
+
 	let accessor_generics = if options.fixed && options.custom_bounds.is_none() {
 		input.generics.clone()
 	} else {
@@ -318,6 +402,7 @@ pub(super) fn expand_field_accessors_impl(
 		accessor_generics.split_for_impl();
 	Ok(quote! {
 		impl #impl_generics #ident #ty_generics #where_clause {
+			#helpers
 			#(#accessors)*
 		}
 	})

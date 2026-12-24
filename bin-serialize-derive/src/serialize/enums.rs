@@ -622,8 +622,6 @@ fn expand_enum_columnar(
 	quote! {
 		#[allow(unused_variables, unused_mut, unreachable_patterns, unreachable_code)]
 		impl #impl_generics #crate_path::__private::ColumnarSequence for #type_ident #ty_generics #where_clause {
-			const HAS_ZERO_WIRE_WIDTH: bool = false;
-
 			#[inline]
 			fn min_column_bytes(count: usize) -> ::std::option::Option<usize> {
 				::std::option::Option::Some(count)

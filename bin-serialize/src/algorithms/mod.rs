@@ -94,7 +94,6 @@ impl<T: BinSerialize> SequenceColumnExt<T> for ScanningSequenceAlgorithm {
 	type ParCursor<'a> = VecDequeCursor<T::DeserTarget>;
 	type Direct = Fallback;
 	type ArraySequenceAlgorithm<const N: usize> = ScanningSequenceAlgorithm;
-	const IS_ZERO_WIRE_WIDTH: bool = T::WIRE_WIDTH.is_zero();
 
 	#[inline]
 	fn open_cursor<'a>(
@@ -299,7 +298,7 @@ fn ensure_columnar_min_bytes<T: ColumnarSequence>(
 	count: usize,
 	remaining: usize,
 ) -> BinResult<()> {
-	if count == 0 || T::HAS_ZERO_WIRE_WIDTH {
+	if count == 0 || const { T::WIRE_WIDTH.is_zero() } {
 		return Ok(());
 	}
 	match T::min_column_bytes(count) {
@@ -317,7 +316,6 @@ impl<T: ColumnarSequence> SequenceColumnExt<T> for ColumnarSequenceAlgorithm {
 	type ParCursor<'a> = VecDequeCursor<T::DeserTarget>;
 	type Direct = Fallback;
 	type ArraySequenceAlgorithm<const N: usize> = ScanningSequenceAlgorithm;
-	const IS_ZERO_WIRE_WIDTH: bool = T::HAS_ZERO_WIRE_WIDTH;
 
 	#[inline]
 	fn open_cursor<'a>(
@@ -431,5 +429,72 @@ impl<T: ColumnarSequence> BinarySequenceAlgorithm<T> for ColumnarSequenceAlgorit
 			T::column_serialized_len(values.iter(), values.len())
 		};
 		serialized_len_prefix(values.len()) + col_len
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use crate::api::{BinSerialize, FixedWidth, SequenceColumnExt};
+	use crate::direct::{DirectEncode, DirectLayout};
+	use crate::format::WireWidth;
+
+	fn assert_fixed_contract<T: FixedWidth>() {
+		assert_eq!(T::WIRE_WIDTH, WireWidth::fixed(T::WIDTH));
+		assert_eq!(T::WIRE_WIDTH.is_zero(), T::WIDTH == 0);
+	}
+
+	fn direct_layout<T: BinSerialize>() -> DirectLayout {
+		<<T::SequenceAlgorithm as SequenceColumnExt<T>>::Direct as DirectEncode<T>>::LAYOUT
+	}
+
+	fn has_bulk_slice_extend<T: BinSerialize>() -> bool {
+		<T::SequenceAlgorithm as SequenceColumnExt<T>>::HAS_BULK_SLICE_EXTEND
+	}
+
+	fn min_column_bytes<T: BinSerialize>(count: usize) -> Option<usize> {
+		<T::SequenceAlgorithm as SequenceColumnExt<T>>::min_column_bytes(count)
+	}
+
+	#[test]
+	fn width_and_layout_properties_match_distinct_representations() {
+		assert_fixed_contract::<()>();
+		assert_fixed_contract::<u8>();
+		assert_fixed_contract::<u32>();
+		assert_fixed_contract::<bool>();
+		assert_fixed_contract::<[bool; 8]>();
+		assert_fixed_contract::<[bool; 9]>();
+		assert_fixed_contract::<[u32; 4]>();
+
+		// `bool` is 1-byte fixed scalar width, but bit-packed in arrays and columns.
+		assert_eq!(bool::WIDTH, 1);
+		assert_eq!(<[bool; 8]>::WIDTH, 1);
+		assert_eq!(<[bool; 9]>::WIDTH, 2);
+		assert_eq!(min_column_bytes::<bool>(9), Some(2));
+		assert_eq!(direct_layout::<bool>(), DirectLayout::Fixed);
+
+		// `u8` uniquely enables bulk slice extension for nested byte vectors.
+		assert!(has_bulk_slice_extend::<u8>());
+		assert!(!has_bulk_slice_extend::<u32>());
+		assert_eq!(direct_layout::<u8>(), DirectLayout::Fixed);
+		assert_eq!(direct_layout::<u32>(), DirectLayout::Fixed);
+
+		// Variable scalar wire width still supports measured direct column writes.
+		assert_eq!(String::WIRE_WIDTH, WireWidth::Variable);
+		assert_eq!(direct_layout::<String>(), DirectLayout::Measured);
+		assert_eq!(<Option<u32>>::WIRE_WIDTH, WireWidth::Variable);
+		assert_eq!(direct_layout::<Option<u32>>(), DirectLayout::Measured);
+		assert_eq!(<Vec<u32>>::WIRE_WIDTH, WireWidth::Variable);
+		assert_eq!(direct_layout::<Vec<u32>>(), DirectLayout::Measured);
+
+		// Zero-width types propagate across tuples and arrays, with zero min column bytes.
+		assert_eq!(<((), ())>::WIRE_WIDTH, WireWidth::Zero);
+		assert_eq!(min_column_bytes::<((), ())>(100), Some(0));
+		assert_eq!(<[String; 0]>::WIRE_WIDTH, WireWidth::Zero);
+
+		// Non-direct columnar types fall back cleanly.
+		assert_eq!(<Result<u32, u32>>::WIRE_WIDTH, WireWidth::Variable);
+		assert_eq!(direct_layout::<Result<u32, u32>>(), DirectLayout::Fallback);
+		assert_eq!(<(u32, String)>::WIRE_WIDTH, WireWidth::Variable);
+		assert_eq!(direct_layout::<(u32, String)>(), DirectLayout::Fallback);
 	}
 }

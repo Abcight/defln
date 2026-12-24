@@ -1408,9 +1408,6 @@ macro_rules! impl_tuple {
 		}
 
 		impl<$($name: BinSerialize),+> ColumnarSequence for ($($name,)+) {
-			const HAS_ZERO_WIRE_WIDTH: bool =
-				true $(&& <$name::SequenceAlgorithm as SequenceColumnExt<$name>>::IS_ZERO_WIRE_WIDTH)+;
-
 			#[inline]
 			fn min_column_bytes(count: usize) -> Option<usize> {
 				let mut total = 0usize;
