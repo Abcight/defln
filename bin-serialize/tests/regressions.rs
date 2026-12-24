@@ -565,12 +565,15 @@ fn zero_width_fields_projection_consistency() {
 		Only,
 	}
 
-	#[derive(Debug, Clone, Copy, PartialEq, Eq, BinSerialize)]
+	#[derive(Debug, Clone, PartialEq, Eq, BinSerialize)]
 	struct FlagAllZeroFields {
 		b: bool,
 		p: PhantomData<u8>,
 		empty: EmptyDerived,
 		one: OneVariantUnit,
+		boxed: Box<()>,
+		range: std::ops::Range<()>,
+		empty_strings: [String; 0],
 	}
 
 	let n = MAX_ZERO_WIDTH_ELEMENTS + 1; // 1_048_577
@@ -580,6 +583,9 @@ fn zero_width_fields_projection_consistency() {
 			p: PhantomData,
 			empty: EmptyDerived,
 			one: OneVariantUnit::Only,
+			boxed: Box::new(()),
+			range: ()..(),
+			empty_strings: [],
 		})
 		.collect();
 
@@ -626,12 +632,30 @@ fn zero_width_fields_projection_consistency() {
 		n
 	);
 	assert_eq!(
+		FlagAllZeroFields::deserialize_column_boxed(&bytes)
+			.expect("deserialize_column_boxed")
+			.len(),
+		n
+	);
+	assert_eq!(
+		FlagAllZeroFields::deserialize_column_range(&bytes)
+			.expect("deserialize_column_range")
+			.len(),
+		n
+	);
+	assert_eq!(
+		FlagAllZeroFields::deserialize_column_empty_strings(&bytes)
+			.expect("deserialize_column_empty_strings")
+			.len(),
+		n
+	);
+	assert_eq!(
 		deserialize_vec_element::<FlagAllZeroFields>(&bytes, 0),
-		Ok(rows[0])
+		Ok(rows[0].clone())
 	);
 	assert_eq!(
 		deserialize_vec_element::<FlagAllZeroFields>(&bytes, n - 1),
-		Ok(rows[n - 1])
+		Ok(rows[n - 1].clone())
 	);
 
 	// Contrast: a genuinely zero-width struct must reject 1_048_577 rows across ALL decode ops.
@@ -1268,6 +1292,14 @@ fn nested_projection_only_constructs_selected_rows() {
 	);
 	check(
 		vec![
+			vec![Ok::<_, u8>(row(1)), Ok(row(2))],
+			vec![Err(9)],
+			vec![Ok(row(3))],
+		],
+		0,
+	);
+	check(
+		vec![
 			vec![vec![row(1)]],
 			vec![vec![], vec![row(2)]],
 			vec![vec![row(3)]],
@@ -1406,4 +1438,210 @@ fn custom_array_algorithm_default_region_methods_do_not_panic() {
 	);
 	// Also verify FixedWidth::decode_region on a built-in array still works identically.
 	assert_eq!(<[u16; 3] as FixedWidth>::decode_region(&buf), Ok(arr));
+}
+
+#[test]
+fn invalid_large_skipped_fixed_and_option_fail_without_overallocating() {
+	#[derive(Debug, Clone, PartialEq, Eq)]
+	struct HugePad([u8; 65_536]);
+	impl Default for HugePad {
+		fn default() -> Self {
+			Self([0; 65_536])
+		}
+	}
+	#[derive(Debug, Clone, PartialEq, Eq, BinSerialize)]
+	#[bin_serialize(fixed)]
+	struct FixedWithHugeSkip {
+		flag: bool,
+		#[bin_serialize(skip)]
+		_pad: HugePad,
+	}
+
+	let count = 16_384u32;
+	let mut bad = (count | (0b10 << 30)).to_be_bytes().to_vec();
+	bad.resize(4 + count as usize, 0xff);
+	assert_eq!(
+		from_bytes::<Vec<FixedWithHugeSkip>>(&bad),
+		Err(BinError::InvalidBool(0xff))
+	);
+	bad.resize(bad.len() + (count as usize).div_ceil(8), 0xff);
+	assert_eq!(
+		from_bytes::<Vec<Option<FixedWithHugeSkip>>>(&bad),
+		Err(BinError::InvalidBool(0xff))
+	);
+}
+
+#[test]
+fn unit_enum_range_projection_validates_tags_consistently() {
+	#[derive(Debug, Clone, Copy, PartialEq, Eq, BinSerialize)]
+	enum LargeTagUnit {
+		A = 0,
+		B = 100,
+	}
+
+	// Both 1-byte and multi-byte unit enums must reject invalid varint/unselected tags identically.
+	assert!(matches!(
+		deserialize_vec_element::<TwoWayUnit>(&[2, 0x40, 0x40], 1),
+		Err(BinError::InvalidEnumTag { tag: 64, .. })
+	));
+	assert!(matches!(
+		deserialize_vec_element::<LargeTagUnit>(&[2, 0x40, 0x40], 1),
+		Err(BinError::InvalidEnumTag { tag: 64, .. })
+	));
+	assert!(matches!(
+		deserialize_vec_element::<TwoWayUnit>(&[2, 5, 0], 1),
+		Err(BinError::InvalidEnumTag { tag: 5, .. })
+	));
+	assert!(matches!(
+		deserialize_vec_element::<LargeTagUnit>(&[2, 5, 0], 1),
+		Err(BinError::InvalidEnumTag { tag: 5, .. })
+	));
+}
+
+#[test]
+fn bit_packed_direct_columns_round_trip_across_tile_boundaries() {
+	#[derive(Debug, Clone, PartialEq, Eq, BinSerialize)]
+	struct BitRow {
+		flag: bool,
+		opt_bool: Option<bool>,
+		vec_bool: Vec<bool>,
+		opt_opt: Option<Option<u16>>,
+		vec_opt: Vec<Option<bool>>,
+	}
+
+	#[derive(Debug, Clone, PartialEq, Eq, BinSerialize)]
+	enum BitEnum {
+		Unit,
+		Bits(bool, Option<bool>, Option<Option<u8>>),
+		Vecs(Vec<bool>, Vec<Option<String>>),
+	}
+
+	for n in [0usize, 1, 7, 8, 9, 63, 64, 65] {
+		let rows: Vec<BitRow> = (0..n)
+			.map(|i| BitRow {
+				flag: i % 2 == 0,
+				opt_bool: (i % 3 != 0).then_some(i % 2 == 1),
+				vec_bool: (0..(i % 11)).map(|k| (i + k) % 3 == 0).collect(),
+				opt_opt: (i % 4 != 0).then(|| (i % 4 > 1).then_some(i as u16)),
+				vec_opt: (0..(i % 9))
+					.map(|k| ((i + k) % 3 != 0).then_some((i + k) % 2 == 0))
+					.collect(),
+			})
+			.collect();
+		let bytes = rows.to_bytes();
+		assert_eq!(rows.serialized_len(), bytes.len());
+		assert_eq!(Vec::<BitRow>::serialized_len_at(&bytes, 0), Ok(bytes.len()));
+		assert_eq!(from_bytes::<Vec<BitRow>>(&bytes), Ok(rows.clone()));
+		assert_eq!(from_bytes_par::<Vec<BitRow>>(&bytes), Ok(rows));
+
+		let enums: Vec<BitEnum> = (0..n)
+			.map(|i| match i % 3 {
+				0 => BitEnum::Unit,
+				1 => BitEnum::Bits(
+					i % 2 == 1,
+					(i % 5 != 0).then_some(i % 4 == 0),
+					(i % 4 != 0).then(|| (i % 4 > 1).then_some(i as u8)),
+				),
+				_ => BitEnum::Vecs(
+					(0..(i % 10)).map(|k| (i + k) % 2 == 0).collect(),
+					(0..(i % 5))
+						.map(|k| ((i + k) % 2 == 0).then(|| format!("s-{i}-{k}")))
+						.collect(),
+				),
+			})
+			.collect();
+		let ebytes = enums.to_bytes();
+		assert_eq!(enums.serialized_len(), ebytes.len());
+		assert_eq!(
+			Vec::<BitEnum>::serialized_len_at(&ebytes, 0),
+			Ok(ebytes.len())
+		);
+		assert_eq!(from_bytes::<Vec<BitEnum>>(&ebytes), Ok(enums.clone()));
+		assert_eq!(from_bytes_par::<Vec<BitEnum>>(&ebytes), Ok(enums));
+	}
+}
+
+#[test]
+fn wrapped_string_columns_decode_in_parallel_and_propagate_utf8_errors() {
+	let opt: Vec<Option<String>> = (0..2_048)
+		.map(|i| (i % 5 != 0).then(|| format!("opt-{i:04}-{}", "x".repeat(80))))
+		.collect();
+	let opt_bytes = opt.to_bytes();
+	assert_eq!(from_bytes_par::<Vec<Option<String>>>(&opt_bytes), Ok(opt));
+	let mut bad = opt_bytes;
+	*bad.last_mut().unwrap() = 0xff;
+	assert_eq!(
+		from_bytes_par::<Vec<Option<String>>>(&bad),
+		Err(BinError::InvalidUtf8)
+	);
+
+	let res: Vec<Result<String, String>> = (0..2_048)
+		.map(|i| {
+			if i % 3 == 0 {
+				Err(format!("err-{i:04}-{}", "e".repeat(80)))
+			} else {
+				Ok(format!("ok-{i:04}-{}", "o".repeat(80)))
+			}
+		})
+		.collect();
+	assert_eq!(
+		from_bytes_par::<Vec<Result<String, String>>>(&res.to_bytes()),
+		Ok(res)
+	);
+
+	let nested: Vec<Vec<String>> = (0..1_024)
+		.map(|i| {
+			if i % 7 != 0 {
+				vec![format!("a-{i:04}-{}", "a".repeat(120))]
+			} else {
+				Vec::new()
+			}
+		})
+		.collect();
+	assert_eq!(
+		from_bytes_par::<Vec<Vec<String>>>(&nested.to_bytes()),
+		Ok(nested)
+	);
+}
+
+#[test]
+fn fixed_width_default_region_methods_round_trip_and_check_len() {
+	use bin_serialize::{FixedSequenceAlgorithm, FixedWidth};
+
+	#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+	struct MinimalFixed(u32);
+	impl BinSerialize for MinimalFixed {
+		type DeserTarget = Self;
+		type ArrayAlgorithm<const N: usize> = StandardArrayAlgorithm;
+		type SequenceAlgorithm = FixedSequenceAlgorithm;
+		const WIRE_WIDTH: WireWidth = WireWidth::fixed(4);
+		fn serialize(&self, buffer: &mut Vec<u8>) {
+			self.0.serialize(buffer);
+		}
+		fn deserialize(reader: &mut BinReader<'_>) -> BinResult<Self> {
+			u32::deserialize(reader).map(Self)
+		}
+	}
+	impl FixedWidth for MinimalFixed {
+		const WIDTH: usize = 4;
+	}
+
+	let val = MinimalFixed(0x1234_5678);
+	let mut buf = [0u8; 4];
+	val.encode_region(&mut buf).unwrap();
+	assert_eq!(MinimalFixed::decode_region(&buf), Ok(val));
+	assert_eq!(
+		val.encode_region(&mut [0u8; 3]),
+		Err(BinError::InvalidRegionLength {
+			expected: 4,
+			actual: 3,
+		})
+	);
+	assert_eq!(
+		MinimalFixed::decode_region(&[0u8; 5]),
+		Err(BinError::InvalidRegionLength {
+			expected: 4,
+			actual: 5,
+		})
+	);
 }

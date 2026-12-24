@@ -76,7 +76,7 @@ struct ParPrescanHeavyBundle {
 }
 
 /// Adversarial `#[bin_serialize(par)]` workload: tiny struct with variable
-/// fields (not skipped by the `FIXED_WIDTH <= 64` inline fast path) placed
+/// fields (not skipped by the `WIRE_WIDTH <= 64` inline fast path) placed
 /// inside a `Vec<ParSmallRecord>` -> spawns a Rayon scope per element!
 #[derive(Debug, Clone, PartialEq, BinSerialize)]
 #[bin_serialize(par)]

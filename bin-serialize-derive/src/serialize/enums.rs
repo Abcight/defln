@@ -5,7 +5,7 @@ use syn::{Fields, Path};
 
 use crate::attrs::reject_enum_field_attrs;
 
-use super::{SerializeMethods, checked_advance_cursor, deserialize_field_expr};
+use super::{SerializeMethods, deserialize_field_expr, skip_field_stmt};
 
 pub(crate) fn expand_enum_serialize(
 	crate_path: &Path,
@@ -16,7 +16,7 @@ pub(crate) fn expand_enum_serialize(
 ) -> syn::Result<SerializeMethods> {
 	let mut serialize_arms = Vec::new();
 	let mut len_arms = Vec::new();
-	let mut len_at_arms = Vec::new();
+	let mut skip_arms = Vec::new();
 	let mut deserialize_arms = Vec::new();
 	let mut deserialize_par_arms = Vec::new();
 	let mut next_tag = Some(0u32);
@@ -59,9 +59,9 @@ pub(crate) fn expand_enum_serialize(
 				let len_fields = bindings.iter().map(|binding| {
 					quote! { + #crate_path::BinSerialize::serialized_len(#binding) }
 				});
-				let len_at_fields = fields_vec
+				let skip_fields = fields_vec
 					.iter()
-					.map(|field| checked_advance_cursor(crate_path, &field.ty));
+					.map(|field| skip_field_stmt(crate_path, &field.ty));
 				let make_deser = |parallel: bool| -> proc_macro2::TokenStream {
 					let inits: Vec<_> = fields_vec
 						.iter()
@@ -108,13 +108,10 @@ pub(crate) fn expand_enum_serialize(
 						#crate_path::__private::serialized_varint_u64_len(#tag_u64) #(#len_fields)*
 					}
 				});
-				len_at_arms.push(quote! {
+				skip_arms.push(quote! {
 					#tag => {
-						let mut cursor = offset
-							.checked_add(__bin_tag_len)
-							.ok_or(#crate_path::BinError::LengthOverflow(__bin_tag_len as u64))?;
-						#(#len_at_fields)*
-						::std::result::Result::Ok(cursor - offset)
+						#(#skip_fields)*
+						::std::result::Result::Ok(())
 					}
 				});
 				deserialize_arms
@@ -132,8 +129,8 @@ pub(crate) fn expand_enum_serialize(
 				len_arms.push(quote! {
 					#type_ident::#variant_ident => #crate_path::__private::serialized_varint_u64_len(#tag_u64)
 				});
-				len_at_arms.push(quote! {
-					#tag => ::std::result::Result::Ok(__bin_tag_len)
+				skip_arms.push(quote! {
+					#tag => ::std::result::Result::Ok(())
 				});
 				deserialize_arms.push(quote! {
 					#tag => ::std::result::Result::Ok(#type_ident::#variant_ident)
@@ -225,11 +222,10 @@ pub(crate) fn expand_enum_serialize(
 				#(#len_arms,)*
 			}
 		},
-		serialized_len_at: quote! {
-			let (tag, __bin_tag_len) =
-				#crate_path::__private::read_varint_u32_at_with_prefix_len(bytes, offset)?;
+		skip: quote! {
+			let tag = #crate_path::__private::read_varint_u32(reader)?;
 			match tag {
-				#(#len_at_arms,)*
+				#(#skip_arms,)*
 				other => ::std::result::Result::Err(#crate_path::BinError::InvalidEnumTag {
 					type_name: ::std::any::type_name::<Self>(),
 					tag: other,
@@ -357,7 +353,7 @@ fn expand_enum_columnar(
 
 	let mut variant_ser_blocks = Vec::new();
 	let mut variant_len_blocks = Vec::new();
-	let mut variant_len_at_blocks = Vec::new();
+	let mut variant_skip_blocks = Vec::new();
 	let mut variant_deser_blocks = Vec::new();
 	let mut variant_deser_par_blocks = Vec::new();
 	let mut range_fields = Vec::new();
@@ -398,7 +394,7 @@ fn expand_enum_columnar(
 				let is_named = matches!(variant.fields, Fields::Named(_));
 				let mut field_ser = Vec::new();
 				let mut field_len = Vec::new();
-				let mut field_len_at = Vec::new();
+				let mut field_skip = Vec::new();
 				let mut field_deser = Vec::new();
 				let mut field_deser_par = Vec::new();
 				let mut field_reconstruct = Vec::new();
@@ -421,7 +417,7 @@ fn expand_enum_columnar(
 					let w_ident = format_ident!("__bin_w_v{v_idx}_f{f_idx}");
 
 					direct_field_checks.push(quote! {
-						&& <#direct_ty as #crate_path::__private::DirectEncode<#ty>>::LAYOUT.byte_aligned()
+						&& <#direct_ty as #crate_path::__private::DirectEncode<#ty>>::LAYOUT.supported()
 					});
 					direct_variant_needs_measure.push(quote! {
 						|| <#direct_ty as #crate_path::__private::DirectEncode<#ty>>::LAYOUT.needs_measure()
@@ -488,20 +484,17 @@ fn expand_enum_columnar(
 					});
 					field_len.push(quote! {
 						__bin_total += <#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::column_serialized_len(
-							values.iter().filter_map(|__bin_raw| match ::std::borrow::Borrow::borrow(__bin_raw) {
+							values.clone().filter_map(|__bin_item| match __bin_item {
 								#pat => ::std::option::Option::Some(__bin_val),
 								_ => ::std::option::Option::None,
 							}),
 							__bin_vcount,
 						);
 					});
-					field_len_at.push(quote! {
-						let __bin_len = <#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::column_serialized_len_at(
-							bytes, __bin_cursor, __bin_vcount,
+					field_skip.push(quote! {
+						<#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::skip_column(
+							reader, __bin_vcount,
 						)?;
-						__bin_cursor = __bin_cursor
-							.checked_add(__bin_len)
-							.ok_or(#crate_path::BinError::LengthOverflow(__bin_len as u64))?;
 					});
 					let make_field_deser = |method: proc_macro2::TokenStream| {
 						quote! {
@@ -573,10 +566,10 @@ fn expand_enum_columnar(
 						#(#field_len)*
 					}
 				});
-				variant_len_at_blocks.push(quote! {
+				variant_skip_blocks.push(quote! {
 					let __bin_vcount = __bin_counts[#v_idx];
 					if __bin_vcount > 0 {
-						#(#field_len_at)*
+						#(#field_skip)*
 					}
 				});
 				variant_deser_blocks.push(quote! { #(#field_deser)* });
@@ -710,14 +703,18 @@ fn expand_enum_columnar(
 				#(#variant_ser_blocks)*
 			}
 
-			fn column_serialized_len_items<__BinS: ::std::borrow::Borrow<Self>>(
-				values: &[__BinS],
-			) -> usize {
-				let __bin_count = values.len();
+			fn column_serialized_len<'__bin_a, __BinI>(
+				values: __BinI,
+				__bin_count: usize,
+			) -> usize
+			where
+				Self: '__bin_a,
+				__BinI: ::std::iter::Iterator<Item = &'__bin_a Self> + ::std::clone::Clone,
+			{
 				let mut __bin_counts = [0usize; #variant_count];
 				let mut __bin_total: usize = if #all_tags_1byte { __bin_count } else { 0 };
-				for __bin_raw in values {
-					let (__bin_idx, __bin_wire_tag) = match ::std::borrow::Borrow::borrow(__bin_raw) {
+				for __bin_item in values.clone() {
+					let (__bin_idx, __bin_wire_tag) = match __bin_item {
 						#(#item_to_vidx_and_tag_arms,)*
 					};
 					__bin_counts[__bin_idx] += 1;
@@ -729,21 +726,19 @@ fn expand_enum_columnar(
 				__bin_total
 			}
 
-			fn column_serialized_len_at(
-				bytes: &[u8],
-				offset: usize,
+			fn skip_column(
+				reader: &mut #crate_path::BinReader<'_>,
 				count: usize,
-			) -> #crate_path::BinResult<usize> {
-				let (mut __bin_cursor, __bin_counts) =
-					#crate_path::__private::scan_enum_tags_at::<#variant_count, #all_tags_1byte>(
-						bytes,
-						offset,
+			) -> #crate_path::BinResult<()> {
+				let (_, __bin_counts) =
+					#crate_path::__private::read_enum_tags_and_tally::<#variant_count, #all_tags_1byte>(
+						reader,
 						count,
 						::std::any::type_name::<Self>(),
 						#map_tag_fn,
 					)?;
-				#(#variant_len_at_blocks)*
-				::std::result::Result::Ok(__bin_cursor - offset)
+				#(#variant_skip_blocks)*
+				::std::result::Result::Ok(())
 			}
 
 			fn deserialize_column(
@@ -826,18 +821,22 @@ fn expand_empty_enum_columnar(
 					#crate_path::__private::write_len(buffer, values.len());
 				}
 			}
-			fn column_serialized_len_items<__BinS: ::std::borrow::Borrow<Self>>(
-				_values: &[__BinS],
-			) -> usize {
+			fn column_serialized_len<'__bin_a, __BinI>(
+				_values: __BinI,
+				_count: usize,
+			) -> usize
+			where
+				Self: '__bin_a,
+				__BinI: ::std::iter::Iterator<Item = &'__bin_a Self> + ::std::clone::Clone,
+			{
 				0
 			}
-			fn column_serialized_len_at(
-				_bytes: &[u8],
-				_offset: usize,
+			fn skip_column(
+				_reader: &mut #crate_path::BinReader<'_>,
 				count: usize,
-			) -> #crate_path::BinResult<usize> {
+			) -> #crate_path::BinResult<()> {
 				if count == 0 {
-					::std::result::Result::Ok(0)
+					::std::result::Result::Ok(())
 				} else {
 					::std::result::Result::Err(#crate_path::BinError::InvalidEnumTag {
 						type_name: ::std::any::type_name::<Self>(),

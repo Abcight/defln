@@ -2,9 +2,9 @@
 //!
 //! Each column algorithm defines its own typed measurement state (`DirectEncode`)
 //! and matching typed writer (`DirectEncode::Writer<'a>`), eliminating untyped
-//! slot-machine structs and runtime stub errors.
+//! slot-machine structs and runtime unsupported errors.
 
-use crate::format::{MAX_8BYTE_VARINT, serialized_len_prefix, write_len};
+use crate::format::{encode_varint_u64, serialized_len_prefix, write_len};
 
 /// Safe, disjoint slice of output bytes reserved by [`append_reserved_vec`].
 #[doc(hidden)]
@@ -163,19 +163,7 @@ impl<'a> SliceWriter<'a> {
 
 	#[inline(always)]
 	pub fn write_quic_len(&mut self, len: usize) {
-		let value = len as u64;
-		if value <= 0x3f {
-			self.write_u8(value as u8);
-		} else if value <= 0x3fff {
-			self.write_fixed(((value as u16) | (0b01 << 14)).to_be_bytes());
-		} else if value <= 0x3fff_ffff {
-			self.write_fixed(((value as u32) | (0b10 << 30)).to_be_bytes());
-		} else if value <= MAX_8BYTE_VARINT {
-			self.write_fixed((value | (0b11 << 62)).to_be_bytes());
-		} else {
-			self.write_u8(0xff);
-			self.write_fixed(value.to_be_bytes());
-		}
+		encode_varint_u64(len as u64, |slice| self.write_bytes(slice));
 	}
 
 	/// Packs `tile_len` booleans LSB-first into `tile_len.div_ceil(8)` bytes.
@@ -253,22 +241,93 @@ impl<'a> SliceWriter<'a> {
 	}
 }
 
+/// LSB-first bit-packed writer over a reserved [`OutputRegion`].
+///
+/// Uses the fast byte/word path whenever byte-aligned (e.g. standalone `bool`
+/// and `Option` columns tiled in multiples of 64) and buffers partial bytes
+/// seamlessly when nested inside `Vec<bool>`, `Option<bool>`, or `Option<Option<T>>`.
+#[doc(hidden)]
+#[derive(Default)]
+pub struct BitWriter<'a> {
+	dst: SliceWriter<'a>,
+	cur: u8,
+	bits: u8,
+}
+
+impl<'a> BitWriter<'a> {
+	#[inline(always)]
+	pub fn new(region: OutputRegion<'a>) -> Self {
+		Self {
+			dst: region.into_writer(),
+			cur: 0,
+			bits: 0,
+		}
+	}
+
+	#[inline(always)]
+	pub fn write_bit(&mut self, bit: bool) {
+		self.cur |= u8::from(bit) << self.bits;
+		self.bits += 1;
+		if self.bits == 8 {
+			self.dst.write_u8(self.cur);
+			self.cur = 0;
+			self.bits = 0;
+		}
+	}
+
+	#[inline]
+	pub fn write_bits_tile(
+		&mut self,
+		mut bits: impl Iterator<Item = bool>,
+		tile_len: usize,
+	) {
+		self.write_bits_with(tile_len, || bits.next().unwrap_or(false));
+	}
+
+	#[inline]
+	pub(crate) fn write_bits_with(
+		&mut self,
+		tile_len: usize,
+		mut next_bit: impl FnMut() -> bool,
+	) {
+		let mut rem = tile_len;
+		if self.bits == 0 && rem >= 8 {
+			let aligned = rem & !7;
+			self.dst.write_bitmask_bytes(aligned, |n| {
+				let mut byte = 0u8;
+				for bit in 0..n {
+					byte |= u8::from(next_bit()) << bit;
+				}
+				byte
+			});
+			rem -= aligned;
+		}
+		for _ in 0..rem {
+			self.write_bit(next_bit());
+		}
+	}
+}
+
+impl Finish for BitWriter<'_> {
+	#[inline(always)]
+	fn finish(mut self) {
+		if self.bits > 0 {
+			self.dst.write_u8(self.cur);
+		}
+		self.dst.finish();
+	}
+}
+
 /// Compile-time classification of how a column participates in direct scatter encoding.
 #[doc(hidden)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum DirectLayout {
 	/// Not eligible for direct tiled scatter; falls back to `serialize_column`.
 	Fallback,
-	/// Fixed byte-aligned width per item; no pre-measurement pass needed.
+	/// Fixed width or bit-packed layout; no pre-measurement pass needed.
 	Fixed,
-	/// Bit-packed layout (e.g. `bool`); no pre-measurement pass needed, not byte-aligned.
-	Bitmap,
-	/// Length-prefixed byte-aligned layout (e.g. `String`, `Vec<Fixed>`, large-tag enum);
-	/// requires a measurement pass.
-	Lengths,
-	/// Bit-packed presence bitmap + byte-aligned inner direct column (`Option<T>`);
-	/// requires a measurement pass.
-	Optional,
+	/// Variable-length or optional layout; requires a measurement pass.
+	Measured,
 }
 
 impl DirectLayout {
@@ -279,12 +338,7 @@ impl DirectLayout {
 
 	#[inline(always)]
 	pub const fn needs_measure(self) -> bool {
-		matches!(self, Self::Lengths | Self::Optional)
-	}
-
-	#[inline(always)]
-	pub const fn byte_aligned(self) -> bool {
-		matches!(self, Self::Fixed | Self::Lengths)
+		matches!(self, Self::Measured)
 	}
 }
 
@@ -343,6 +397,10 @@ pub(crate) fn serialize_direct<'a, T, D, I>(
 	D: DirectEncode<T>,
 	I: Iterator<Item = &'a T> + Clone,
 {
+	debug_assert!(
+		D::LAYOUT.supported(),
+		"serialize_direct requires a supported DirectEncode"
+	);
 	if count == 0 {
 		if with_len {
 			write_len(buffer, 0);
@@ -476,7 +534,7 @@ impl<W: Finish> Finish for LengthWriter<'_, W> {
 #[doc(hidden)]
 #[derive(Default)]
 pub struct OptionWriter<'a, W> {
-	pub(crate) bitmap: SliceWriter<'a>,
+	pub(crate) bitmap: BitWriter<'a>,
 	pub(crate) inner: W,
 }
 

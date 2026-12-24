@@ -212,14 +212,8 @@ fn main() {
 	verify_all_round_trip(&deep_str);
 	verify_all_round_trip(&rand_events);
 
-	report_sizes(
-		"16,384 Vec<bool> (NOT bit-packed in bin-serialize!)",
-		&bools,
-	);
-	report_sizes(
-		"10,000 Vec<SmallEnum> (4-byte tag in bin-serialize!)",
-		&enums,
-	);
+	report_sizes("16,384 Vec<bool> (bit-packed)", &bools);
+	report_sizes("10,000 Vec<SmallEnum> (1-byte varint tags)", &enums);
 	report_sizes("4,096 Vec<EventItem> (tagged enum stream)", &events);
 	report_sizes("16,384 Vec<i64> small signed deltas (-50..=50)", &deltas);
 	report_sizes(
@@ -410,7 +404,7 @@ fn encode_zero_width_options_4096(bencher: Bencher, present_per_byte: usize) {
 }
 
 // ---------------------------------------------------------------------------
-// 4a. Hidden FIXED_WIDTH = None traps (forgot #[bin_serialize(fixed)] & tuples)
+// 4a. Unmarked fixed structs & tuples (`WireWidth::Variable` vs `#[bin_serialize(fixed)]`)
 // ---------------------------------------------------------------------------
 
 #[divan::bench_group(name = "trap_missing_fixed_attr_and_tuples_4096")]
@@ -442,7 +436,7 @@ mod missing_fixed_and_tuples {
 			});
 	}
 
-	/// Tuples always have `FIXED_WIDTH = None` in `bin-serialize`.
+	/// Tuples use columnar `WireWidth::Variable` layout in `bin-serialize`.
 	#[divan::bench]
 	fn encode_tuple_bin_serialize(bencher: Bencher) {
 		let data = tuple_rows(4_096);

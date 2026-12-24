@@ -6,7 +6,7 @@ use crate::attrs::{
 };
 use crate::bounds::{add_accessor_bounds, fixed_accessor_method_where};
 
-use super::{checked_advance_cursor, field_is_fixed};
+use super::{field_is_fixed, skip_field_stmt};
 
 fn vis_path_segments(path: &syn::Path) -> Vec<String> {
 	path.segments
@@ -219,8 +219,8 @@ pub(super) fn expand_field_accessors_impl(
 						} else {
 							quote! { !#preceding_fixed }
 						};
-						let advance = checked_advance_cursor(crate_path, preceding_ty);
-						quote! { if #cond { #advance } }
+						let skip_step = skip_field_stmt(crate_path, preceding_ty);
+						quote! { if #cond { #skip_step } }
 					})
 			};
 			let fixed_preceding = make_scalar_advance(true, index);
@@ -249,12 +249,9 @@ pub(super) fn expand_field_accessors_impl(
 						let seq_alg = quote! { <#preceding_ty as #crate_path::BinSerialize>::SequenceAlgorithm };
 						quote! {
 							if #cond {
-								let __bin_len = <#seq_alg as #crate_path::__private::SequenceColumnExt<#preceding_ty>>::column_serialized_len_at(
-									bytes, cursor, count,
+								<#seq_alg as #crate_path::__private::SequenceColumnExt<#preceding_ty>>::skip_column(
+									reader, count,
 								)?;
-								cursor = cursor
-									.checked_add(__bin_len)
-									.ok_or(#crate_path::BinError::LengthOverflow(__bin_len as u64))?;
 							}
 						}
 					})
@@ -267,22 +264,21 @@ pub(super) fn expand_field_accessors_impl(
 			accessors.push(quote! {
 				#[allow(dead_code, unused_mut, non_snake_case)]
 				#vis fn #method(bytes: &[u8]) -> #crate_path::BinResult<#ty> {
-					let mut cursor = 0usize;
+					let mut reader = #crate_path::BinReader::new(bytes);
+					let reader = &mut reader;
 					if #target_fixed {
 						#(#fixed_preceding)*
 					} else {
 						#(#all_fixed)*
 						#(#variable_preceding)*
 					}
-					let mut reader = #crate_path::BinReader::new(bytes);
-					reader.skip(cursor)?;
-					<#ty as #crate_path::BinSerialize>::deserialize(&mut reader)
+					<#ty as #crate_path::BinSerialize>::deserialize(reader)
 				}
 
 				#[allow(dead_code, unused_mut, non_snake_case)]
 				#vis fn #col_method(bytes: &[u8]) -> #crate_path::BinResult<::std::vec::Vec<#ty>> {
-					let (count, prefix_len) =
-						#crate_path::__private::read_len_at_with_prefix_len(bytes, 0)?;
+					let mut reader = #crate_path::BinReader::new(bytes);
+					let count = #crate_path::__private::read_len(&mut reader)?;
 					if count == 0 {
 						return ::std::result::Result::Ok(::std::vec::Vec::new());
 					}
@@ -296,7 +292,7 @@ pub(super) fn expand_field_accessors_impl(
 					} else {
 						let mut __bin_min = 0usize;
 						#(#col_min_bytes_checks)*
-						let __bin_rem = bytes.len().saturating_sub(prefix_len);
+						let __bin_rem = reader.remaining();
 						if __bin_min > __bin_rem {
 							return ::std::result::Result::Err(
 								#crate_path::BinError::UnexpectedEof {
@@ -306,17 +302,16 @@ pub(super) fn expand_field_accessors_impl(
 							);
 						}
 					}
-					let mut cursor = prefix_len;
+					let mut guard = reader.enter_nested()?;
+					let reader = &mut *guard;
 					if #target_fixed {
 						#(#col_fixed_preceding)*
 					} else {
 						#(#col_all_fixed)*
 						#(#col_variable_preceding)*
 					}
-					let mut reader = #crate_path::BinReader::new(bytes);
-					reader.skip(cursor)?;
 					<#target_seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::deserialize_column(
-						&mut reader,
+						reader,
 						count,
 					)
 				}

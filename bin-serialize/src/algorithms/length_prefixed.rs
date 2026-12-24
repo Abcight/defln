@@ -4,8 +4,8 @@ use std::ops::Range;
 
 use crate::api::{
 	BinSerialize, BinaryArrayAlgorithm, BinarySequenceAlgorithm, ColumnCursor,
-	ParColumnCursor, SequenceColumnExt, collect_cursor, decode_column_cursor_par,
-	sealed,
+	ParColumnCursor, SequenceColumnExt, VecDequeCursor, collect_cursor,
+	decode_column_cursor_par, len_at_via_skip, sealed,
 };
 use crate::direct::{
 	DirectEncode, DirectLayout, LengthWriter, Lengths, OutputRegion, SliceWriter,
@@ -18,7 +18,10 @@ use crate::format::{
 };
 use crate::reader::BinReader;
 
-use super::{ScanningSequenceAlgorithm, split_optional_cursor, try_init_array};
+use super::{
+	ScanningSequenceAlgorithm, open_inner_range, split_optional_cursor,
+	try_init_array,
+};
 
 // ---------------------------------------------------------------------------
 // Shared QUIC length-table helpers
@@ -245,7 +248,7 @@ impl<'a> ParColumnCursor for RawStringCursor<'a> {
 
 impl DirectEncode<String> for Lengths {
 	type Writer<'a> = LengthWriter<'a, SliceWriter<'a>>;
-	const LAYOUT: DirectLayout = DirectLayout::Lengths;
+	const LAYOUT: DirectLayout = DirectLayout::Measured;
 
 	#[inline(always)]
 	fn measure(&mut self, value: &String) {
@@ -370,14 +373,9 @@ impl SequenceColumnExt<String> for StringCollectionAlgorithm {
 		Lengths::measure_iter(values.map(String::len)).measured_len(count)
 	}
 
-	fn column_serialized_len_at(
-		bytes: &[u8],
-		offset: usize,
-		count: usize,
-	) -> BinResult<usize> {
-		let (payload_offset, total_items) = scan_lengths_at(bytes, offset, count)?;
-		ensure_len_at(bytes, payload_offset, total_items)?;
-		Ok(payload_offset - offset + total_items)
+	fn skip_column(reader: &mut BinReader<'_>, count: usize) -> BinResult<()> {
+		let (_, total_items) = scan_lengths(reader, count)?;
+		reader.skip(total_items)
 	}
 
 	fn deserialize_column_par(
@@ -432,7 +430,11 @@ impl<const N: usize> BinaryArrayAlgorithm<String, N> for StringCollectionAlgorit
 	}
 
 	fn serialized_len_at(bytes: &[u8], offset: usize) -> BinResult<usize> {
-		<Self as SequenceColumnExt<String>>::column_serialized_len_at(bytes, offset, N)
+		len_at_via_skip(bytes, offset, <Self as BinaryArrayAlgorithm<String, N>>::skip)
+	}
+
+	fn skip(reader: &mut BinReader<'_>) -> BinResult<()> {
+		<Self as SequenceColumnExt<String>>::skip_column(reader, N)
 	}
 
 	fn deserialize(reader: &mut BinReader<'_>) -> BinResult<[String; N]> {
@@ -521,9 +523,9 @@ impl<T: BinSerialize> DirectEncode<Vec<T>> for VecDirect<T> {
 		<<T::SequenceAlgorithm as SequenceColumnExt<T>>::Direct as DirectEncode<T>>::Writer<'a>,
 	>;
 	const LAYOUT: DirectLayout =
-		if <T::SequenceAlgorithm as SequenceColumnExt<T>>::Direct::LAYOUT.byte_aligned()
+		if <T::SequenceAlgorithm as SequenceColumnExt<T>>::Direct::LAYOUT.supported()
 		{
-			DirectLayout::Lengths
+			DirectLayout::Measured
 		} else {
 			DirectLayout::Fallback
 		};
@@ -690,7 +692,8 @@ fn open_vec_cursor<'a, T: BinSerialize, C>(
 	let (lengths_bytes, total_elems) = scan_lengths(reader, count)?;
 	let inner = if total_elems > 0 {
 		ensure_vec_inner_zero_width::<T>(total_elems)?;
-		Some(open_inner(reader, total_elems)?)
+		let mut inner_reader = reader.enter_nested()?;
+		Some(open_inner(&mut inner_reader, total_elems)?)
 	} else {
 		None
 	};
@@ -736,20 +739,11 @@ impl<T: BinSerialize> SequenceColumnExt<Vec<T>> for ColumnarVecAlgorithm {
 			scan_lengths_range(reader, count, range)?;
 		ensure_vec_inner_zero_width::<T>(total)?;
 		let elem_total = item_range.len();
-		let inner = if total == 0 {
-			None
-		} else if elem_total == 0 {
-			let size = T::SequenceAlgorithm::column_serialized_len_at(
-				reader.rest(),
-				0,
-				total,
-			)?;
-			reader.skip(size)?;
-			None
+		let inner = if total > 0 {
+			let mut inner_reader = reader.enter_nested()?;
+			open_inner_range::<T>(&mut inner_reader, total, item_range)?
 		} else {
-			Some(T::SequenceAlgorithm::open_cursor_range(
-				reader, total, item_range,
-			)?)
+			None
 		};
 		Ok(VecCursor {
 			lengths: BinReader::new(lengths),
@@ -757,6 +751,17 @@ impl<T: BinSerialize> SequenceColumnExt<Vec<T>> for ColumnarVecAlgorithm {
 			inner,
 			elem_total,
 		})
+	}
+
+	fn deserialize_column_par(
+		reader: &mut BinReader<'_>,
+		count: usize,
+	) -> BinResult<Vec<Vec<T::DeserTarget>>> {
+		open_vec_cursor::<T, _>(reader, count, |r, n| {
+			T::SequenceAlgorithm::deserialize_column_par(r, n)
+				.map(|v| VecDequeCursor(v.into()))
+		})?
+		.take_items(count)
 	}
 
 	fn serialize_column<'a, I>(values: I, count: usize, buffer: &mut Vec<u8>)
@@ -801,21 +806,14 @@ impl<T: BinSerialize> SequenceColumnExt<Vec<T>> for ColumnarVecAlgorithm {
 		lengths.prefix_bytes(count) + payload_len
 	}
 
-	fn column_serialized_len_at(
-		bytes: &[u8],
-		offset: usize,
-		count: usize,
-	) -> BinResult<usize> {
-		let (payload_offset, total_items) = scan_lengths_at(bytes, offset, count)?;
-		ensure_vec_inner_zero_width::<T>(total_items)?;
-		let payload_len = T::SequenceAlgorithm::column_serialized_len_at(
-			bytes,
-			payload_offset,
-			total_items,
-		)?;
-		(payload_offset - offset)
-			.checked_add(payload_len)
-			.ok_or(BinError::LengthOverflow(payload_len as u64))
+	fn skip_column(reader: &mut BinReader<'_>, count: usize) -> BinResult<()> {
+		let (_, total_items) = scan_lengths(reader, count)?;
+		if total_items > 0 {
+			ensure_vec_inner_zero_width::<T>(total_items)?;
+			let mut inner_reader = reader.enter_nested()?;
+			T::SequenceAlgorithm::skip_column(&mut inner_reader, total_items)?;
+		}
+		Ok(())
 	}
 
 	fn column_size_hint<'a, I>(values: I, _count: usize) -> usize

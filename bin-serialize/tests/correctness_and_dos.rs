@@ -871,6 +871,74 @@ fn deeply_nested_payloads_return_max_depth_exceeded_instead_of_stack_overflow() 
 		from_bytes::<RecursiveExpr>(&deep_bytes),
 		Err(BinError::MaxDepthExceeded)
 	);
+	assert_eq!(
+		RecursiveExpr::serialized_len_at(&deep_bytes, 0),
+		Err(BinError::MaxDepthExceeded)
+	);
+
+	// Columnar Vec<Self> recursion (RecursiveExpr::All and RecursiveTree) also enforces depth.
+	let mut deep_all = Vec::with_capacity(405);
+	for _ in 0..200 {
+		deep_all.extend_from_slice(&[2u8, 1u8]);
+	}
+	deep_all.push(0u8);
+	deep_all.extend_from_slice(&7i32.to_le_bytes());
+	assert_eq!(
+		from_bytes::<RecursiveExpr>(&deep_all),
+		Err(BinError::MaxDepthExceeded)
+	);
+	assert_eq!(
+		from_bytes_par::<RecursiveExpr>(&deep_all),
+		Err(BinError::MaxDepthExceeded)
+	);
+	assert_eq!(
+		RecursiveExpr::serialized_len_at(&deep_all, 0),
+		Err(BinError::MaxDepthExceeded)
+	);
+
+	let mut deep_tree = Vec::with_capacity(402);
+	for _ in 0..200 {
+		deep_tree.extend_from_slice(&[1u8, 1u8]);
+	}
+	deep_tree.extend_from_slice(&[0u8, 0u8]);
+	assert_eq!(
+		from_bytes::<RecursiveTree<u8>>(&deep_tree),
+		Err(BinError::MaxDepthExceeded)
+	);
+	assert_eq!(
+		RecursiveTree::<u8>::serialized_len_at(&deep_tree, 0),
+		Err(BinError::MaxDepthExceeded)
+	);
+	let mut deep_tree_vec = vec![1u8];
+	deep_tree_vec.extend_from_slice(&deep_tree);
+	assert_eq!(
+		deserialize_vec_element::<RecursiveTree<u8>>(&deep_tree_vec, 0),
+		Err(BinError::MaxDepthExceeded)
+	);
+
+	// Parallel pre-scan and accessors past recursive fields also enforce depth.
+	#[derive(Debug, PartialEq, Eq, BinSerialize)]
+	#[bin_serialize(par)]
+	struct Envelope {
+		expr: RecursiveExpr,
+		note: String,
+	}
+	let mut env_bytes = deep_bytes;
+	String::from("tail").serialize(&mut env_bytes);
+	assert_eq!(
+		from_bytes_par::<Envelope>(&env_bytes),
+		Err(BinError::MaxDepthExceeded)
+	);
+	assert_eq!(
+		Envelope::deserialize_note(&env_bytes),
+		Err(BinError::MaxDepthExceeded)
+	);
+	let mut env_col = vec![1u8];
+	env_col.extend_from_slice(&env_bytes);
+	assert_eq!(
+		Envelope::deserialize_column_note(&env_col),
+		Err(BinError::MaxDepthExceeded)
+	);
 
 	// Custom max depth via BinReader::with_max_depth works cleanly.
 	let shallow_expr = RecursiveExpr::Neg(Box::new(RecursiveExpr::Neg(Box::new(

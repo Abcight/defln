@@ -97,7 +97,7 @@ pub mod __private {
 		ColumnarOptionAlgorithm, ColumnarResultAlgorithm, ColumnarSequenceAlgorithm,
 		ColumnarVecAlgorithm, EnumTagIter, PackedBoolArrayAlgorithm,
 		PackedBoolSequenceAlgorithm, StringCollectionAlgorithm,
-		UnitEnumSequenceAlgorithm, read_enum_tags_and_tally, scan_enum_tags_at,
+		UnitEnumSequenceAlgorithm, read_enum_tags_and_tally,
 	};
 	pub use crate::api::{
 		ColumnCursor, ColumnarSequence, ParColumnCursor, SequenceColumnExt,
@@ -108,9 +108,9 @@ pub mod __private {
 		append_reserved_vec,
 	};
 	pub use crate::format::{
-		ensure_collection_len, ensure_len_at, read_len_at_with_prefix_len,
-		read_varint_u32, read_varint_u32_at_with_prefix_len, serialized_len_prefix,
-		serialized_varint_u64_len, write_len, write_varint_u64,
+		ensure_collection_len, ensure_len_at, read_len, read_varint_u32,
+		serialized_len_prefix, serialized_varint_u64_len, write_len,
+		write_varint_u64,
 	};
 
 	pub mod par {

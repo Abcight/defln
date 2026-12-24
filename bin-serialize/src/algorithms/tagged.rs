@@ -5,11 +5,12 @@ use std::ops::Range;
 
 use crate::api::{
 	BinSerialize, BinarySequenceAlgorithm, ColumnCursor, ParColumnCursor,
-	SequenceColumnExt, UnitEnumColumn, collect_cursor, sealed,
+	SequenceColumnExt, UnitEnumColumn, VecDequeCursor, collect_cursor, sealed,
+	split_par_cursor_range,
 };
 use crate::direct::{
-	DirectEncode, DirectLayout, Fallback, OptionWriter, OutputRegion, SliceWriter,
-	serialize_direct,
+	BitWriter, DirectEncode, DirectLayout, Fallback, OptionWriter, OutputRegion,
+	SliceWriter, serialize_direct,
 };
 use crate::error::{BinError, BinResult};
 use crate::format::{
@@ -21,7 +22,7 @@ use crate::reader::BinReader;
 use super::fixed::{
 	BitmapCursor, count_bitmap_ones, read_bit_at, write_bitmask_iter,
 };
-use super::{ScanningSequenceAlgorithm, split_optional_cursor};
+use super::{ScanningSequenceAlgorithm, open_inner_range, split_optional_cursor};
 
 // A clear bit selects None or Ok, a set bit selects Some or Err.
 // Only Result has a payload for clear bits, so Option uses () for that column.
@@ -39,28 +40,6 @@ fn read_tags<'a, Clear: BinSerialize, Set: BinSerialize>(
 		.ok_or(BinError::LengthOverflow(count as u64))?;
 	ensure_len_at(reader.rest(), 0, needed)?;
 	Ok((bitmap, clear, set))
-}
-
-#[inline]
-fn bitmap_at(bytes: &[u8], offset: usize, count: usize) -> BinResult<(&[u8], usize)> {
-	let len = count.div_ceil(8);
-	ensure_len_at(bytes, offset, len)?;
-	let payload = offset + len;
-	Ok((&bytes[offset..payload], payload))
-}
-
-fn column_end<T: BinSerialize>(
-	bytes: &[u8],
-	offset: usize,
-	count: usize,
-) -> BinResult<usize> {
-	if count == 0 {
-		return Ok(offset);
-	}
-	let len = T::SequenceAlgorithm::column_serialized_len_at(bytes, offset, count)?;
-	offset
-		.checked_add(len)
-		.ok_or(BinError::LengthOverflow(len as u64))
 }
 
 // ---------------------------------------------------------------------------
@@ -94,8 +73,8 @@ impl<T: BinSerialize> DirectEncode<Option<T>> for OptionDirect<T> {
 		<<T::SequenceAlgorithm as SequenceColumnExt<T>>::Direct as DirectEncode<T>>::Writer<'a>,
 	>;
 	const LAYOUT: DirectLayout =
-		if <T::SequenceAlgorithm as SequenceColumnExt<T>>::Direct::LAYOUT.byte_aligned() {
-			DirectLayout::Optional
+		if <T::SequenceAlgorithm as SequenceColumnExt<T>>::Direct::LAYOUT.supported() {
+			DirectLayout::Measured
 		} else {
 			DirectLayout::Fallback
 		};
@@ -127,7 +106,7 @@ impl<T: BinSerialize> DirectEncode<Option<T>> for OptionDirect<T> {
 			self.inner.init_writer(inner_dst, self.some_count)
 		};
 		OptionWriter {
-			bitmap: bitmap_dst.into_writer(),
+			bitmap: BitWriter::new(bitmap_dst),
 			inner,
 		}
 	}
@@ -142,16 +121,26 @@ impl<T: BinSerialize> DirectEncode<Option<T>> for OptionDirect<T> {
 	{
 		type Inner<T> =
 			<<T as BinSerialize>::SequenceAlgorithm as SequenceColumnExt<T>>::Direct;
-		writer.bitmap.write_bitmask_bytes(tile_len, |bits| {
-			let mut byte = 0;
-			for bit in 0..bits {
-				if let Some(Some(inner)) = values.next() {
-					byte |= 1 << bit;
-					Inner::<T>::write_one(&mut writer.inner, inner);
-				}
+		writer.bitmap.write_bits_with(tile_len, || {
+			if let Some(Some(inner)) = values.next() {
+				Inner::<T>::write_one(&mut writer.inner, inner);
+				true
+			} else {
+				false
 			}
-			byte
 		});
+	}
+
+	#[inline(always)]
+	fn write_one(writer: &mut Self::Writer<'_>, value: &Option<T>) {
+		type Inner<T> =
+			<<T as BinSerialize>::SequenceAlgorithm as SequenceColumnExt<T>>::Direct;
+		if let Some(inner) = value {
+			writer.bitmap.write_bit(true);
+			Inner::<T>::write_one(&mut writer.inner, inner);
+		} else {
+			writer.bitmap.write_bit(false);
+		}
 	}
 }
 
@@ -181,6 +170,9 @@ impl<C: ColumnCursor> ColumnCursor for OptionCursor<'_, C> {
 
 	#[inline]
 	fn take_items(&mut self, count: usize) -> BinResult<Vec<Self::Item>> {
+		if const { std::mem::size_of::<Self::Item>() > 1024 } && self.inner.is_some() {
+			return collect_cursor(self, count);
+		}
 		let Some(bitmap) = self.bitmap.take_aligned(count) else {
 			return collect_cursor(self, count);
 		};
@@ -247,9 +239,12 @@ fn open_option_cursor<'a, T: BinSerialize, C>(
 	open_inner: impl FnOnce(&mut BinReader<'a>, usize) -> BinResult<C>,
 ) -> BinResult<OptionCursor<'a, C>> {
 	let (bitmap, _, some_count) = read_tags::<(), T>(reader, count)?;
-	let inner = (some_count > 0)
-		.then(|| open_inner(reader, some_count))
-		.transpose()?;
+	let inner = if some_count > 0 {
+		let mut inner_reader = reader.enter_nested()?;
+		Some(open_inner(&mut inner_reader, some_count)?)
+	} else {
+		None
+	};
 	Ok(OptionCursor {
 		bitmap: BitmapCursor::new(bitmap, 0..count),
 		inner,
@@ -306,26 +301,28 @@ impl<T: BinSerialize> SequenceColumnExt<Option<T>> for ColumnarOptionAlgorithm {
 			start..end
 		};
 		let some_total = selected.len();
-		let inner = if total == 0 {
-			None
-		} else if selected.is_empty() {
-			let size = T::SequenceAlgorithm::column_serialized_len_at(
-				reader.rest(),
-				0,
-				total,
-			)?;
-			reader.skip(size)?;
-			None
+		let inner = if total > 0 {
+			let mut inner_reader = reader.enter_nested()?;
+			open_inner_range::<T>(&mut inner_reader, total, selected)?
 		} else {
-			Some(T::SequenceAlgorithm::open_cursor_range(
-				reader, total, selected,
-			)?)
+			None
 		};
 		Ok(OptionCursor {
 			bitmap: BitmapCursor::new(bitmap, range),
 			inner,
 			some_total,
 		})
+	}
+
+	fn deserialize_column_par(
+		reader: &mut BinReader<'_>,
+		count: usize,
+	) -> BinResult<Vec<Option<T::DeserTarget>>> {
+		open_option_cursor::<T, _>(reader, count, |r, n| {
+			T::SequenceAlgorithm::deserialize_column_par(r, n)
+				.map(|v| VecDequeCursor(v.into()))
+		})?
+		.take_items(count)
 	}
 
 	fn serialize_column<'a, I>(values: I, count: usize, buffer: &mut Vec<u8>)
@@ -374,16 +371,13 @@ impl<T: BinSerialize> SequenceColumnExt<Option<T>> for ColumnarOptionAlgorithm {
 		count.div_ceil(8) + payload_len
 	}
 
-	fn column_serialized_len_at(
-		bytes: &[u8],
-		offset: usize,
-		count: usize,
-	) -> BinResult<usize> {
-		let (bitmap, payload) = bitmap_at(bytes, offset, count)?;
-		Ok(
-			column_end::<T>(bytes, payload, count_bitmap_ones(bitmap, count))?
-				- offset,
-		)
+	fn skip_column(reader: &mut BinReader<'_>, count: usize) -> BinResult<()> {
+		let (_, _, some_count) = read_tags::<(), T>(reader, count)?;
+		if some_count > 0 {
+			let mut inner_reader = reader.enter_nested()?;
+			T::SequenceAlgorithm::skip_column(&mut inner_reader, some_count)?;
+		}
+		Ok(())
 	}
 
 	#[inline]
@@ -534,12 +528,18 @@ fn open_result_cursor<'a, T: BinSerialize, E: BinSerialize, OkC, ErrC>(
 	open_err: impl FnOnce(&mut BinReader<'a>, usize) -> BinResult<ErrC>,
 ) -> BinResult<ResultCursor<'a, OkC, ErrC>> {
 	let (bitmap, ok_count, err_count) = read_tags::<T, E>(reader, count)?;
-	let ok = (ok_count > 0)
-		.then(|| open_ok(reader, ok_count))
-		.transpose()?;
-	let err = (err_count > 0)
-		.then(|| open_err(reader, err_count))
-		.transpose()?;
+	let (ok, err) = if ok_count > 0 || err_count > 0 {
+		let mut inner_reader = reader.enter_nested()?;
+		let ok = (ok_count > 0)
+			.then(|| open_ok(&mut inner_reader, ok_count))
+			.transpose()?;
+		let err = (err_count > 0)
+			.then(|| open_err(&mut inner_reader, err_count))
+			.transpose()?;
+		(ok, err)
+	} else {
+		(None, None)
+	};
 	Ok(ResultCursor {
 		bitmap: BitmapCursor::new(bitmap, 0..count),
 		ok,
@@ -610,16 +610,14 @@ impl<T: BinSerialize, E: BinSerialize> SequenceColumnExt<Result<T, E>>
 		let ok_range = range.start - err_range.start..range.end - err_range.end;
 		let ok_total = ok_range.len();
 		let err_total = err_range.len();
-		let ok = (ok_count > 0)
-			.then(|| {
-				T::SequenceAlgorithm::open_cursor_range(reader, ok_count, ok_range)
-			})
-			.transpose()?;
-		let err = (err_count > 0)
-			.then(|| {
-				E::SequenceAlgorithm::open_cursor_range(reader, err_count, err_range)
-			})
-			.transpose()?;
+		let (ok, err) = if ok_count > 0 || err_count > 0 {
+			let mut inner_reader = reader.enter_nested()?;
+			let ok = open_inner_range::<T>(&mut inner_reader, ok_count, ok_range)?;
+			let err = open_inner_range::<E>(&mut inner_reader, err_count, err_range)?;
+			(ok, err)
+		} else {
+			(None, None)
+		};
 		Ok(ResultCursor {
 			bitmap: BitmapCursor::new(bitmap, range),
 			ok,
@@ -627,6 +625,25 @@ impl<T: BinSerialize, E: BinSerialize> SequenceColumnExt<Result<T, E>>
 			ok_total,
 			err_total,
 		})
+	}
+
+	fn deserialize_column_par(
+		reader: &mut BinReader<'_>,
+		count: usize,
+	) -> BinResult<Vec<Result<T::DeserTarget, E::DeserTarget>>> {
+		open_result_cursor::<T, E, _, _>(
+			reader,
+			count,
+			|r, n| {
+				T::SequenceAlgorithm::deserialize_column_par(r, n)
+					.map(|v| VecDequeCursor(v.into()))
+			},
+			|r, n| {
+				E::SequenceAlgorithm::deserialize_column_par(r, n)
+					.map(|v| VecDequeCursor(v.into()))
+			},
+		)?
+		.take_items(count)
 	}
 
 	fn serialize_column<'a, I>(values: I, count: usize, buffer: &mut Vec<u8>)
@@ -686,15 +703,18 @@ impl<T: BinSerialize, E: BinSerialize> SequenceColumnExt<Result<T, E>>
 		count.div_ceil(8) + ok_len + err_len
 	}
 
-	fn column_serialized_len_at(
-		bytes: &[u8],
-		offset: usize,
-		count: usize,
-	) -> BinResult<usize> {
-		let (bitmap, payload) = bitmap_at(bytes, offset, count)?;
-		let errors = count_bitmap_ones(bitmap, count);
-		let err_offset = column_end::<T>(bytes, payload, count - errors)?;
-		Ok(column_end::<E>(bytes, err_offset, errors)? - offset)
+	fn skip_column(reader: &mut BinReader<'_>, count: usize) -> BinResult<()> {
+		let (_, ok_count, err_count) = read_tags::<T, E>(reader, count)?;
+		if ok_count > 0 || err_count > 0 {
+			let mut inner_reader = reader.enter_nested()?;
+			if ok_count > 0 {
+				T::SequenceAlgorithm::skip_column(&mut inner_reader, ok_count)?;
+			}
+			if err_count > 0 {
+				E::SequenceAlgorithm::skip_column(&mut inner_reader, err_count)?;
+			}
+		}
+		Ok(())
 	}
 
 	#[inline]
@@ -808,9 +828,8 @@ pub fn read_enum_tags_and_tally<'a, const V: usize, const ALL_1BYTE: bool>(
 }
 
 /// Scans `count` enum discriminant tags at `offset`, returning `(end_cursor, variant_counts)`.
-#[doc(hidden)]
 #[inline(always)]
-pub fn scan_enum_tags_at<const V: usize, const ALL_1BYTE: bool>(
+fn scan_enum_tags_at<const V: usize, const ALL_1BYTE: bool>(
 	bytes: &[u8],
 	offset: usize,
 	count: usize,
@@ -932,7 +951,7 @@ impl<T: UnitEnumColumn> DirectEncode<T> for UnitEnumDirect<T> {
 	const LAYOUT: DirectLayout = if T::ALL_TAGS_1BYTE {
 		DirectLayout::Fixed
 	} else {
-		DirectLayout::Lengths
+		DirectLayout::Measured
 	};
 
 	#[inline(always)]
@@ -1113,24 +1132,15 @@ impl<T: UnitEnumColumn> SequenceColumnExt<T> for UnitEnumSequenceAlgorithm {
 		count: usize,
 		range: Range<usize>,
 	) -> BinResult<Self::Cursor<'a>> {
-		if T::ALL_TAGS_1BYTE {
-			let bytes = reader.read_exact(count)?;
-			let selected = &bytes[range];
-			validate_unit_enum_tags::<T>(selected, selected.len())?;
+		let cursor = Self::open_cursor(reader, count)?;
+		if cursor.all_1byte {
 			return Ok(UnitEnumCursor {
-				tags: selected,
+				tags: &cursor.tags[range],
 				all_1byte: true,
 				_marker: PhantomData,
 			});
 		}
-		let mut par = Self::open_cursor(reader, count)?;
-		if range.start > 0 {
-			par = par.split_at(range.start)?.1;
-		}
-		if range.end < count {
-			par = par.split_at(range.len())?.0;
-		}
-		Ok(par)
+		split_par_cursor_range(cursor, count, range)
 	}
 
 	#[inline]
@@ -1171,13 +1181,9 @@ impl<T: UnitEnumColumn> SequenceColumnExt<T> for UnitEnumSequenceAlgorithm {
 		Self::column_serialized_len(values, count)
 	}
 
-	fn column_serialized_len_at(
-		bytes: &[u8],
-		offset: usize,
-		count: usize,
-	) -> BinResult<usize> {
-		ensure_len_at(bytes, offset, 0)?;
-		validate_unit_enum_tags::<T>(&bytes[offset..], count)
+	fn skip_column(reader: &mut BinReader<'_>, count: usize) -> BinResult<()> {
+		let len = validate_unit_enum_tags::<T>(reader.rest(), count)?;
+		reader.skip(len)
 	}
 }
 

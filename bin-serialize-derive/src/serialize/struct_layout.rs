@@ -3,8 +3,8 @@ use syn::{Fields, Path, Type};
 
 use super::columnar_struct::expand_reordered_struct_columnar;
 use super::{
-	SerializeMethods, StructField, StructKind, checked_advance_cursor,
-	construct_self, deserialize_field_expr, field_is_fixed, parse_struct_fields,
+	SerializeMethods, StructField, StructKind, construct_self,
+	deserialize_field_expr, field_is_fixed, parse_struct_fields, skip_field_stmt,
 };
 
 pub(crate) fn expand_fixed_struct(
@@ -38,11 +38,7 @@ pub(crate) fn expand_fixed_struct(
 		#(#serialize_fields)*
 	};
 	let serialized_len = quote! { #fixed_total_const };
-	let serialized_len_at = quote! {
-		let size = #fixed_total_const;
-		#crate_path::__private::ensure_len_at(bytes, offset, size)?;
-		::std::result::Result::Ok(size)
-	};
+	let skip = quote! { reader.skip(#fixed_total_const) };
 	let deserialize = if debug_print {
 		let body = expand_declaration_order_deserialize(
 			crate_path, type_ident, &kind, &parsed, false, true,
@@ -91,7 +87,7 @@ pub(crate) fn expand_fixed_struct(
 		wire_width: quote! { #crate_path::WireWidth::fixed(<Self as #crate_path::FixedWidth>::WIDTH) },
 		serialize,
 		serialized_len,
-		serialized_len_at,
+		skip,
 		deserialize,
 		deserialize_par,
 		extra_impls: fixed_impl,
@@ -187,14 +183,14 @@ pub(crate) fn expand_reordered_struct(
 	let mut fixed_ser = Vec::new();
 	let mut var_ser = Vec::new();
 	let mut len_terms = Vec::new();
-	let mut fixed_len_at = Vec::new();
-	let mut var_len_at = Vec::new();
+	let mut fixed_skip = Vec::new();
+	let mut var_skip = Vec::new();
 
 	for field in &active {
 		let access = field.access(quote! { self });
 		let ty = field.ty;
 		let fixed = field_is_fixed(crate_path, ty);
-		let advance = checked_advance_cursor(crate_path, ty);
+		let skip_step = skip_field_stmt(crate_path, ty);
 		fixed_ser.push(quote! {
 			if #fixed {
 				#crate_path::BinSerialize::serialize(&#access, buffer);
@@ -208,31 +204,24 @@ pub(crate) fn expand_reordered_struct(
 		len_terms.push(quote! {
 			+ #crate_path::BinSerialize::serialized_len(&#access)
 		});
-		fixed_len_at.push(quote! {
+		fixed_skip.push(quote! {
 			if #fixed {
-				#advance
+				#skip_step
 			}
 		});
-		var_len_at.push(quote! {
+		var_skip.push(quote! {
 			if !#fixed {
-				#advance
+				#skip_step
 			}
 		});
 	}
 
 	let serialize = quote! { #(#fixed_ser)* #(#var_ser)* };
 	let serialized_len = quote! { 0usize #(#len_terms)* };
-	let serialized_len_at = quote! {
-		if offset > bytes.len() {
-			return ::std::result::Result::Err(#crate_path::BinError::UnexpectedEof {
-				needed: 0,
-				remaining: 0,
-			});
-		}
-		let mut cursor = offset;
-		#(#fixed_len_at)*
-		#(#var_len_at)*
-		::std::result::Result::Ok(cursor - offset)
+	let skip = quote! {
+		#(#fixed_skip)*
+		#(#var_skip)*
+		::std::result::Result::Ok(())
 	};
 	let deserialize = expand_reordered_struct_deserialize(
 		crate_path,
@@ -282,7 +271,7 @@ pub(crate) fn expand_reordered_struct(
 		},
 		serialize,
 		serialized_len,
-		serialized_len_at,
+		skip,
 		deserialize,
 		deserialize_par,
 		extra_impls: columnar_impl,
@@ -439,24 +428,16 @@ fn expand_parallel_struct_deserialize(
 		});
 		if fixed_layout {
 			scan_fixed_fields.push(quote! {
-				#start = __bin_cursor;
-				let __bin_len = <#ty as #crate_path::FixedWidth>::WIDTH;
-				__bin_cursor = __bin_cursor
-					.checked_add(__bin_len)
-					.ok_or(#crate_path::BinError::LengthOverflow(__bin_len as u64))?;
-				#crate_path::__private::ensure_len_at(__bin_bytes, __bin_cursor, 0)?;
-				#end = __bin_cursor;
+				#start = __bin_total - __bin_scan.remaining();
+				__bin_scan.skip(<#ty as #crate_path::FixedWidth>::WIDTH)?;
+				#end = __bin_total - __bin_scan.remaining();
 			});
 		} else {
 			let fixed = field_is_fixed(crate_path, ty);
 			let scan_step = quote! {
-				#start = __bin_cursor;
-				let __bin_len = <#ty as #crate_path::BinSerialize>::serialized_len_at(__bin_bytes, __bin_cursor)?;
-				__bin_cursor = __bin_cursor
-					.checked_add(__bin_len)
-					.ok_or(#crate_path::BinError::LengthOverflow(__bin_len as u64))?;
-				#crate_path::__private::ensure_len_at(__bin_bytes, __bin_cursor, 0)?;
-				#end = __bin_cursor;
+				#start = __bin_total - __bin_scan.remaining();
+				<#ty as #crate_path::BinSerialize>::skip(&mut __bin_scan)?;
+				#end = __bin_total - __bin_scan.remaining();
 			};
 			scan_fixed_fields.push(quote! { if #fixed { #scan_step } });
 			scan_variable_fields.push(quote! { if !#fixed { #scan_step } });
@@ -531,10 +512,12 @@ fn expand_parallel_struct_deserialize(
 	quote! {
 		let __bin_bytes = reader.rest();
 		let __bin_depth = reader.remaining_depth();
-		let mut __bin_cursor = 0usize;
+		let mut __bin_scan = #crate_path::BinReader::with_max_depth(__bin_bytes, __bin_depth);
+		let __bin_total = __bin_scan.remaining();
 		#(#scan_decls)*
 		#(#scan_fixed_fields)*
 		#(#scan_variable_fields)*
+		let __bin_consumed = __bin_total - __bin_scan.remaining();
 		#(#slot_decls)*
 		let __bin_needs_scope = false #(#needs_scope_checks)*;
 		if __bin_needs_scope {
@@ -545,7 +528,7 @@ fn expand_parallel_struct_deserialize(
 		} else {
 			#(#inline_all)*
 		}
-		reader.skip(__bin_cursor)?;
+		reader.skip(__bin_consumed)?;
 		#(#take_fields)*
 		::std::result::Result::Ok(#constructed)
 	}

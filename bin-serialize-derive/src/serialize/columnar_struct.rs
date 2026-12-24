@@ -51,8 +51,8 @@ pub(crate) fn expand_reordered_struct_columnar(
 	let mut var_ser = Vec::new();
 	let mut fixed_len = Vec::new();
 	let mut var_len = Vec::new();
-	let mut fixed_len_at = Vec::new();
-	let mut var_len_at = Vec::new();
+	let mut fixed_skip = Vec::new();
+	let mut var_skip = Vec::new();
 	let mut cursor_decls = Vec::new();
 	let mut cursor_open_fixed = Vec::new();
 	let mut cursor_open_var = Vec::new();
@@ -211,29 +211,22 @@ pub(crate) fn expand_reordered_struct_columnar(
 		};
 		let len_step = quote! {
 			__bin_total += <#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::column_serialized_len(
-				values.iter().map(|__bin_raw| {
-					let __bin_item: &Self = ::std::borrow::Borrow::borrow(__bin_raw);
-					&#access_item
-				}),
+				values.clone().map(|__bin_item| &#access_item),
 				__bin_count,
 			);
 		};
-		let len_at_step = quote! {
-			let __bin_len = <#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::column_serialized_len_at(
-				bytes,
-				__bin_cursor,
+		let skip_step = quote! {
+			<#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::skip_column(
+				reader,
 				count,
 			)?;
-			__bin_cursor = __bin_cursor
-				.checked_add(__bin_len)
-				.ok_or(#crate_path::BinError::LengthOverflow(__bin_len as u64))?;
 		};
 		fixed_ser.push(quote! { if #fixed { #ser_step } });
 		var_ser.push(quote! { if !#fixed { #ser_step } });
 		fixed_len.push(quote! { if #fixed { #len_step } });
 		var_len.push(quote! { if !#fixed { #len_step } });
-		fixed_len_at.push(quote! { if #fixed { #len_at_step } });
-		var_len_at.push(quote! { if !#fixed { #len_at_step } });
+		fixed_skip.push(quote! { if #fixed { #skip_step } });
+		var_skip.push(quote! { if !#fixed { #skip_step } });
 
 		if parallel_struct_enabled {
 			par_send_checks.push(quote! {
@@ -471,25 +464,27 @@ pub(crate) fn expand_reordered_struct_columnar(
 				#(#var_ser)*
 			}
 
-			fn column_serialized_len_items<__BinS: ::std::borrow::Borrow<Self>>(
-				values: &[__BinS],
-			) -> usize {
-				let __bin_count = values.len();
+			fn column_serialized_len<'__bin_a, __BinI>(
+				values: __BinI,
+				__bin_count: usize,
+			) -> usize
+			where
+				Self: '__bin_a,
+				__BinI: ::std::iter::Iterator<Item = &'__bin_a Self> + ::std::clone::Clone,
+			{
 				let mut __bin_total = 0usize;
 				#(#fixed_len)*
 				#(#var_len)*
 				__bin_total
 			}
 
-			fn column_serialized_len_at(
-				bytes: &[u8],
-				offset: usize,
+			fn skip_column(
+				reader: &mut #crate_path::BinReader<'_>,
 				count: usize,
-			) -> #crate_path::BinResult<usize> {
-				let mut __bin_cursor = offset;
-				#(#fixed_len_at)*
-				#(#var_len_at)*
-				::std::result::Result::Ok(__bin_cursor - offset)
+			) -> #crate_path::BinResult<()> {
+				#(#fixed_skip)*
+				#(#var_skip)*
+				::std::result::Result::Ok(())
 			}
 
 			fn deserialize_column_range(
@@ -509,19 +504,6 @@ pub(crate) fn expand_reordered_struct_columnar(
 				count: usize,
 			) -> #crate_path::BinResult<::std::vec::Vec<Self>> {
 				#deser_par_body
-			}
-
-			fn deserialize_column_element(
-				reader: &mut #crate_path::BinReader<'_>,
-				count: usize,
-				index: usize,
-			) -> #crate_path::BinResult<Self> {
-				let __bin_range = index..index + 1;
-				#(#cursor_decls)*
-				#(#cursor_open_fixed)*
-				#(#cursor_open_var)*
-				#(#cursor_unwraps)*
-				::std::result::Result::Ok(#build_from_cursors)
 			}
 		}
 	}
@@ -554,18 +536,21 @@ fn expand_empty_struct_columnar(
 					#crate_path::__private::write_len(buffer, values.len());
 				}
 			}
-			fn column_serialized_len_items<__BinS: ::std::borrow::Borrow<Self>>(
-				_values: &[__BinS],
-			) -> usize {
+			fn column_serialized_len<'__bin_a, __BinI>(
+				_values: __BinI,
+				_count: usize,
+			) -> usize
+			where
+				Self: '__bin_a,
+				__BinI: ::std::iter::Iterator<Item = &'__bin_a Self> + ::std::clone::Clone,
+			{
 				0
 			}
-			fn column_serialized_len_at(
-				bytes: &[u8],
-				offset: usize,
+			fn skip_column(
+				_reader: &mut #crate_path::BinReader<'_>,
 				_count: usize,
-			) -> #crate_path::BinResult<usize> {
-				#crate_path::__private::ensure_len_at(bytes, offset, 0)?;
-				::std::result::Result::Ok(0)
+			) -> #crate_path::BinResult<()> {
+				::std::result::Result::Ok(())
 			}
 			fn deserialize_column_range(
 				_reader: &mut #crate_path::BinReader<'_>,

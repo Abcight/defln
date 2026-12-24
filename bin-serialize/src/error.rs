@@ -5,6 +5,7 @@ use std::fmt;
 pub type BinResult<T> = Result<T, BinError>;
 
 /// Error returned when decoding or validating serialized binary data fails.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BinError {
 	/// Input ended before the required number of bytes could be read.
@@ -113,6 +114,7 @@ impl Error for BinError {}
 
 /// Error returned by [`crate::BinReflect::get_field`] and
 /// [`crate::BinReflect::set_field`].
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BinReflectError {
 	/// Requested field or variant index does not exist.

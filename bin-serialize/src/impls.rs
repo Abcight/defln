@@ -25,14 +25,13 @@ use crate::algorithms::{
 use crate::api::{
 	BinSerialize, BinaryArrayAlgorithm, BinarySequenceAlgorithm, ColumnCursor,
 	ColumnarSequence, FixedWidth, ParColumnCursor, SequenceColumnExt,
-	advance_by_value, ensure_progress, serialized_len_of_sequence,
+	ensure_progress, skip_sequence, skip_value_checked,
 };
 use crate::direct::{DirectEncode, Finish, append_reserved_vec};
 use crate::error::{BinError, BinResult};
 use crate::format::{
-	WireWidth, bounded_capacity_for, ensure_collection_len, ensure_len_at,
-	length_overflow, read_len, read_len_at_with_prefix_len, read_u8_at,
-	serialized_len_of_bytes, serialized_len_prefix, write_len,
+	WireWidth, bounded_capacity_for, ensure_collection_len, length_overflow,
+	read_len, serialized_len_prefix, skip_bytes, write_len,
 };
 use crate::reader::BinReader;
 
@@ -268,8 +267,8 @@ impl BinSerialize for str {
 	}
 
 	#[inline]
-	fn serialized_len_at(bytes: &[u8], offset: usize) -> BinResult<usize> {
-		serialized_len_of_bytes(bytes, offset)
+	fn skip(reader: &mut BinReader<'_>) -> BinResult<()> {
+		skip_bytes(reader)
 	}
 
 	#[inline]
@@ -310,8 +309,8 @@ macro_rules! impl_delegate_bin_serialize {
 			}
 
 			#[inline]
-			fn serialized_len_at(bytes: &[u8], offset: usize) -> BinResult<usize> {
-				<$inner as BinSerialize>::serialized_len_at(bytes, offset)
+			fn skip(reader: &mut BinReader<'_>) -> BinResult<()> {
+				<$inner as BinSerialize>::skip(reader)
 			}
 
 			#[inline]
@@ -365,10 +364,8 @@ impl<T: BinSerialize> BinSerialize for [T] {
 	}
 
 	#[inline]
-	fn serialized_len_at(bytes: &[u8], offset: usize) -> BinResult<usize> {
-		<T::SequenceAlgorithm as BinarySequenceAlgorithm<T>>::serialized_len_at(
-			bytes, offset,
-		)
+	fn skip(reader: &mut BinReader<'_>) -> BinResult<()> {
+		<T::SequenceAlgorithm as BinarySequenceAlgorithm<T>>::skip(reader)
 	}
 
 	#[inline]
@@ -405,6 +402,11 @@ impl<T: BinSerialize, const N: usize> BinSerialize for [T; N] {
 		<T::ArrayAlgorithm<N> as BinaryArrayAlgorithm<T, N>>::serialized_len_at(
 			bytes, offset,
 		)
+	}
+
+	#[inline]
+	fn skip(reader: &mut BinReader<'_>) -> BinResult<()> {
+		<T::ArrayAlgorithm<N> as BinaryArrayAlgorithm<T, N>>::skip(reader)
 	}
 
 	#[inline]
@@ -475,18 +477,10 @@ impl<T: BinSerialize> BinSerialize for Option<T> {
 	}
 
 	#[inline]
-	fn serialized_len_at(bytes: &[u8], offset: usize) -> BinResult<usize> {
-		match read_u8_at(bytes, offset)? {
-			0 => Ok(1),
-			1 => {
-				let value_offset = offset
-					.checked_add(1)
-					.ok_or(BinError::LengthOverflow(1))?;
-				let value_len = T::serialized_len_at(bytes, value_offset)?;
-				1usize
-					.checked_add(value_len)
-					.ok_or(BinError::LengthOverflow(value_len as u64))
-			}
+	fn skip(reader: &mut BinReader<'_>) -> BinResult<()> {
+		match reader.read_u8()? {
+			0 => Ok(()),
+			1 => T::skip(reader),
 			value => Err(BinError::InvalidBool(value)),
 		}
 	}
@@ -539,24 +533,15 @@ impl<T: BinSerialize, E: BinSerialize> BinSerialize for Result<T, E> {
 	}
 
 	#[inline]
-	fn serialized_len_at(bytes: &[u8], offset: usize) -> BinResult<usize> {
-		let tag = read_u8_at(bytes, offset)?;
-		let payload_offset = offset
-			.checked_add(1)
-			.ok_or(BinError::LengthOverflow(1))?;
-		let payload_len = match tag {
-			0 => T::serialized_len_at(bytes, payload_offset)?,
-			1 => E::serialized_len_at(bytes, payload_offset)?,
-			value => {
-				return Err(BinError::InvalidEnumTag {
-					type_name: "core::result::Result",
-					tag: u32::from(value),
-				});
-			}
-		};
-		1usize
-			.checked_add(payload_len)
-			.ok_or(BinError::LengthOverflow(payload_len as u64))
+	fn skip(reader: &mut BinReader<'_>) -> BinResult<()> {
+		match reader.read_u8()? {
+			0 => T::skip(reader),
+			1 => E::skip(reader),
+			value => Err(BinError::InvalidEnumTag {
+				type_name: "core::result::Result",
+				tag: u32::from(value),
+			}),
+		}
 	}
 
 	#[inline]
@@ -611,8 +596,9 @@ macro_rules! impl_smart_pointer {
 			}
 
 			#[inline]
-			fn serialized_len_at(bytes: &[u8], offset: usize) -> BinResult<usize> {
-				T::serialized_len_at(bytes, offset)
+			fn skip(reader: &mut BinReader<'_>) -> BinResult<()> {
+				let mut reader = reader.enter_nested()?;
+				T::skip(&mut reader)
 			}
 
 			#[inline]
@@ -656,8 +642,8 @@ macro_rules! impl_smart_pointer {
 			}
 
 			#[inline]
-			fn serialized_len_at(bytes: &[u8], offset: usize) -> BinResult<usize> {
-				<str as BinSerialize>::serialized_len_at(bytes, offset)
+			fn skip(reader: &mut BinReader<'_>) -> BinResult<()> {
+				<str as BinSerialize>::skip(reader)
 			}
 
 			#[inline]
@@ -753,8 +739,8 @@ macro_rules! impl_seq_collection {
 				serialized_len_iter_seq(self.iter())
 			}
 
-			fn serialized_len_at(bytes: &[u8], offset: usize) -> BinResult<usize> {
-				serialized_len_of_sequence::<T>(bytes, offset, $overhead)
+			fn skip(reader: &mut BinReader<'_>) -> BinResult<()> {
+				skip_sequence::<T>(reader, $overhead)
 			}
 
 			fn deserialize(reader: &mut BinReader<'_>) -> BinResult<Self::DeserTarget> {
@@ -805,19 +791,15 @@ const fn pair_wire_width<K: BinSerialize, V: BinSerialize>() -> WireWidth {
 	K::WIRE_WIDTH.checked_add(V::WIRE_WIDTH)
 }
 
-fn serialized_len_of_pairs<K: BinSerialize, V: BinSerialize>(
-	bytes: &[u8],
-	offset: usize,
-) -> BinResult<usize> {
-	let (len, prefix_len) = read_len_at_with_prefix_len(bytes, offset)?;
-	let mut cursor = offset
-		.checked_add(prefix_len)
-		.ok_or_else(|| length_overflow(prefix_len as u64))?;
-	ensure_len_at(bytes, cursor, 0)?;
+fn skip_pairs<K: BinSerialize, V: BinSerialize>(
+	reader: &mut BinReader<'_>,
+) -> BinResult<()> {
+	let mut reader = reader.enter_nested()?;
+	let len = read_len(&mut reader)?;
 	let pair_width = const { pair_wire_width::<K, V>() };
 	ensure_collection_len::<(K::DeserTarget, V::DeserTarget)>(
 		len,
-		bytes.len() - cursor,
+		reader.remaining(),
 		pair_width,
 		0,
 	)?;
@@ -825,16 +807,13 @@ fn serialized_len_of_pairs<K: BinSerialize, V: BinSerialize>(
 		let payload_len = len
 			.checked_mul(entry_width)
 			.ok_or_else(|| length_overflow(len as u64))?;
-		ensure_len_at(bytes, cursor, payload_len)?;
-		return prefix_len
-			.checked_add(payload_len)
-			.ok_or_else(|| length_overflow(payload_len as u64));
+		return reader.skip(payload_len);
 	}
 	for _ in 0..len {
-		cursor = advance_by_value::<K>(bytes, cursor)?;
-		cursor = advance_by_value::<V>(bytes, cursor)?;
+		skip_value_checked::<K>(&mut reader)?;
+		skip_value_checked::<V>(&mut reader)?;
 	}
-	Ok(cursor - offset)
+	Ok(())
 }
 
 fn serialize_iter_map<'a, K: BinSerialize + 'a, V: BinSerialize + 'a>(
@@ -933,8 +912,8 @@ macro_rules! impl_map_collection {
 				serialized_len_iter_map(self.iter())
 			}
 
-			fn serialized_len_at(bytes: &[u8], offset: usize) -> BinResult<usize> {
-				serialized_len_of_pairs::<K, V>(bytes, offset)
+			fn skip(reader: &mut BinReader<'_>) -> BinResult<()> {
+				skip_pairs::<K, V>(reader)
 			}
 
 			fn deserialize(reader: &mut BinReader<'_>) -> BinResult<Self::DeserTarget> {
@@ -989,9 +968,9 @@ macro_rules! impl_double_bound_range {
 				}
 
 				#[inline]
-				fn serialized_len_at(bytes: &[u8], offset: usize) -> BinResult<usize> {
-					let cursor = advance_by_value::<T>(bytes, offset)?;
-					Ok(advance_by_value::<T>(bytes, cursor)? - offset)
+				fn skip(reader: &mut BinReader<'_>) -> BinResult<()> {
+					skip_value_checked::<T>(reader)?;
+					skip_value_checked::<T>(reader)
 				}
 
 				#[inline]
@@ -1037,8 +1016,8 @@ macro_rules! impl_single_bound_range {
 				}
 
 				#[inline]
-				fn serialized_len_at(bytes: &[u8], offset: usize) -> BinResult<usize> {
-					T::serialized_len_at(bytes, offset)
+				fn skip(reader: &mut BinReader<'_>) -> BinResult<()> {
+					T::skip(reader)
 				}
 
 				#[inline]
@@ -1188,19 +1167,15 @@ macro_rules! impl_v4_v6_enum {
 				}
 
 				#[inline]
-				fn serialized_len_at(bytes: &[u8], offset: usize) -> BinResult<usize> {
-					let total = match read_u8_at(bytes, offset)? {
-						0 => 1 + $v4_len,
-						1 => 1 + $v6_len,
-						value => {
-							return Err(BinError::InvalidEnumTag {
-								type_name: stringify!($ty),
-								tag: u32::from(value),
-							});
-						}
-					};
-					ensure_len_at(bytes, offset, total)?;
-					Ok(total)
+				fn skip(reader: &mut BinReader<'_>) -> BinResult<()> {
+					match reader.read_u8()? {
+						0 => reader.skip($v4_len),
+						1 => reader.skip($v6_len),
+						value => Err(BinError::InvalidEnumTag {
+							type_name: stringify!($ty),
+							tag: u32::from(value),
+						}),
+					}
 				}
 
 				#[inline]
@@ -1255,10 +1230,9 @@ macro_rules! impl_tuple {
 			}
 
 			#[inline]
-			fn serialized_len_at(bytes: &[u8], offset: usize) -> BinResult<usize> {
-				let mut cursor = offset;
-				$(cursor = advance_by_value::<$name>(bytes, cursor)?;)+
-				Ok(cursor - offset)
+			fn skip(reader: &mut BinReader<'_>) -> BinResult<()> {
+				$(skip_value_checked::<$name>(reader)?;)+
+				Ok(())
 			}
 
 			#[inline]
@@ -1365,29 +1339,24 @@ macro_rules! impl_tuple {
 				)+
 			}
 
-			fn column_serialized_len_items<S: Borrow<Self>>(values: &[S]) -> usize {
-				let count = values.len();
+			fn column_serialized_len<'a, Iter>(values: Iter, count: usize) -> usize
+			where
+				Self: 'a,
+				Iter: Iterator<Item = &'a Self> + Clone,
+			{
 				0usize $(+ <$name::SequenceAlgorithm as SequenceColumnExt<$name>>::column_serialized_len(
-					values.iter().map(|item| &item.borrow().$idx),
+					values.clone().map(|item| &item.$idx),
 					count,
 				))+
 			}
 
-			fn column_serialized_len_at(
-				bytes: &[u8],
-				offset: usize,
-				count: usize,
-			) -> BinResult<usize> {
-				let mut cursor = offset;
+			fn skip_column(reader: &mut BinReader<'_>, count: usize) -> BinResult<()> {
 				$(
-					let len = <$name::SequenceAlgorithm as SequenceColumnExt<$name>>::column_serialized_len_at(
-						bytes, cursor, count,
+					<$name::SequenceAlgorithm as SequenceColumnExt<$name>>::skip_column(
+						reader, count,
 					)?;
-					cursor = cursor
-						.checked_add(len)
-						.ok_or(BinError::LengthOverflow(len as u64))?;
 				)+
-				Ok(cursor - offset)
+				Ok(())
 			}
 
 			#[allow(non_snake_case)]
@@ -1436,20 +1405,6 @@ macro_rules! impl_tuple {
 					out.push(item);
 				}
 				Ok(out)
-			}
-
-			#[allow(non_snake_case)]
-			fn deserialize_column_element(
-				reader: &mut BinReader<'_>,
-				count: usize,
-				index: usize,
-			) -> BinResult<Self::DeserTarget> {
-				$(
-					let mut $name = <$name::SequenceAlgorithm as SequenceColumnExt<$name>>::open_cursor_range(
-						reader, count, index..index + 1,
-					)?;
-				)+
-				Ok(($($name.next_item()?,)+))
 			}
 		}
 	};

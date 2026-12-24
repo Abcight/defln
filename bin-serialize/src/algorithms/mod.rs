@@ -9,15 +9,12 @@ use std::ops::Range;
 
 use crate::api::{
 	BinSerialize, BinaryArrayAlgorithm, BinarySequenceAlgorithm, ColumnarSequence,
-	FixedWidth, ParColumnCursor, SequenceColumnExt, VecDequeCursor, advance_by_value,
-	deserialize_column_scanning_with, sealed,
+	FixedWidth, ParColumnCursor, SequenceColumnExt, VecDequeCursor,
+	deserialize_column_scanning_with, len_at_via_skip, sealed, skip_value_checked,
 };
 use crate::direct::Fallback;
 use crate::error::{BinError, BinResult};
-use crate::format::{
-	WireWidth, check_zero_width_collection_len, ensure_len_at,
-	read_len_at_with_prefix_len, serialized_len_prefix, write_len,
-};
+use crate::format::{WireWidth, serialized_len_prefix, write_len};
 use crate::reader::BinReader;
 
 pub use fixed::{
@@ -28,8 +25,28 @@ pub use length_prefixed::{ColumnarVecAlgorithm, StringCollectionAlgorithm};
 pub(crate) use length_prefixed::{decode_owned_utf8, validate_utf8};
 pub use tagged::{
 	ColumnarOptionAlgorithm, ColumnarResultAlgorithm, EnumTagIter,
-	UnitEnumSequenceAlgorithm, read_enum_tags_and_tally, scan_enum_tags_at,
+	UnitEnumSequenceAlgorithm, read_enum_tags_and_tally,
 };
+
+#[inline]
+fn open_inner_range<'a, T: BinSerialize>(
+	reader: &mut BinReader<'a>,
+	total: usize,
+	range: Range<usize>,
+) -> BinResult<
+	Option<<T::SequenceAlgorithm as SequenceColumnExt<T>>::Cursor<'a>>,
+> {
+	if total == 0 {
+		return Ok(None);
+	}
+	if range.is_empty() {
+		T::SequenceAlgorithm::skip_column(reader, total)?;
+		return Ok(None);
+	}
+	Ok(Some(T::SequenceAlgorithm::open_cursor_range(
+		reader, total, range,
+	)?))
+}
 
 #[inline]
 fn split_optional_cursor<P: ParColumnCursor>(
@@ -106,24 +123,13 @@ impl<T: BinSerialize> SequenceColumnExt<T> for ScanningSequenceAlgorithm {
 		count: usize,
 		range: Range<usize>,
 	) -> BinResult<Self::Cursor<'a>> {
-		if T::WIRE_WIDTH.is_zero() {
-			check_zero_width_collection_len::<T::DeserTarget>(count)?;
-		}
-		let skip = |reader: &mut BinReader<'_>, n| {
-			let size = <Self as SequenceColumnExt<T>>::column_serialized_len_at(
-				reader.rest(),
-				0,
-				n,
-			)?;
-			reader.skip(size)
-		};
-		skip(reader, range.start)?;
+		<Self as SequenceColumnExt<T>>::skip_column(reader, range.start)?;
 		let rows = deserialize_column_scanning_with::<T>(
 			reader,
 			range.len(),
 			T::deserialize,
 		)?;
-		skip(reader, count - range.end)?;
+		<Self as SequenceColumnExt<T>>::skip_column(reader, count - range.end)?;
 		Ok(VecDequeCursor(rows.into()))
 	}
 
@@ -191,18 +197,20 @@ impl<T: BinSerialize, const N: usize> BinaryArrayAlgorithm<T, N>
 	}
 
 	#[inline]
-	fn serialized_len_at(bytes: &[u8], offset: usize) -> BinResult<usize> {
+	fn skip(reader: &mut BinReader<'_>) -> BinResult<()> {
 		if let Some(width) = <Self as BinaryArrayAlgorithm<T, N>>::WIRE_WIDTH.as_fixed()
 		{
-			ensure_len_at(bytes, offset, width)?;
-			return Ok(width);
+			return reader.skip(width);
 		}
-		ensure_len_at(bytes, offset, 0)?;
-		let mut cursor = offset;
 		for _ in 0..N {
-			cursor = advance_by_value::<T>(bytes, cursor)?;
+			skip_value_checked::<T>(reader)?;
 		}
-		Ok(cursor - offset)
+		Ok(())
+	}
+
+	#[inline]
+	fn serialized_len_at(bytes: &[u8], offset: usize) -> BinResult<usize> {
+		len_at_via_skip(bytes, offset, <Self as BinaryArrayAlgorithm<T, N>>::skip)
 	}
 
 	#[inline]
@@ -372,23 +380,16 @@ impl<T: ColumnarSequence> SequenceColumnExt<T> for ColumnarSequenceAlgorithm {
 		if count == 0 {
 			return 0;
 		}
-		let mut refs = Vec::with_capacity(count);
-		refs.extend(values);
-		T::column_serialized_len_items(&refs)
+		T::column_serialized_len(values, count)
 	}
 
 	#[inline]
-	fn column_serialized_len_at(
-		bytes: &[u8],
-		offset: usize,
-		count: usize,
-	) -> BinResult<usize> {
-		ensure_len_at(bytes, offset, 0)?;
-		ensure_columnar_min_bytes::<T>(count, bytes.len() - offset)?;
+	fn skip_column(reader: &mut BinReader<'_>, count: usize) -> BinResult<()> {
+		ensure_columnar_min_bytes::<T>(count, reader.remaining())?;
 		if count == 0 {
-			return Ok(0);
+			return Ok(());
 		}
-		T::column_serialized_len_at(bytes, offset, count)
+		T::skip_column(reader, count)
 	}
 
 	#[inline]
@@ -432,30 +433,8 @@ impl<T: ColumnarSequence> BinarySequenceAlgorithm<T> for ColumnarSequenceAlgorit
 		let col_len = if values.is_empty() {
 			0
 		} else {
-			T::column_serialized_len_items(values)
+			T::column_serialized_len(values.iter(), values.len())
 		};
 		serialized_len_prefix(values.len()) + col_len
-	}
-
-	#[inline]
-	fn deserialize_element(
-		bytes: &[u8],
-		offset: usize,
-		index: usize,
-	) -> BinResult<T::DeserTarget> {
-		let (count, prefix_len) = read_len_at_with_prefix_len(bytes, offset)?;
-		if T::HAS_ZERO_WIRE_WIDTH {
-			check_zero_width_collection_len::<T::DeserTarget>(count)?;
-		}
-		if index >= count {
-			return Err(BinError::IndexOutOfBounds { index, len: count });
-		}
-		let col_offset = offset
-			.checked_add(prefix_len)
-			.ok_or(BinError::LengthOverflow(prefix_len as u64))?;
-		ensure_len_at(bytes, col_offset, 0)?;
-		ensure_columnar_min_bytes::<T>(count, bytes.len() - col_offset)?;
-		let mut reader = BinReader::new(&bytes[col_offset..]);
-		T::deserialize_column_element(&mut reader, count, index)
 	}
 }

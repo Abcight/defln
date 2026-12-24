@@ -195,20 +195,25 @@ pub fn write_len(buffer: &mut Vec<u8>, len: usize) {
 	write_varint_u64(buffer, len as u64);
 }
 
+#[inline(always)]
+pub(crate) fn encode_varint_u64(value: u64, mut write: impl FnMut(&[u8])) {
+	if value <= 0x3f {
+		write(&[value as u8]);
+	} else if value <= 0x3fff {
+		write(&((value as u16) | (0b01 << 14)).to_be_bytes());
+	} else if value <= 0x3fff_ffff {
+		write(&((value as u32) | (0b10 << 30)).to_be_bytes());
+	} else if value <= MAX_8BYTE_VARINT {
+		write(&(value | (0b11 << 62)).to_be_bytes());
+	} else {
+		let be = value.to_be_bytes();
+		write(&[0xff, be[0], be[1], be[2], be[3], be[4], be[5], be[6], be[7]]);
+	}
+}
+
 #[inline]
 pub fn write_varint_u64(buffer: &mut Vec<u8>, value: u64) {
-	if value <= 0x3f {
-		buffer.push(value as u8);
-	} else if value <= 0x3fff {
-		buffer.extend_from_slice(&((value as u16) | (0b01 << 14)).to_be_bytes());
-	} else if value <= 0x3fff_ffff {
-		buffer.extend_from_slice(&((value as u32) | (0b10 << 30)).to_be_bytes());
-	} else if value <= MAX_8BYTE_VARINT {
-		buffer.extend_from_slice(&(value | (0b11 << 62)).to_be_bytes());
-	} else {
-		buffer.push(0xff);
-		buffer.extend_from_slice(&value.to_be_bytes());
-	}
+	encode_varint_u64(value, |slice| buffer.extend_from_slice(slice));
 }
 
 #[inline]
@@ -315,7 +320,7 @@ fn read_varint_u64_at_multibyte(
 }
 
 #[inline]
-pub fn read_len_at_with_prefix_len(
+pub(crate) fn read_len_at_with_prefix_len(
 	bytes: &[u8],
 	offset: usize,
 ) -> BinResult<(usize, usize)> {
@@ -325,7 +330,7 @@ pub fn read_len_at_with_prefix_len(
 }
 
 #[inline]
-pub fn read_varint_u32_at_with_prefix_len(
+pub(crate) fn read_varint_u32_at_with_prefix_len(
 	bytes: &[u8],
 	offset: usize,
 ) -> BinResult<(u32, usize)> {
@@ -349,22 +354,13 @@ fn validate_varint_u64(value: u64, tag: u8) -> BinResult<u64> {
 }
 
 #[inline]
-pub(crate) fn serialized_len_of_bytes(
-	bytes: &[u8],
-	offset: usize,
-) -> BinResult<usize> {
-	let (len, prefix_len) = read_len_at_with_prefix_len(bytes, offset)?;
-	let data_offset = offset
-		.checked_add(prefix_len)
-		.ok_or(BinError::LengthOverflow(prefix_len as u64))?;
-	ensure_len_at(bytes, data_offset, len)?;
-	prefix_len
-		.checked_add(len)
-		.ok_or(BinError::LengthOverflow(len as u64))
+pub(crate) fn skip_bytes(reader: &mut BinReader<'_>) -> BinResult<()> {
+	let len = read_len(reader)?;
+	reader.skip(len)
 }
 
 #[inline]
-pub(crate) fn read_u8_at(bytes: &[u8], offset: usize) -> BinResult<u8> {
+fn read_u8_at(bytes: &[u8], offset: usize) -> BinResult<u8> {
 	if let Some(&byte) = bytes.get(offset) {
 		Ok(byte)
 	} else {

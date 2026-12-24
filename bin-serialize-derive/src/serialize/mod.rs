@@ -18,7 +18,7 @@ pub(crate) struct SerializeMethods {
 	pub(crate) wire_width: proc_macro2::TokenStream,
 	pub(crate) serialize: proc_macro2::TokenStream,
 	pub(crate) serialized_len: proc_macro2::TokenStream,
-	pub(crate) serialized_len_at: proc_macro2::TokenStream,
+	pub(crate) skip: proc_macro2::TokenStream,
 	pub(crate) deserialize: proc_macro2::TokenStream,
 	pub(crate) deserialize_par: proc_macro2::TokenStream,
 	pub(crate) extra_impls: proc_macro2::TokenStream,
@@ -100,15 +100,12 @@ pub(crate) fn construct_self(
 	}
 }
 
-pub(crate) fn checked_advance_cursor(
+pub(crate) fn skip_field_stmt(
 	crate_path: &Path,
 	ty: &Type,
 ) -> proc_macro2::TokenStream {
 	quote! {
-		let __bin_len = <#ty as #crate_path::BinSerialize>::serialized_len_at(bytes, cursor)?;
-		cursor = cursor
-			.checked_add(__bin_len)
-			.ok_or(#crate_path::BinError::LengthOverflow(__bin_len as u64))?;
+		<#ty as #crate_path::BinSerialize>::skip(reader)?;
 	}
 }
 
@@ -215,7 +212,7 @@ pub(crate) fn expand_bin_serialize(
 	let wire_width = methods.wire_width;
 	let serialize_body = methods.serialize;
 	let serialized_len_body = methods.serialized_len;
-	let serialized_len_at_body = methods.serialized_len_at;
+	let skip_body = methods.skip;
 	let deserialize_body = methods.deserialize;
 	let deserialize_par_body = methods.deserialize_par;
 	let extra_impls = methods.extra_impls;
@@ -238,11 +235,10 @@ pub(crate) fn expand_bin_serialize(
 			}
 
 			#[inline]
-			fn serialized_len_at(
-				bytes: &[u8],
-				offset: usize,
-			) -> #crate_path::BinResult<usize> {
-				#serialized_len_at_body
+			fn skip(
+				reader: &mut #crate_path::BinReader<'_>,
+			) -> #crate_path::BinResult<()> {
+				#skip_body
 			}
 
 			fn deserialize(
