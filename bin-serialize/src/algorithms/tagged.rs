@@ -14,8 +14,8 @@ use crate::direct::{
 };
 use crate::error::{BinError, BinResult};
 use crate::format::{
-	ensure_len_at, read_varint_u32, read_varint_u32_at_with_prefix_len,
-	serialized_len_prefix, serialized_varint_u64_len, write_len,
+	ensure_len_at, read_varint_u32, serialized_len_prefix, serialized_varint_u64_len,
+	write_len,
 };
 use crate::reader::BinReader;
 
@@ -157,32 +157,53 @@ pub struct OptionCursor<'a, C> {
 	some_total: usize,
 }
 
-impl<C: ColumnCursor> ColumnCursor for OptionCursor<'_, C> {
-	type Item = Option<C::Item>;
-
+impl<C: ColumnCursor> OptionCursor<'_, C> {
 	#[inline(always)]
-	fn next_item(&mut self) -> BinResult<Option<C::Item>> {
-		if self.bitmap.next_bit()? {
+	fn read_value(
+		&mut self,
+		present: bool,
+		budget: &mut BinReader<'_>,
+	) -> BinResult<Option<C::Item>> {
+		if present {
 			let inner = self.inner.as_mut().ok_or(BinError::UnexpectedEof {
 				needed: 1,
 				remaining: 0,
 			})?;
-			Ok(Some(inner.next_item()?))
+			Ok(Some(inner.next_item(budget)?))
 		} else {
 			Ok(None)
 		}
 	}
+}
+
+impl<C: ColumnCursor> ColumnCursor for OptionCursor<'_, C> {
+	type Item = Option<C::Item>;
+
+	#[inline(always)]
+	fn next_item(&mut self, budget: &mut BinReader<'_>) -> BinResult<Self::Item> {
+		let present = self.bitmap.next_bit()?;
+		self.read_value(present, budget)
+	}
+
+	#[inline(always)]
+	fn next_row(
+		&mut self,
+		row: usize,
+		budget: &mut BinReader<'_>,
+	) -> BinResult<Self::Item> {
+		self.read_value(self.bitmap.bit_at(row)?, budget)
+	}
 
 	#[inline]
-	fn take_items(&mut self, count: usize) -> BinResult<Vec<Self::Item>> {
-		if const { std::mem::size_of::<Self::Item>() > 1024 } && self.inner.is_some()
-		{
-			return collect_cursor(self, count);
-		}
+	fn take_items(
+		&mut self,
+		count: usize,
+		budget: &mut BinReader<'_>,
+	) -> BinResult<Vec<Self::Item>> {
 		let Some(bitmap) = self.bitmap.take_aligned(count) else {
-			return collect_cursor(self, count);
+			return collect_cursor(self, count, budget);
 		};
-		let mut out = Vec::with_capacity(count);
+		let mut out = budget.alloc_vec_mut(count)?;
 		out.resize_with(count, || None);
 		let Some(inner) = self.inner.as_mut() else {
 			return Ok(out);
@@ -196,7 +217,7 @@ impl<C: ColumnCursor> ColumnCursor for OptionCursor<'_, C> {
 				let Some(slot) = slots.get_mut(word.trailing_zeros() as usize) else {
 					break;
 				};
-				*slot = Some(inner.next_item()?);
+				*slot = Some(inner.next_item(budget)?);
 				word &= word - 1;
 			}
 		}
@@ -208,12 +229,12 @@ impl<'a, P: ParColumnCursor> ParColumnCursor for OptionCursor<'a, P> {
 	type Cursor = OptionCursor<'a, P::Cursor>;
 
 	#[inline]
-	fn split_at(self, mid: usize) -> BinResult<(Self, Self)> {
-		let (left_bm, right_bm) = self.bitmap.split_at(mid)?;
+	fn split_at(self, mid: usize, budget: &BinReader<'_>) -> BinResult<(Self, Self)> {
+		let (left_bm, right_bm) = self.bitmap.split_at(mid, budget)?;
 		let left_some = left_bm.count_ones();
 		let right_some = self.some_total - left_some;
 		let (left_inner, right_inner) =
-			split_optional_cursor(self.inner, left_some, right_some)?;
+			split_optional_cursor(self.inner, left_some, right_some, budget)?;
 		Ok((
 			Self {
 				bitmap: left_bm,
@@ -330,7 +351,7 @@ impl<T: BinSerialize> SequenceColumnExt<Option<T>> for ColumnarOptionAlgorithm {
 			T::SequenceAlgorithm::deserialize_column_par(r, n)
 				.map(|v| VecDequeCursor(v.into()))
 		})?
-		.take_items(count)
+		.take_items(count, reader)
 	}
 
 	fn serialize_column<'a, I>(values: I, count: usize, buffer: &mut Vec<u8>)
@@ -413,6 +434,13 @@ impl<T: BinSerialize> SequenceColumnExt<Option<T>> for ColumnarOptionAlgorithm {
 impl<T: BinSerialize> BinarySequenceAlgorithm<Option<T>> for ColumnarOptionAlgorithm {
 	fn serialize(values: &[Option<T>], buffer: &mut Vec<u8>) {
 		let count = values.len();
+		// With no payload, the presence bitmap is the complete column.
+		if const { T::SequenceAlgorithm::IS_ZERO_WIRE_WIDTH } {
+			buffer.reserve(serialized_len_prefix(count) + count.div_ceil(8));
+			write_len(buffer, count);
+			buffer.extend(super::fixed::packed_bits(values, Option::is_some));
+			return;
+		}
 		if const { OptionDirect::<T>::LAYOUT.supported() } {
 			serialize_direct::<Option<T>, OptionDirect<T>, _>(
 				values.iter(),
@@ -465,19 +493,22 @@ impl<OkC: ColumnCursor, ErrC: ColumnCursor> ColumnCursor
 	type Item = Result<OkC::Item, ErrC::Item>;
 
 	#[inline(always)]
-	fn next_item(&mut self) -> BinResult<Result<OkC::Item, ErrC::Item>> {
+	fn next_item(
+		&mut self,
+		budget: &mut BinReader<'_>,
+	) -> BinResult<Result<OkC::Item, ErrC::Item>> {
 		if self.bitmap.next_bit()? {
 			let err = self.err.as_mut().ok_or(BinError::UnexpectedEof {
 				needed: 1,
 				remaining: 0,
 			})?;
-			Ok(Err(err.next_item()?))
+			Ok(Err(err.next_item(budget)?))
 		} else {
 			let ok = self.ok.as_mut().ok_or(BinError::UnexpectedEof {
 				needed: 1,
 				remaining: 0,
 			})?;
-			Ok(Ok(ok.next_item()?))
+			Ok(Ok(ok.next_item(budget)?))
 		}
 	}
 }
@@ -488,16 +519,16 @@ impl<'a, OkP: ParColumnCursor, ErrP: ParColumnCursor> ParColumnCursor
 	type Cursor = ResultCursor<'a, OkP::Cursor, ErrP::Cursor>;
 
 	#[inline]
-	fn split_at(self, mid: usize) -> BinResult<(Self, Self)> {
-		let (left_bm, right_bm) = self.bitmap.split_at(mid)?;
+	fn split_at(self, mid: usize, budget: &BinReader<'_>) -> BinResult<(Self, Self)> {
+		let (left_bm, right_bm) = self.bitmap.split_at(mid, budget)?;
 		let left_err = left_bm.count_ones();
 		let left_ok = mid - left_err;
 		let right_err = self.err_total - left_err;
 		let right_ok = self.ok_total - left_ok;
 		let (left_ok_c, right_ok_c) =
-			split_optional_cursor(self.ok, left_ok, right_ok)?;
+			split_optional_cursor(self.ok, left_ok, right_ok, budget)?;
 		let (left_err_c, right_err_c) =
-			split_optional_cursor(self.err, left_err, right_err)?;
+			split_optional_cursor(self.err, left_err, right_err, budget)?;
 		Ok((
 			Self {
 				bitmap: left_bm,
@@ -651,7 +682,7 @@ impl<T: BinSerialize, E: BinSerialize> SequenceColumnExt<Result<T, E>>
 					.map(|v| VecDequeCursor(v.into()))
 			},
 		)?
-		.take_items(count)
+		.take_items(count, reader)
 	}
 
 	fn serialize_column<'a, I>(values: I, count: usize, buffer: &mut Vec<u8>)
@@ -829,37 +860,14 @@ pub fn read_enum_tags_and_tally<'a, const V: usize, const ALL_1BYTE: bool>(
 	type_name: &'static str,
 	map_tag: impl Fn(u32) -> Option<usize>,
 ) -> BinResult<(&'a [u8], [usize; V])> {
-	let (consumed, counts) = scan_enum_tags_at::<V, ALL_1BYTE>(
-		reader.rest(),
-		0,
-		count,
-		type_name,
-		map_tag,
-	)?;
-	let bytes = reader.read_exact(consumed)?;
-	Ok((bytes, counts))
-}
-
-/// Scans `count` enum discriminant tags at `offset`, returning `(end_cursor, variant_counts)`.
-#[inline(always)]
-fn scan_enum_tags_at<const V: usize, const ALL_1BYTE: bool>(
-	bytes: &[u8],
-	offset: usize,
-	count: usize,
-	type_name: &'static str,
-	map_tag: impl Fn(u32) -> Option<usize>,
-) -> BinResult<(usize, [usize; V])> {
-	ensure_len_at(bytes, offset, count)?;
+	let bytes = reader.rest();
+	ensure_len_at(bytes, 0, count)?;
 	let mut counts = [0usize; V];
 	if ALL_1BYTE {
-		let slice = &bytes[offset..offset + count];
-		for &b in slice {
+		for &b in &bytes[..count] {
 			if b >= 0x40 {
 				return Err(diagnose_invalid_1byte_tag(
-					&bytes[offset..],
-					count,
-					type_name,
-					map_tag,
+					bytes, count, type_name, map_tag,
 				));
 			}
 			let Some(idx) = map_tag(u32::from(b)) else {
@@ -870,23 +878,17 @@ fn scan_enum_tags_at<const V: usize, const ALL_1BYTE: bool>(
 			};
 			counts[idx] += 1;
 		}
-		let cursor = offset
-			.checked_add(count)
-			.ok_or(BinError::LengthOverflow(count as u64))?;
-		return Ok((cursor, counts));
+		return Ok((reader.read_exact(count)?, counts));
 	}
-	let mut cursor = offset;
+	let mut tags = BinReader::new(bytes);
 	for _ in 0..count {
-		let (tag, plen) = read_varint_u32_at_with_prefix_len(bytes, cursor)?;
+		let tag = read_varint_u32(&mut tags)?;
 		let Some(idx) = map_tag(tag) else {
 			return Err(BinError::InvalidEnumTag { type_name, tag });
 		};
 		counts[idx] += 1;
-		cursor = cursor
-			.checked_add(plen)
-			.ok_or(BinError::LengthOverflow(plen as u64))?;
 	}
-	Ok((cursor, counts))
+	Ok((reader.read_exact(bytes.len() - tags.remaining())?, counts))
 }
 
 /// Stable columnar sequence algorithm for unit-only derived enums.
@@ -930,17 +932,14 @@ fn validate_unit_enum_tags<T: UnitEnumColumn>(
 		}
 		return Ok(count);
 	}
-	let mut cursor = 0usize;
+	let mut tags = BinReader::new(slice);
 	for _ in 0..count {
-		let (tag, plen) = read_varint_u32_at_with_prefix_len(slice, cursor)?;
+		let tag = read_varint_u32(&mut tags)?;
 		if T::from_wire_tag(tag).is_none() {
 			return Err(invalid_unit_enum_tag::<T>(tag));
 		}
-		cursor = cursor
-			.checked_add(plen)
-			.ok_or(BinError::LengthOverflow(plen as u64))?;
 	}
-	Ok(cursor)
+	Ok(slice.len() - tags.remaining())
 }
 
 #[doc(hidden)]
@@ -1034,13 +1033,17 @@ impl<T: UnitEnumColumn> ColumnCursor for UnitEnumCursor<'_, T> {
 	type Item = T;
 
 	#[inline(always)]
-	fn next_item(&mut self) -> BinResult<T> {
+	fn next_item(&mut self, _budget: &mut BinReader<'_>) -> BinResult<T> {
 		let tag = read_tag_from_slice(&mut self.tags, self.all_1byte)?;
 		T::from_wire_tag(tag).ok_or_else(|| invalid_unit_enum_tag::<T>(tag))
 	}
 
 	#[inline]
-	fn take_items(&mut self, count: usize) -> BinResult<Vec<T>> {
+	fn take_items(
+		&mut self,
+		count: usize,
+		budget: &mut BinReader<'_>,
+	) -> BinResult<Vec<T>> {
 		if self.all_1byte {
 			let Some((bytes, tail)) = self.tags.split_at_checked(count) else {
 				return Err(BinError::UnexpectedEof {
@@ -1050,29 +1053,24 @@ impl<T: UnitEnumColumn> ColumnCursor for UnitEnumCursor<'_, T> {
 			};
 			self.tags = tail;
 			if T::ALL_TAGS_1BYTE && T::DENSE_TAGS {
+				let mut out = budget.alloc_vec_mut(count)?;
 				let max_tag = T::MAX_TAG as u8;
 				// Every byte is validated `<= max_tag`; clamping lets LLVM prove
-				// `None` unreachable and auto-vectorize `collect()`.
-				return Ok(bytes
-					.iter()
-					.map(|&b| match T::from_wire_tag(u32::from(b.min(max_tag))) {
+				// `None` unreachable and auto-vectorize `extend()`.
+				out.extend(bytes.iter().map(|&b| {
+					match T::from_wire_tag(u32::from(b.min(max_tag))) {
 						Some(val) => val,
 						None => unreachable!(),
-					})
-					.collect());
+					}
+				}));
+				return Ok(out);
 			}
-			let mut out = Vec::with_capacity(count);
-			for &b in bytes {
-				let val = T::from_wire_tag(u32::from(b))
-					.ok_or_else(|| invalid_unit_enum_tag::<T>(u32::from(b)))?;
-				if out.len() == out.capacity() {
-					return Err(BinError::LengthOverflow(count as u64));
-				}
-				out.push(val);
-			}
-			return Ok(out);
+			return budget.collect_rows(count, |row, _| {
+				let tag = u32::from(bytes[row]);
+				T::from_wire_tag(tag).ok_or_else(|| invalid_unit_enum_tag::<T>(tag))
+			});
 		}
-		collect_cursor(self, count)
+		collect_cursor(self, count, budget)
 	}
 }
 
@@ -1080,7 +1078,11 @@ impl<T: UnitEnumColumn> ParColumnCursor for UnitEnumCursor<'_, T> {
 	type Cursor = Self;
 
 	#[inline]
-	fn split_at(self, mid: usize) -> BinResult<(Self, Self)> {
+	fn split_at(
+		self,
+		mid: usize,
+		_budget: &BinReader<'_>,
+	) -> BinResult<(Self, Self)> {
 		let (left, right) = if self.all_1byte {
 			self.tags
 				.split_at_checked(mid)
@@ -1157,7 +1159,7 @@ impl<T: UnitEnumColumn> SequenceColumnExt<T> for UnitEnumSequenceAlgorithm {
 				_marker: PhantomData,
 			});
 		}
-		split_par_cursor_range(cursor, count, range)
+		split_par_cursor_range(cursor, reader, count, range)
 	}
 
 	#[inline]

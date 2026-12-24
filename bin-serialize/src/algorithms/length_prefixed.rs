@@ -5,7 +5,7 @@ use std::ops::Range;
 use crate::api::{
 	BinSerialize, BinaryArrayAlgorithm, BinarySequenceAlgorithm, ColumnCursor,
 	ParColumnCursor, SequenceColumnExt, VecDequeCursor, collect_cursor,
-	decode_column_cursor_par, len_at_via_skip, sealed,
+	decode_column_cursor_par, sealed,
 };
 use crate::direct::{
 	DirectEncode, DirectLayout, LengthWriter, Lengths, OutputRegion, SliceWriter,
@@ -13,8 +13,8 @@ use crate::direct::{
 };
 use crate::error::{BinError, BinResult};
 use crate::format::{
-	WireWidth, check_zero_width_collection_len, ensure_len_at, read_len,
-	read_len_at_with_prefix_len, serialized_len_prefix, write_len,
+	WireWidth, ensure_len_at, read_len, read_table_len, serialized_len_prefix,
+	write_len,
 };
 use crate::reader::BinReader;
 
@@ -33,45 +33,13 @@ fn scan_lengths<'a>(
 	reader: &mut BinReader<'a>,
 	count: usize,
 ) -> BinResult<(&'a [u8], usize)> {
-	let (consumed, total_items) = scan_lengths_at(reader.rest(), 0, count)?;
-	let slice = reader.read_exact(consumed)?;
-	Ok((slice, total_items))
-}
-
-/// Scans `count` QUIC varint lengths starting at `offset`, returning `(payload_offset, sum)`.
-#[inline(always)]
-fn scan_lengths_at(
-	bytes: &[u8],
-	offset: usize,
-	count: usize,
-) -> BinResult<(usize, usize)> {
-	ensure_len_at(bytes, offset, count)?;
-	let candidate = &bytes[offset..offset + count];
-	// A maximum below 64 proves every length occupies one byte. Unlike a
-	// short-circuiting check, the reduction can be vectorized.
-	let max = candidate.iter().copied().max().unwrap_or(0);
-	if max < 0x40 && count <= usize::MAX / 64 {
-		let total_items: usize =
-			candidate.iter().map(|&byte| usize::from(byte)).sum();
-		return Ok((offset + count, total_items));
-	}
-	let mut cursor = offset;
-	let mut total_items = 0usize;
-	for _ in 0..count {
-		let (len, prefix_len) = read_len_at_with_prefix_len(bytes, cursor)?;
-		total_items = total_items
-			.checked_add(len)
-			.ok_or(BinError::LengthOverflow(len as u64))?;
-		cursor = cursor
-			.checked_add(prefix_len)
-			.ok_or(BinError::LengthOverflow(prefix_len as u64))?;
-	}
-	Ok((cursor, total_items))
+	let (lengths, _, total, _) = scan_lengths_range(reader, count, 0..count)?;
+	Ok((lengths, total))
 }
 
 /// Scans `count` QUIC varint lengths from `reader` in a single pass, returning
 /// `(selected_lengths, all_1byte, total_items, item_range)` for `range`.
-#[inline]
+#[inline(always)]
 fn scan_lengths_range<'a>(
 	reader: &mut BinReader<'a>,
 	count: usize,
@@ -80,6 +48,8 @@ fn scan_lengths_range<'a>(
 	let bytes = reader.rest();
 	ensure_len_at(bytes, 0, count)?;
 	let candidate = &bytes[..count];
+	// A vectorizable maximum proves each length fits in one byte. Bound
+	// the sum separately because lengths describe data outside the table.
 	if candidate.iter().copied().max().unwrap_or(0) < 0x40 && count <= usize::MAX / 64
 	{
 		let sum = |s: &[u8]| -> usize { s.iter().map(|&b| usize::from(b)).sum() };
@@ -89,36 +59,27 @@ fn scan_lengths_range<'a>(
 		let encoded = reader.read_exact(count)?;
 		return Ok((&encoded[range], true, total, start..start + span));
 	}
-	let (mut cursor, mut total) = (0usize, 0usize);
-	let (mut sel_start, mut sel_end) = (0usize, 0usize);
-	let (mut item_start, mut item_end) = (0usize, 0usize);
-	for i in 0..count {
-		if i == range.start {
-			sel_start = cursor;
-			item_start = total;
+	// The parser consumes a bounded suffix, so only the payload sum can overflow.
+	let mut table = BinReader::new(bytes);
+	let mut total = 0usize;
+	let mut scan = |n| {
+		for _ in 0..n {
+			let len = read_len(&mut table)?;
+			total = total
+				.checked_add(len)
+				.ok_or(BinError::LengthOverflow(len as u64))?;
 		}
-		let (len, prefix_len) = read_len_at_with_prefix_len(bytes, cursor)?;
-		total = total
-			.checked_add(len)
-			.ok_or(BinError::LengthOverflow(len as u64))?;
-		cursor = cursor
-			.checked_add(prefix_len)
-			.ok_or(BinError::LengthOverflow(prefix_len as u64))?;
-		if i + 1 == range.end {
-			sel_end = cursor;
-			item_end = total;
-		}
-	}
-	if range.is_empty() {
-		sel_end = sel_start;
-		item_end = item_start;
-	}
-	let encoded = reader.read_exact(cursor)?;
+		Ok::<_, BinError>((bytes.len() - table.remaining(), total))
+	};
+	let (start, first) = scan(range.start)?;
+	let (end, last) = scan(range.len())?;
+	let (consumed, total) = scan(count - range.end)?;
+	let encoded = reader.read_exact(consumed)?;
 	Ok((
-		&encoded[sel_start..sel_end],
-		false,
+		&encoded[start..end],
+		end - start == range.len(),
 		total,
-		item_start..item_end,
+		first..last,
 	))
 }
 
@@ -156,16 +117,13 @@ fn split_quic_lengths(
 		let sum: usize = left.iter().map(|&b| usize::from(b)).sum();
 		return Ok((left, right, sum));
 	}
-	let mut reader = BinReader::new(lengths);
-	let mut sum = 0usize;
+	// A prefix of the already validated length table cannot exceed its total.
+	let mut rest = lengths;
+	let mut sum = 0;
 	for _ in 0..mid {
-		let len = read_len(&mut reader)?;
-		sum = sum
-			.checked_add(len)
-			.ok_or(BinError::LengthOverflow(len as u64))?;
+		sum += read_table_len(&mut rest)?;
 	}
-	let split_pos = lengths.len() - reader.remaining();
-	Ok((&lengths[..split_pos], &lengths[split_pos..], sum))
+	Ok((&lengths[..lengths.len() - rest.len()], rest, sum))
 }
 
 // ---------------------------------------------------------------------------
@@ -180,11 +138,25 @@ pub struct StringCollectionAlgorithm;
 
 impl sealed::Sealed for StringCollectionAlgorithm {}
 
+// The table has already been scanned and validated. Advancing through
+// lengths requires neither a depth limit nor a separate storage counter.
+#[inline(always)]
+fn next_length(lengths: &mut &[u8], all_1byte: bool) -> BinResult<usize> {
+	if all_1byte {
+		let first = lengths.split_off_first().ok_or(BinError::UnexpectedEof {
+			needed: 1,
+			remaining: 0,
+		})?;
+		return Ok(usize::from(*first));
+	}
+	read_table_len(lengths)
+}
+
 /// Validated string column cursor — UTF-8 is validated on construction so
 /// reading from unvalidated bytes is unrepresentable.
 #[doc(hidden)]
 pub struct StringCursor<'a> {
-	lengths: BinReader<'a>,
+	lengths: &'a [u8],
 	all_1byte: bool,
 	rest: &'a str,
 }
@@ -193,12 +165,8 @@ impl ColumnCursor for StringCursor<'_> {
 	type Item = String;
 
 	#[inline(always)]
-	fn next_item(&mut self) -> BinResult<String> {
-		let len = if self.all_1byte {
-			usize::from(self.lengths.read_u8()?)
-		} else {
-			read_len(&mut self.lengths)?
-		};
+	fn next_item(&mut self, _budget: &mut BinReader<'_>) -> BinResult<String> {
+		let len = next_length(&mut self.lengths, self.all_1byte)?;
 		take_utf8_str(&mut self.rest, len)
 	}
 }
@@ -217,7 +185,11 @@ impl<'a> ParColumnCursor for RawStringCursor<'a> {
 	type Cursor = StringCursor<'a>;
 
 	#[inline]
-	fn split_at(self, mid: usize) -> BinResult<(Self, Self)> {
+	fn split_at(
+		self,
+		mid: usize,
+		_budget: &BinReader<'_>,
+	) -> BinResult<(Self, Self)> {
 		let (left_lens, right_lens, byte_off) =
 			split_quic_lengths(self.lengths, self.all_1byte, mid)?;
 		let Some((left_p, right_p)) = self.payload.split_at_checked(byte_off) else {
@@ -243,7 +215,7 @@ impl<'a> ParColumnCursor for RawStringCursor<'a> {
 	#[inline]
 	fn into_cursor(self) -> BinResult<StringCursor<'a>> {
 		Ok(StringCursor {
-			lengths: BinReader::new(self.lengths),
+			lengths: self.lengths,
 			all_1byte: self.all_1byte,
 			rest: validate_utf8(self.payload)?,
 		})
@@ -325,7 +297,15 @@ impl SequenceColumnExt<String> for StringCollectionAlgorithm {
 		reader: &mut BinReader<'a>,
 		count: usize,
 	) -> BinResult<Self::Cursor<'a>> {
-		Self::open_par_cursor(reader, count)?.into_cursor()
+		let (lengths_bytes, payload_len) = scan_lengths(reader, count)?;
+		let payload = reader.read_exact(payload_len)?;
+		let rest = validate_utf8(payload)?;
+		reader.charge_memory_mut(payload_len)?;
+		Ok(StringCursor {
+			all_1byte: lengths_bytes.len() == count,
+			lengths: lengths_bytes,
+			rest,
+		})
 	}
 
 	#[inline]
@@ -334,10 +314,12 @@ impl SequenceColumnExt<String> for StringCollectionAlgorithm {
 		count: usize,
 	) -> BinResult<Self::ParCursor<'a>> {
 		let (lengths_bytes, payload_len) = scan_lengths(reader, count)?;
+		let payload = reader.read_exact(payload_len)?;
+		reader.charge_memory_mut(payload_len)?;
 		Ok(RawStringCursor {
 			all_1byte: lengths_bytes.len() == count,
 			lengths: lengths_bytes,
-			payload: reader.read_exact(payload_len)?,
+			payload,
 		})
 	}
 
@@ -352,10 +334,11 @@ impl SequenceColumnExt<String> for StringCollectionAlgorithm {
 		let rest = if byte_range.is_empty() {
 			""
 		} else {
-			validate_utf8(&payload[byte_range])?
+			validate_utf8(&payload[byte_range.clone()])?
 		};
+		reader.charge_memory_mut(byte_range.len())?;
 		Ok(StringCursor {
-			lengths: BinReader::new(selected_lens),
+			lengths: selected_lens,
 			all_1byte,
 			rest,
 		})
@@ -390,11 +373,12 @@ impl SequenceColumnExt<String> for StringCollectionAlgorithm {
 		let cursor = Self::open_par_cursor(reader, count)?;
 		let wire_bytes = before - reader.remaining();
 		decode_column_cursor_par(
+			reader,
 			cursor,
 			count,
 			wire_bytes,
-			ParColumnCursor::split_at,
-			|raw, n| raw.into_cursor()?.take_items(n),
+			|cursor, mid| cursor.split_at(mid, reader),
+			|raw, n| raw.into_cursor()?.take_items(n, &mut reader.child(&[])),
 		)
 	}
 
@@ -433,29 +417,24 @@ impl<const N: usize> BinaryArrayAlgorithm<String, N> for StringCollectionAlgorit
 		Self::column_serialized_len(values.iter(), N)
 	}
 
-	fn serialized_len_at(bytes: &[u8], offset: usize) -> BinResult<usize> {
-		len_at_via_skip(
-			bytes,
-			offset,
-			<Self as BinaryArrayAlgorithm<String, N>>::skip,
-		)
-	}
-
 	fn skip(reader: &mut BinReader<'_>) -> BinResult<()> {
 		<Self as SequenceColumnExt<String>>::skip_column(reader, N)
 	}
 
 	fn deserialize(reader: &mut BinReader<'_>) -> BinResult<[String; N]> {
 		let mut cursor = Self::open_cursor(reader, N)?;
-		try_init_array(|_| cursor.next_item())
+		try_init_array(|_| cursor.next_item(reader))
 	}
 }
 
 #[inline(always)]
 fn take_utf8_str(rest: &mut &str, len: usize) -> BinResult<String> {
+	if len == 0 {
+		return Ok(String::new());
+	}
 	let (slice, tail) = rest.split_at_checked(len).ok_or(BinError::InvalidUtf8)?;
 	*rest = tail;
-	Ok(slice.to_owned())
+	BinReader::copy_str(slice)
 }
 
 #[inline]
@@ -465,39 +444,6 @@ pub(crate) fn validate_utf8(bytes: &[u8]) -> BinResult<&str> {
 		return simdutf8::basic::from_utf8(bytes).map_err(|_| BinError::InvalidUtf8);
 	}
 	std::str::from_utf8(bytes).map_err(|_| BinError::InvalidUtf8)
-}
-
-/// Validates and copies `bytes` into an owned `String`.
-///
-/// For short strings (`1..=16` bytes), pads into a 16-byte stack array so UTF-8
-/// validation and heap allocation use a fixed 16-byte width without variable-length
-/// `memcpy` calls; trailing `0x00` bytes are valid 1-byte UTF-8 and do not mask
-/// truncated multi-byte sequences at `len`.
-#[inline]
-pub(crate) fn decode_owned_utf8(bytes: &[u8]) -> BinResult<String> {
-	let len = bytes.len();
-	if len <= 16 {
-		if len == 0 {
-			return Ok(String::new());
-		}
-		let mut buf = [0u8; 16];
-		if len > 8 {
-			buf[..8].copy_from_slice(&bytes[..8]);
-			buf[len - 8..len].copy_from_slice(&bytes[len - 8..]);
-		} else if len >= 4 {
-			buf[..4].copy_from_slice(&bytes[..4]);
-			buf[len - 4..len].copy_from_slice(&bytes[len - 4..]);
-		} else {
-			buf[0] = bytes[0];
-			buf[len >> 1] = bytes[len >> 1];
-			buf[len - 1] = bytes[len - 1];
-		}
-		let mut text =
-			String::from_utf8(Vec::from(buf)).map_err(|_| BinError::InvalidUtf8)?;
-		text.truncate(len);
-		return Ok(text);
-	}
-	Ok(validate_utf8(bytes)?.to_owned())
 }
 
 // ---------------------------------------------------------------------------
@@ -608,7 +554,7 @@ impl<T: BinSerialize> DirectEncode<Vec<T>> for VecDirect<T> {
 /// Unified cursor for `Vec<T>` columns (both validated and splittable).
 #[doc(hidden)]
 pub struct VecCursor<'a, C> {
-	lengths: BinReader<'a>,
+	lengths: &'a [u8],
 	all_1byte: bool,
 	inner: Option<C>,
 	elem_total: usize,
@@ -618,12 +564,8 @@ impl<C: ColumnCursor> ColumnCursor for VecCursor<'_, C> {
 	type Item = Vec<C::Item>;
 
 	#[inline]
-	fn next_item(&mut self) -> BinResult<Vec<C::Item>> {
-		let len = if self.all_1byte {
-			usize::from(self.lengths.read_u8()?)
-		} else {
-			read_len(&mut self.lengths)?
-		};
+	fn next_item(&mut self, budget: &mut BinReader<'_>) -> BinResult<Vec<C::Item>> {
+		let len = next_length(&mut self.lengths, self.all_1byte)?;
 		if len == 0 {
 			return Ok(Vec::new());
 		}
@@ -631,17 +573,27 @@ impl<C: ColumnCursor> ColumnCursor for VecCursor<'_, C> {
 			needed: 1,
 			remaining: 0,
 		})?;
-		inner.take_items(len)
+		inner.take_items(len, budget)
 	}
 
 	#[inline]
-	fn take_items(&mut self, count: usize) -> BinResult<Vec<Self::Item>> {
+	fn take_items(
+		&mut self,
+		count: usize,
+		budget: &mut BinReader<'_>,
+	) -> BinResult<Vec<Self::Item>> {
 		if self.elem_total == 0 {
 			// A validated table summing to zero contains exactly one zero byte per row.
-			self.lengths.skip(count)?;
-			return Ok((0..count).map(|_| Vec::new()).collect());
+			self.lengths =
+				self.lengths.get(count..).ok_or(BinError::UnexpectedEof {
+					needed: count,
+					remaining: self.lengths.len(),
+				})?;
+			let mut out = budget.alloc_vec_mut(count)?;
+			out.resize_with(count, Vec::new);
+			return Ok(out);
 		}
-		collect_cursor(self, count)
+		collect_cursor(self, count, budget)
 	}
 }
 
@@ -649,21 +601,21 @@ impl<'a, P: ParColumnCursor> ParColumnCursor for VecCursor<'a, P> {
 	type Cursor = VecCursor<'a, P::Cursor>;
 
 	#[inline]
-	fn split_at(self, mid: usize) -> BinResult<(Self, Self)> {
+	fn split_at(self, mid: usize, budget: &BinReader<'_>) -> BinResult<(Self, Self)> {
 		let (left_lens, right_lens, left_elems) =
-			split_quic_lengths(self.lengths.rest(), self.all_1byte, mid)?;
+			split_quic_lengths(self.lengths, self.all_1byte, mid)?;
 		let right_elems = self.elem_total.saturating_sub(left_elems);
 		let (left_inner, right_inner) =
-			split_optional_cursor(self.inner, left_elems, right_elems)?;
+			split_optional_cursor(self.inner, left_elems, right_elems, budget)?;
 		Ok((
 			Self {
-				lengths: BinReader::new(left_lens),
+				lengths: left_lens,
 				all_1byte: self.all_1byte,
 				inner: left_inner,
 				elem_total: left_elems,
 			},
 			Self {
-				lengths: BinReader::new(right_lens),
+				lengths: right_lens,
 				all_1byte: self.all_1byte,
 				inner: right_inner,
 				elem_total: right_elems,
@@ -684,9 +636,12 @@ impl<'a, P: ParColumnCursor> ParColumnCursor for VecCursor<'a, P> {
 }
 
 #[inline]
-fn ensure_vec_inner_zero_width<T: BinSerialize>(total_elems: usize) -> BinResult<()> {
+fn ensure_vec_inner_zero_width<T: BinSerialize>(
+	reader: &mut BinReader<'_>,
+	total_elems: usize,
+) -> BinResult<()> {
 	if <T::SequenceAlgorithm as SequenceColumnExt<T>>::IS_ZERO_WIRE_WIDTH {
-		check_zero_width_collection_len::<T::DeserTarget>(total_elems)?;
+		reader.charge_zero_width_mut(total_elems)?;
 	}
 	Ok(())
 }
@@ -699,7 +654,7 @@ fn open_vec_cursor<'a, T: BinSerialize, C>(
 ) -> BinResult<VecCursor<'a, C>> {
 	let (lengths_bytes, total_elems) = scan_lengths(reader, count)?;
 	let inner = if total_elems > 0 {
-		ensure_vec_inner_zero_width::<T>(total_elems)?;
+		ensure_vec_inner_zero_width::<T>(reader, total_elems)?;
 		let mut inner_reader = reader.enter_nested()?;
 		Some(open_inner(&mut inner_reader, total_elems)?)
 	} else {
@@ -707,7 +662,7 @@ fn open_vec_cursor<'a, T: BinSerialize, C>(
 	};
 	Ok(VecCursor {
 		all_1byte: lengths_bytes.len() == count,
-		lengths: BinReader::new(lengths_bytes),
+		lengths: lengths_bytes,
 		inner,
 		elem_total: total_elems,
 	})
@@ -745,7 +700,7 @@ impl<T: BinSerialize> SequenceColumnExt<Vec<T>> for ColumnarVecAlgorithm {
 	) -> BinResult<Self::Cursor<'a>> {
 		let (lengths, all_1byte, total, item_range) =
 			scan_lengths_range(reader, count, range)?;
-		ensure_vec_inner_zero_width::<T>(total)?;
+		ensure_vec_inner_zero_width::<T>(reader, total)?;
 		let elem_total = item_range.len();
 		let inner = if total > 0 {
 			let mut inner_reader = reader.enter_nested()?;
@@ -754,7 +709,7 @@ impl<T: BinSerialize> SequenceColumnExt<Vec<T>> for ColumnarVecAlgorithm {
 			None
 		};
 		Ok(VecCursor {
-			lengths: BinReader::new(lengths),
+			lengths,
 			all_1byte,
 			inner,
 			elem_total,
@@ -769,7 +724,7 @@ impl<T: BinSerialize> SequenceColumnExt<Vec<T>> for ColumnarVecAlgorithm {
 			T::SequenceAlgorithm::deserialize_column_par(r, n)
 				.map(|v| VecDequeCursor(v.into()))
 		})?
-		.take_items(count)
+		.take_items(count, reader)
 	}
 
 	fn serialize_column<'a, I>(values: I, count: usize, buffer: &mut Vec<u8>)
@@ -817,7 +772,7 @@ impl<T: BinSerialize> SequenceColumnExt<Vec<T>> for ColumnarVecAlgorithm {
 	fn skip_column(reader: &mut BinReader<'_>, count: usize) -> BinResult<()> {
 		let (_, total_items) = scan_lengths(reader, count)?;
 		if total_items > 0 {
-			ensure_vec_inner_zero_width::<T>(total_items)?;
+			ensure_vec_inner_zero_width::<T>(reader, total_items)?;
 			let mut inner_reader = reader.enter_nested()?;
 			T::SequenceAlgorithm::skip_column(&mut inner_reader, total_items)?;
 		}
@@ -857,6 +812,16 @@ impl<T: BinSerialize> BinarySequenceAlgorithm<Vec<T>> for ColumnarVecAlgorithm {
 				true,
 				buffer,
 			);
+			return;
+		}
+		// An all-empty column consists solely of one zero length per row.
+		// Skip size estimation and the second pass over the vectors.
+		if values.first().is_some_and(Vec::is_empty)
+			&& values.iter().fold(0, |mask, row| mask | row.len()) == 0
+		{
+			buffer.reserve(serialized_len_prefix(values.len()) + values.len());
+			write_len(buffer, values.len());
+			buffer.resize(buffer.len() + values.len(), 0);
 			return;
 		}
 		let prefix = serialized_len_prefix(values.len());

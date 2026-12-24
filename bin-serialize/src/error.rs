@@ -60,6 +60,12 @@ pub enum BinError {
 	/// Nested container or recursive deserialization exceeded the reader's
 	/// maximum nesting depth.
 	MaxDepthExceeded,
+	/// A request exceeded the remaining decode memory budget.
+	MemoryLimitExceeded,
+	/// A zero-wire-width collection or array exceeded the remaining work limit.
+	ZeroWidthLimitExceeded,
+	/// The allocator could not reserve requested storage.
+	AllocationFailed,
 	/// A background deserialization promise was canceled or already consumed.
 	PromiseCanceled,
 }
@@ -103,6 +109,11 @@ impl fmt::Display for BinError {
 			Self::MaxDepthExceeded => {
 				write!(f, "maximum binary nesting depth exceeded")
 			}
+			Self::MemoryLimitExceeded => f.write_str("decode memory budget exceeded"),
+			Self::ZeroWidthLimitExceeded => {
+				f.write_str("zero-width element limit exceeded")
+			}
+			Self::AllocationFailed => f.write_str("could not reserve decode storage"),
 			Self::PromiseCanceled => {
 				write!(f, "deserialize promise was canceled")
 			}

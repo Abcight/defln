@@ -12,10 +12,8 @@ use crate::direct::{
 	append_reserved_vec, serialize_direct,
 };
 use crate::error::{BinError, BinResult};
-use crate::format::{
-	WireWidth, bounded_capacity_for, ensure_len_at, serialized_len_prefix, write_len,
-};
-use crate::reader::BinReader;
+use crate::format::{WireWidth, ensure_len_at, serialized_len_prefix, write_len};
+use crate::reader::{BinReader, DecodeOptions};
 
 // ---------------------------------------------------------------------------
 // FixedSequenceAlgorithm
@@ -59,59 +57,6 @@ fn write_fixed_regions<'a, T: FixedWidth + 'a>(
 	}
 }
 
-#[inline]
-fn decode_fixed_region_par<T: FixedWidth>(
-	region: &[u8],
-	depth: u16,
-) -> BinResult<T::DeserTarget> {
-	let mut elem_reader = BinReader::with_max_depth(region, depth);
-	let value = T::deserialize_par(&mut elem_reader)?;
-	if !elem_reader.is_empty() {
-		return Err(BinError::InvalidRegionLength {
-			expected: region.len() - elem_reader.remaining(),
-			actual: region.len(),
-		});
-	}
-	Ok(value)
-}
-
-#[inline(always)]
-fn decode_fixed_slice_with<T: FixedWidth>(
-	bytes: &[u8],
-	count: usize,
-	mut decode: impl FnMut(&[u8]) -> BinResult<T::DeserTarget>,
-) -> BinResult<Vec<T::DeserTarget>> {
-	let width = T::WIDTH;
-	if width == 0 {
-		let mut items =
-			Vec::with_capacity(bounded_capacity_for::<T::DeserTarget>(count, 0));
-		for _ in 0..count {
-			items.push(decode(&[])?);
-		}
-		return Ok(items);
-	}
-	if const { std::mem::size_of::<T::DeserTarget>() > T::WIDTH.saturating_mul(4) } {
-		let mut items = Vec::with_capacity(bounded_capacity_for::<T::DeserTarget>(
-			count,
-			bytes.len(),
-		));
-		for region in bytes.chunks_exact(width) {
-			items.push(decode(region)?);
-		}
-		return Ok(items);
-	}
-	let mut items = Vec::with_capacity(count);
-	for region in bytes.chunks_exact(width) {
-		let value = decode(region)?;
-		// Safe-Rust hint: proves `items.len() < items.capacity()` so LLVM elides `Vec::grow_one`.
-		if items.len() == items.capacity() {
-			return Err(BinError::LengthOverflow(count as u64));
-		}
-		items.push(value);
-	}
-	Ok(items)
-}
-
 #[doc(hidden)]
 #[derive(Default)]
 pub struct FixedDirect;
@@ -153,55 +98,131 @@ impl<T: FixedWidth> DirectEncode<T> for FixedDirect {
 
 #[doc(hidden)]
 pub struct FixedCursor<'a, T> {
-	reader: BinReader<'a>,
+	bytes: &'a [u8],
+	// The nesting guard used to open this column may have since been dropped.
+	remaining_depth: u32,
 	use_par: bool,
 	_marker: PhantomData<fn() -> T>,
 }
 
 #[inline]
-fn fixed_bytes<T: FixedWidth>(count: usize) -> BinResult<usize> {
+pub(super) fn fixed_bytes<T: FixedWidth>(count: usize) -> BinResult<usize> {
 	count
 		.checked_mul(T::WIDTH)
 		.ok_or(BinError::LengthOverflow(count as u64))
+}
+
+impl<'a, T: FixedWidth> FixedCursor<'a, T> {
+	#[inline(always)]
+	fn take_bytes(&mut self, len: usize) -> BinResult<&'a [u8]> {
+		self.bytes.split_off(..len).ok_or(BinError::UnexpectedEof {
+			needed: len,
+			remaining: self.bytes.len(),
+		})
+	}
+
+	#[inline(always)]
+	fn decode_slot(
+		&self,
+		bytes: &[u8],
+		budget: &BinReader<'_>,
+	) -> BinResult<T::DeserTarget> {
+		if self.use_par {
+			budget.decode_region(bytes, self.remaining_depth, T::deserialize_par)
+		} else {
+			T::decode_region_in(bytes, budget, self.remaining_depth)
+		}
+	}
 }
 
 impl<T: FixedWidth> ColumnCursor for FixedCursor<'_, T> {
 	type Item = T::DeserTarget;
 
 	#[inline(always)]
-	fn next_item(&mut self) -> BinResult<T::DeserTarget> {
-		let slice = self.reader.read_exact(T::WIDTH)?;
-		if self.use_par {
-			decode_fixed_region_par::<T>(slice, self.reader.remaining_depth())
-		} else {
-			T::decode_region(slice)
+	fn next_item(&mut self, budget: &mut BinReader<'_>) -> BinResult<T::DeserTarget> {
+		let bytes = self.take_bytes(T::WIDTH)?;
+		self.decode_slot(bytes, budget)
+	}
+
+	// Like bitmap columns, a fresh fixed column can use the enclosing row
+	// index instead of advancing an independent slice on every iteration.
+	#[inline(always)]
+	fn next_row(
+		&mut self,
+		row: usize,
+		budget: &mut BinReader<'_>,
+	) -> BinResult<Self::Item> {
+		if T::WIDTH == 0 {
+			return self.next_item(budget);
 		}
+		let slot = self.bytes.chunks_exact(T::WIDTH).nth(row).ok_or(
+			BinError::UnexpectedEof {
+				needed: T::WIDTH,
+				remaining: 0,
+			},
+		)?;
+		self.decode_slot(slot, budget)
 	}
 
 	#[inline]
-	fn take_items(&mut self, count: usize) -> BinResult<Vec<Self::Item>> {
-		let bytes = self.reader.read_exact(fixed_bytes::<T>(count)?)?;
+	fn take_items(
+		&mut self,
+		count: usize,
+		budget: &mut BinReader<'_>,
+	) -> BinResult<Vec<Self::Item>> {
+		if T::WIDTH == 0 {
+			return collect_cursor(self, count, budget);
+		}
+		let payload = self.take_bytes(fixed_bytes::<T>(count)?)?;
+		let depth = self.remaining_depth;
+		let out = budget.alloc_vec_mut(count)?;
 		if self.use_par {
-			let depth = self.reader.remaining_depth();
-			decode_fixed_slice_with::<T>(bytes, count, |region| {
-				decode_fixed_region_par::<T>(region, depth)
+			decode_slots::<T>(payload, count, out, |slot| {
+				budget.decode_region(slot, depth, T::deserialize_par)
 			})
 		} else {
-			decode_fixed_slice_with::<T>(bytes, count, T::decode_region)
+			decode_slots::<T>(payload, count, out, |slot| {
+				T::decode_region_in(slot, budget, depth)
+			})
 		}
 	}
+}
+
+// Select the decoder once per column so the inner loop only handles slots.
+#[inline(always)]
+fn decode_slots<T: FixedWidth>(
+	payload: &[u8],
+	count: usize,
+	mut out: Vec<T::DeserTarget>,
+	decode: impl Fn(&[u8]) -> BinResult<T::DeserTarget>,
+) -> BinResult<Vec<T::DeserTarget>> {
+	// Plain pushes let LLVM copy expanded rows (e.g. packed booleans)
+	// in whole words. Keep the capacity proof for compact slots.
+	for slot in payload.chunks_exact(T::WIDTH) {
+		let value = decode(slot)?;
+		if const { size_of::<T::DeserTarget>() <= T::WIDTH.saturating_mul(4) }
+			&& out.len() == out.capacity()
+		{
+			return Err(BinError::LengthOverflow(count as u64));
+		}
+		out.push(value);
+	}
+	Ok(out)
 }
 
 impl<T: FixedWidth> ParColumnCursor for FixedCursor<'_, T> {
 	type Cursor = Self;
 
 	#[inline]
-	fn split_at(mut self, mid: usize) -> BinResult<(Self, Self)> {
-		let depth = self.reader.remaining_depth();
-		let left = self.reader.read_exact(fixed_bytes::<T>(mid)?)?;
+	fn split_at(
+		mut self,
+		mid: usize,
+		_budget: &BinReader<'_>,
+	) -> BinResult<(Self, Self)> {
+		let left = self.take_bytes(fixed_bytes::<T>(mid)?)?;
 		Ok((
 			Self {
-				reader: BinReader::with_max_depth(left, depth),
+				bytes: left,
 				..self
 			},
 			self,
@@ -227,13 +248,7 @@ impl<T: FixedWidth> SequenceColumnExt<T> for FixedSequenceAlgorithm {
 		reader: &mut BinReader<'a>,
 		count: usize,
 	) -> BinResult<Self::Cursor<'a>> {
-		let depth = reader.remaining_depth();
-		let payload_len = fixed_bytes::<T>(count)?;
-		Ok(FixedCursor {
-			reader: BinReader::with_max_depth(reader.read_exact(payload_len)?, depth),
-			use_par: false,
-			_marker: PhantomData,
-		})
+		<Self as SequenceColumnExt<T>>::open_cursor_range(reader, count, 0..count)
 	}
 
 	#[inline]
@@ -252,13 +267,10 @@ impl<T: FixedWidth> SequenceColumnExt<T> for FixedSequenceAlgorithm {
 		count: usize,
 		range: Range<usize>,
 	) -> BinResult<Self::Cursor<'a>> {
-		let depth = reader.remaining_depth();
 		let bytes = reader.read_exact(fixed_bytes::<T>(count)?)?;
 		Ok(FixedCursor {
-			reader: BinReader::with_max_depth(
-				&bytes[range.start * T::WIDTH..range.end * T::WIDTH],
-				depth,
-			),
+			bytes: &bytes[range.start * T::WIDTH..range.end * T::WIDTH],
+			remaining_depth: reader.remaining_depth(),
 			use_par: false,
 			_marker: PhantomData,
 		})
@@ -366,20 +378,31 @@ impl ColumnCursor for ByteCursor<'_> {
 	type Item = u8;
 
 	#[inline]
-	fn next_item(&mut self) -> BinResult<u8> {
+	fn next_item(&mut self, _budget: &mut BinReader<'_>) -> BinResult<u8> {
 		self.0.read_u8()
 	}
 
 	#[inline]
-	fn take_items(&mut self, count: usize) -> BinResult<Vec<u8>> {
-		Ok(self.0.read_exact(count)?.to_vec())
+	fn take_items(
+		&mut self,
+		count: usize,
+		budget: &mut BinReader<'_>,
+	) -> BinResult<Vec<u8>> {
+		let bytes = self.0.read_exact(count)?;
+		let mut out = budget.alloc_vec_mut(count)?;
+		out.extend_from_slice(bytes);
+		Ok(out)
 	}
 }
 
 impl ParColumnCursor for ByteCursor<'_> {
 	type Cursor = Self;
 
-	fn split_at(mut self, mid: usize) -> BinResult<(Self, Self)> {
+	fn split_at(
+		mut self,
+		mid: usize,
+		_budget: &BinReader<'_>,
+	) -> BinResult<(Self, Self)> {
 		Ok((Self(BinReader::new(self.0.read_exact(mid)?)), self))
 	}
 
@@ -489,38 +512,28 @@ const UNPACK_BOOL_TABLE: [[bool; 8]; 256] = {
 	table
 };
 
-// Pack 8 boolean bytes (`0` or `1`) into a single LSB-first bitmask byte using
-// a SWAR multiply: byte `k` (at bit `8*k`) multiplied by `1 << (56 - 7*k)` lands
-// at bit `56 + k`, so the top byte of the product holds all 8 bits.
+// Pack booleans and presence bits in wire order, padding only the last byte.
 #[inline]
-fn pack_8_bools(chunk: &[bool; 8]) -> u8 {
-	let word = u64::from_le_bytes([
-		u8::from(chunk[0]),
-		u8::from(chunk[1]),
-		u8::from(chunk[2]),
-		u8::from(chunk[3]),
-		u8::from(chunk[4]),
-		u8::from(chunk[5]),
-		u8::from(chunk[6]),
-		u8::from(chunk[7]),
-	]);
-	(word.wrapping_mul(0x0102_0408_1020_4080) >> 56) as u8
-}
-
-#[inline]
-fn pack_rem_bools(rem: &[bool]) -> u8 {
-	rem.iter()
-		.enumerate()
-		.fold(0, |acc, (bit, &value)| acc | (u8::from(value) << bit))
-}
-
-#[inline]
-fn push_packed_bools(values: &[bool], buffer: &mut Vec<u8>) {
+pub(super) fn packed_bits<T>(
+	values: &[T],
+	bit: impl Fn(&T) -> bool,
+) -> impl Iterator<Item = u8> {
 	let (chunks, rem) = values.as_chunks::<8>();
-	buffer.extend(chunks.iter().map(pack_8_bools));
-	if !rem.is_empty() {
-		buffer.push(pack_rem_bools(rem));
-	}
+	let tail = (!rem.is_empty()).then(|| {
+		rem.iter()
+			.enumerate()
+			.fold(0, |acc, (i, value)| acc | (u8::from(bit(value)) << i))
+	});
+	chunks
+		.iter()
+		.map(move |chunk| {
+			// Multiplication moves byte k's low bit to position 56 + k.
+			let word = u64::from_le_bytes(
+				chunk.each_ref().map(|value| u8::from(bit(value))),
+			);
+			(word.wrapping_mul(0x0102_0408_1020_4080) >> 56) as u8
+		})
+		.chain(tail)
 }
 
 #[inline]
@@ -552,7 +565,7 @@ impl<const N: usize> BinaryArrayAlgorithm<bool, N> for PackedBoolArrayAlgorithm 
 	#[inline]
 	fn serialize(values: &[bool; N], buffer: &mut Vec<u8>) {
 		buffer.reserve(const { N.div_ceil(8) });
-		push_packed_bools(values, buffer);
+		buffer.extend(packed_bits(values, |&value| value));
 	}
 
 	#[inline]
@@ -565,6 +578,15 @@ impl<const N: usize> BinaryArrayAlgorithm<bool, N> for PackedBoolArrayAlgorithm 
 		let width = const { N.div_ceil(8) };
 		ensure_len_at(bytes, offset, width)?;
 		Ok(width)
+	}
+
+	#[inline]
+	fn serialized_len_at_with(
+		bytes: &[u8],
+		offset: usize,
+		_options: DecodeOptions,
+	) -> BinResult<usize> {
+		<Self as BinaryArrayAlgorithm<bool, N>>::serialized_len_at(bytes, offset)
 	}
 
 	#[inline]
@@ -581,35 +603,28 @@ impl<const N: usize> BinaryArrayAlgorithm<bool, N> for PackedBoolArrayAlgorithm 
 
 	#[inline]
 	fn encode_region(values: &[bool; N], destination: &mut [u8]) -> BinResult<()> {
-		let expected = const { N.div_ceil(8) };
-		if destination.len() != expected {
-			return Err(BinError::InvalidRegionLength {
-				expected,
-				actual: destination.len(),
-			});
-		}
-		let (chunks, rem) = values.as_chunks::<8>();
-		let mut dst = destination.iter_mut();
-		for (chunk, byte) in chunks.iter().zip(dst.by_ref()) {
-			*byte = pack_8_bools(chunk);
-		}
-		if !rem.is_empty()
-			&& let Some(byte) = dst.next()
+		crate::api::check_region_len(destination.len(), N.div_ceil(8))?;
+		for (dst, byte) in destination
+			.iter_mut()
+			.zip(packed_bits(values, |&value| value))
 		{
-			*byte = pack_rem_bools(rem);
+			*dst = byte;
 		}
 		Ok(())
 	}
 
 	#[inline]
+	fn decode_region_in(
+		bytes: &[u8],
+		_budget: &BinReader<'_>,
+		_remaining_depth: u32,
+	) -> BinResult<[bool; N]> {
+		<Self as BinaryArrayAlgorithm<bool, N>>::decode_region(bytes)
+	}
+
+	#[inline]
 	fn decode_region(bytes: &[u8]) -> BinResult<[bool; N]> {
-		let expected = const { N.div_ceil(8) };
-		if bytes.len() != expected {
-			return Err(BinError::InvalidRegionLength {
-				expected,
-				actual: bytes.len(),
-			});
-		}
+		crate::api::check_region_len(bytes.len(), N.div_ceil(8))?;
 		Ok(decode_packed_bools(bytes))
 	}
 }
@@ -650,13 +665,6 @@ pub(super) fn count_bitmap_ones(bitmap: &[u8], count: usize) -> usize {
 #[inline]
 pub(super) fn read_bit_at(bitmap: &[u8], index: usize) -> bool {
 	(bitmap[index / 8] >> (index % 8)) & 1 != 0
-}
-
-#[inline]
-fn unpack_bool_bytes(bytes: &[u8], count: usize) -> Vec<bool> {
-	let mut out = vec![false; count];
-	unpack_bools_into(bytes, &mut out);
-	out
 }
 
 /// Bit-packed sequence algorithm for `Vec<bool>` and `bool` columns.
@@ -721,6 +729,17 @@ impl<'a> BitmapCursor<'a> {
 		Ok(read_bit_at(self.bytes, index))
 	}
 
+	#[inline(always)]
+	pub(super) fn bit_at(&self, row: usize) -> BinResult<bool> {
+		if row >= self.bits.len() {
+			return Err(BinError::UnexpectedEof {
+				needed: 1,
+				remaining: 0,
+			});
+		}
+		Ok(read_bit_at(self.bytes, self.bits.start + row))
+	}
+
 	#[inline]
 	pub(super) fn count_ones(&self) -> usize {
 		// Only the first byte can contain bits preceding this cursor.
@@ -747,15 +766,33 @@ impl ColumnCursor for BitmapCursor<'_> {
 	type Item = bool;
 
 	#[inline(always)]
-	fn next_item(&mut self) -> BinResult<bool> {
+	fn next_item(&mut self, _budget: &mut BinReader<'_>) -> BinResult<bool> {
 		self.next_bit()
 	}
 
+	#[inline(always)]
+	fn next_row(
+		&mut self,
+		row: usize,
+		_budget: &mut BinReader<'_>,
+	) -> BinResult<bool> {
+		self.bit_at(row)
+	}
+
 	#[inline]
-	fn take_items(&mut self, count: usize) -> BinResult<Vec<bool>> {
+	fn take_items(
+		&mut self,
+		count: usize,
+		budget: &mut BinReader<'_>,
+	) -> BinResult<Vec<bool>> {
 		match self.take_aligned(count) {
-			Some(bytes) => Ok(unpack_bool_bytes(bytes, count)),
-			None => collect_cursor(self, count),
+			Some(bytes) => {
+				let mut out = budget.alloc_vec_mut(count)?;
+				out.resize(count, false);
+				unpack_bools_into(bytes, &mut out);
+				Ok(out)
+			}
+			None => collect_cursor(self, count, budget),
 		}
 	}
 }
@@ -764,7 +801,11 @@ impl ParColumnCursor for BitmapCursor<'_> {
 	type Cursor = Self;
 
 	#[inline]
-	fn split_at(self, mid: usize) -> BinResult<(Self, Self)> {
+	fn split_at(
+		self,
+		mid: usize,
+		_budget: &BinReader<'_>,
+	) -> BinResult<(Self, Self)> {
 		if mid > self.bits.len() {
 			return Err(BinError::IndexOutOfBounds {
 				index: mid - 1,
@@ -851,6 +892,6 @@ impl BinarySequenceAlgorithm<bool> for PackedBoolSequenceAlgorithm {
 	fn serialize(values: &[bool], buffer: &mut Vec<u8>) {
 		buffer.reserve(Self::serialized_len(values));
 		write_len(buffer, values.len());
-		push_packed_bools(values, buffer);
+		buffer.extend(packed_bits(values, |&value| value));
 	}
 }

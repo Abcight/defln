@@ -601,7 +601,7 @@ fn expand_enum_columnar(
 					__bin_map_tag,
 				)?;
 			#(#blocks)*
-			let mut __bin_out = ::std::vec::Vec::with_capacity(count);
+			let mut __bin_out = reader.alloc_vec(count)?;
 			let mut __bin_tags =
 				#crate_path::__private::EnumTagIter::<#all_tags_1byte>::new(__bin_tag_bytes, count);
 			while let ::std::option::Option::Some(__bin_wire_tag) = __bin_tags.next_tag()? {
@@ -769,7 +769,7 @@ fn expand_enum_columnar(
 						__bin_map_tag,
 					)?;
 				let mut __bin_ranges = [const { 0usize..0usize }; #variant_count];
-				let mut __bin_selected_tags = ::std::vec::Vec::with_capacity(range.len());
+				let mut __bin_selected_tags = reader.alloc_vec(range.len())?;
 				let mut __bin_tags =
 					#crate_path::__private::EnumTagIter::<#all_tags_1byte>::new(__bin_tag_bytes, count);
 				let mut __bin_row = 0usize;
@@ -793,7 +793,7 @@ fn expand_enum_columnar(
 					__bin_row += 1;
 				}
 				#(#range_fields)*
-				let mut __bin_out = ::std::vec::Vec::with_capacity(range.len());
+				let mut __bin_out = reader.alloc_vec(range.len())?;
 				for __bin_tag in __bin_selected_tags {
 					__bin_out.push(#build_reconstruct_val);
 				}

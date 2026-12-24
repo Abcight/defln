@@ -3,10 +3,10 @@
 use std::marker::PhantomData;
 
 use bin_serialize::{
-	BinError, BinReader, BinResult, BinSerialize, BinVersioned, MAX_ZERO_WIDTH_BYTES,
+	BinError, BinReader, BinResult, BinSerialize, BinVersioned,
 	MAX_ZERO_WIDTH_ELEMENTS, ScanningSequenceAlgorithm, StandardArrayAlgorithm,
-	WireWidth, check_zero_width_collection_len, deserialize_vec_element, from_bytes,
-	from_bytes_par, from_bytes_prefix, max_zero_width_collection_len, to_bytes,
+	WireWidth, deserialize_vec_element, from_bytes, from_bytes_par,
+	from_bytes_prefix, to_bytes,
 };
 
 // ---------------------------------------------------------------------------
@@ -26,6 +26,63 @@ enum FiveWayUnit {
 	V2,
 	V3,
 	V4,
+}
+
+#[test]
+fn nested_empty_lengths_append_canonical_zeroes() {
+	for (count, prefix) in [
+		(0, &[0][..]),
+		(1, &[1]),
+		(63, &[63]),
+		(64, &[0x40, 0x40]),
+		(4096, &[0x50, 0]),
+	] {
+		let rows = vec![Vec::<(u32, String)>::new(); count];
+		let mut expected = vec![0x77];
+		expected.extend_from_slice(prefix);
+		expected.resize(expected.len() + count, 0);
+		for capacity in [0, expected.len()] {
+			let mut bytes = Vec::with_capacity(capacity);
+			bytes.push(0x77);
+			rows.serialize(&mut bytes);
+			assert_eq!(bytes, expected);
+		}
+	}
+}
+
+#[test]
+fn row_bitmaps_follow_unaligned_ranges_and_parallel_chunks() {
+	#[derive(Debug, PartialEq, BinSerialize)]
+	#[bin_serialize(par)]
+	struct Row {
+		present: bool,
+		code: Option<u32>,
+		nested: Option<Option<bool>>,
+		payload: Vec<u8>,
+	}
+	let rows: Vec<_> = (0..1031u32)
+		.map(|i| Row {
+			present: i % 3 == 1,
+			code: (i % 7 == 0).then_some(i),
+			nested: (i % 5 != 0).then_some((i % 4 != 0).then_some(i % 3 == 2)),
+			payload: vec![i as u8; 128],
+		})
+		.collect();
+	let bytes = rows.to_bytes();
+	assert_eq!(Vec::<Row>::from_bytes(&bytes).unwrap(), rows);
+	let parallel = || Vec::<Row>::from_bytes_par(&bytes).unwrap();
+	#[cfg(feature = "parallel")]
+	let parallel = rayon::ThreadPoolBuilder::new()
+		.num_threads(2)
+		.build()
+		.unwrap()
+		.install(parallel);
+	#[cfg(not(feature = "parallel"))]
+	let parallel = parallel();
+	assert_eq!(parallel, rows);
+	for i in [1, 7, 8, 63, 65, 575, 576, 577, 1030] {
+		assert_eq!(deserialize_vec_element::<Row>(&bytes, i).unwrap(), rows[i]);
+	}
 }
 
 #[test]
@@ -416,29 +473,22 @@ fn packed_bool_column_1_2m_rows_and_suffix_independence() {
 
 #[test]
 fn zero_width_limits_symmetry_and_suffix_independence() {
-	assert_eq!(
-		max_zero_width_collection_len::<()>(),
-		MAX_ZERO_WIDTH_ELEMENTS
-	);
-	assert_eq!(
-		max_zero_width_collection_len::<[u8; 64]>(),
-		MAX_ZERO_WIDTH_BYTES / 64
-	);
-	assert!(check_zero_width_collection_len::<()>(MAX_ZERO_WIDTH_ELEMENTS).is_ok());
-	assert!(
-		check_zero_width_collection_len::<()>(MAX_ZERO_WIDTH_ELEMENTS + 1).is_err()
-	);
-
 	// Encoding is infallible, while decoding rejects counts above the zero-width budget.
 	let over_limit = vec![(); MAX_ZERO_WIDTH_ELEMENTS + 1];
 	let over_bytes = over_limit.to_bytes();
 	assert_eq!(over_limit.serialized_len(), over_bytes.len());
-	assert!(from_bytes::<Vec<()>>(&over_bytes).is_err());
+	assert_eq!(
+		from_bytes::<Vec<()>>(&over_bytes),
+		Err(BinError::ZeroWidthLimitExceeded)
+	);
 
 	let over_empty = vec![EmptyDerived; MAX_ZERO_WIDTH_ELEMENTS + 1];
 	let over_empty_bytes = over_empty.to_bytes();
 	assert_eq!(over_empty.serialized_len(), over_empty_bytes.len());
-	assert!(from_bytes::<Vec<EmptyDerived>>(&over_empty_bytes).is_err());
+	assert_eq!(
+		from_bytes::<Vec<EmptyDerived>>(&over_empty_bytes),
+		Err(BinError::ZeroWidthLimitExceeded)
+	);
 
 	// At the exact limit, encode + decode both succeed.
 	let at_limit = vec![(); MAX_ZERO_WIDTH_ELEMENTS];
@@ -658,25 +708,31 @@ fn zero_width_fields_projection_consistency() {
 		Ok(rows[n - 1].clone())
 	);
 
-	// Contrast: a genuinely zero-width struct must reject 1_048_577 rows across ALL decode ops.
+	// Even a single-variant enum consumes a tag. Only use zero-wire fields here.
 	#[derive(Debug, Clone, Copy, PartialEq, Eq, BinSerialize)]
 	struct PureZeroStruct {
 		p: PhantomData<u8>,
 		empty: EmptyDerived,
-		one: OneVariantUnit,
 	}
 
-	let over_wire = ((n as u32) | (0b10 << 30)).to_be_bytes();
-	assert!(
-		<Vec<PureZeroStruct> as BinSerialize>::serialized_len_at(&over_wire, 0)
-			.is_err()
+	assert_eq!(PureZeroStruct::WIRE_WIDTH, WireWidth::Zero);
+	let at_limit = ((MAX_ZERO_WIDTH_ELEMENTS as u32) | (2 << 30)).to_be_bytes();
+	assert_eq!(
+		Vec::<PureZeroStruct>::serialized_len_at(&at_limit, 0),
+		Ok(4)
 	);
-	assert!(from_bytes::<Vec<PureZeroStruct>>(&over_wire).is_err());
-	assert!(from_bytes_par::<Vec<PureZeroStruct>>(&over_wire).is_err());
-	assert!(deserialize_vec_element::<PureZeroStruct>(&over_wire, 0).is_err());
-	assert!(PureZeroStruct::deserialize_column_p(&over_wire).is_err());
-	assert!(PureZeroStruct::deserialize_column_empty(&over_wire).is_err());
-	assert!(PureZeroStruct::deserialize_column_one(&over_wire).is_err());
+	let over_wire = ((n as u32) | (0b10 << 30)).to_be_bytes();
+	let expected = BinError::ZeroWidthLimitExceeded;
+	for error in [
+		Vec::<PureZeroStruct>::serialized_len_at(&over_wire, 0).unwrap_err(),
+		from_bytes::<Vec<PureZeroStruct>>(&over_wire).unwrap_err(),
+		from_bytes_par::<Vec<PureZeroStruct>>(&over_wire).unwrap_err(),
+		deserialize_vec_element::<PureZeroStruct>(&over_wire, 0).unwrap_err(),
+		PureZeroStruct::deserialize_column_p(&over_wire).unwrap_err(),
+		PureZeroStruct::deserialize_column_empty(&over_wire).unwrap_err(),
+	] {
+		assert_eq!(error, expected);
+	}
 }
 
 #[test]
@@ -996,7 +1052,7 @@ fn zero_width_is_explicit_and_uses_the_whole_row_budget() {
 	use std::rc::Rc;
 	use std::sync::Arc;
 
-	#[derive(Clone, BinSerialize)]
+	#[derive(Debug, Clone, PartialEq, BinSerialize)]
 	struct Cached {
 		payload: Box<()>,
 		#[bin_serialize(skip)]
@@ -1024,19 +1080,29 @@ fn zero_width_is_explicit_and_uses_the_whole_row_budget() {
 	assert_eq!(<[Vec<u8>; 0]>::WIRE_WIDTH, WireWidth::Zero);
 	assert_eq!(from_bytes::<[Vec<u8>; 0]>(&[]), Ok([]));
 
-	let limit = max_zero_width_collection_len::<Cached>();
-	let count = (((limit + 1) as u32) | (2 << 30)).to_be_bytes();
-	assert!(from_bytes::<Vec<Cached>>(&count).is_err());
-	assert!(from_bytes_par::<Vec<Cached>>(&count).is_err());
-	assert!(Vec::<Cached>::serialized_len_at(&count, 0).is_err());
-	let mixed_count = (((max_zero_width_collection_len::<Empty>() + 1) as u32)
-		| (2 << 30))
-		.to_be_bytes();
-	assert!(Mixed::deserialize_column_empty(&mixed_count).is_err());
-	assert!(from_bytes::<Vec<Mixed>>(&mixed_count).is_err());
-	let count = ((limit as u32) | (2 << 30)).to_be_bytes();
-	assert!(LinkedList::<Cached>::serialized_len_at(&count, 0).is_err());
-	assert!(from_bytes::<LinkedList<Cached>>(&count).is_err());
+	let count = (((MAX_ZERO_WIDTH_ELEMENTS + 1) as u32) | (2 << 30)).to_be_bytes();
+	assert_eq!(
+		from_bytes::<Vec<Cached>>(&count),
+		Err(BinError::ZeroWidthLimitExceeded)
+	);
+	assert_eq!(
+		from_bytes_par::<Vec<Cached>>(&count),
+		Err(BinError::ZeroWidthLimitExceeded)
+	);
+	assert_eq!(
+		Vec::<Cached>::serialized_len_at(&count, 0),
+		Err(BinError::ZeroWidthLimitExceeded)
+	);
+	assert!(Mixed::deserialize_column_empty(&count).is_err());
+	assert!(from_bytes::<Vec<Mixed>>(&count).is_err());
+	assert_eq!(
+		LinkedList::<Cached>::serialized_len_at(&count, 0),
+		Err(BinError::ZeroWidthLimitExceeded)
+	);
+	assert_eq!(
+		from_bytes::<LinkedList<Cached>>(&count),
+		Err(BinError::ZeroWidthLimitExceeded)
+	);
 	assert!(from_bytes::<Vec<ManualZeroByteVar>>(&[1]).is_err());
 }
 
@@ -1497,11 +1563,19 @@ fn invalid_large_skipped_fixed_and_option_fail_without_overallocating() {
 	bad.resize(4 + count as usize, 0xff);
 	assert_eq!(
 		from_bytes::<Vec<FixedWithHugeSkip>>(&bad),
+		Err(BinError::MemoryLimitExceeded)
+	);
+	assert_eq!(
+		from_bytes::<Vec<FixedWithHugeSkip>>(&[1, 0xff]),
 		Err(BinError::InvalidBool(0xff))
 	);
 	bad.resize(bad.len() + (count as usize).div_ceil(8), 0xff);
 	assert_eq!(
 		from_bytes::<Vec<Option<FixedWithHugeSkip>>>(&bad),
+		Err(BinError::MemoryLimitExceeded)
+	);
+	assert_eq!(
+		from_bytes::<Vec<Option<FixedWithHugeSkip>>>(&[1, 1, 0xff]),
 		Err(BinError::InvalidBool(0xff))
 	);
 }

@@ -7,6 +7,24 @@ use crate::bounds::type_mentions_param;
 
 use super::{StructField, StructKind, construct_self, field_is_fixed};
 
+// Accessors need the same wire checks even when skipped fields have no
+// Default implementation and the full row cannot be constructed.
+pub(super) fn column_limits<'a>(
+	crate_path: &Path,
+	fields: impl Iterator<Item = &'a syn::Type>,
+) -> (proc_macro2::TokenStream, proc_macro2::TokenStream) {
+	let columns: Vec<_> = fields.map(|ty| quote! {
+		<<#ty as #crate_path::BinSerialize>::SequenceAlgorithm as #crate_path::__private::SequenceColumnExt<#ty>>
+	}).collect();
+	let zero = quote! { true #(&& #columns::IS_ZERO_WIRE_WIDTH)* };
+	let minimum = quote! {{
+		let mut __bin_min = 0usize;
+		#(__bin_min = __bin_min.checked_add(#columns::min_column_bytes(count)?)?;)*
+		::std::option::Option::Some(__bin_min)
+	}};
+	(zero, minimum)
+}
+
 pub(crate) fn expand_reordered_struct_columnar(
 	crate_path: &Path,
 	type_ident: &syn::Ident,
@@ -21,11 +39,7 @@ pub(crate) fn expand_reordered_struct_columnar(
 
 	if active.is_empty() {
 		return expand_empty_struct_columnar(
-			crate_path,
-			type_ident,
-			generics,
-			kind,
-			fields,
+			crate_path, type_ident, generics, kind, fields,
 		);
 	}
 
@@ -35,7 +49,6 @@ pub(crate) fn expand_reordered_struct_columnar(
 		.map(|p| p.ident.to_string())
 		.collect();
 
-	let mut min_bytes_terms = Vec::new();
 	let mut all_hints = Vec::new();
 	let mut all_direct_checks = Vec::new();
 	let mut needs_measure_checks = Vec::new();
@@ -182,11 +195,6 @@ pub(crate) fn expand_reordered_struct_columnar(
 			#crate_path::__private::Finish::finish(#w_ident);
 		});
 
-		min_bytes_terms.push(quote! {
-			__bin_min = __bin_min.checked_add(
-				<#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::min_column_bytes(count)?,
-			)?;
-		});
 		all_hints.push(quote! {
 			__bin_total_hint = __bin_total_hint.saturating_add(
 				<#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::column_size_hint(
@@ -273,6 +281,7 @@ pub(crate) fn expand_reordered_struct_columnar(
 					#crate_path::__private::ParColumnCursor::split_at(
 						#cursor_slot,
 						__bin_mid,
+						reader,
 					)?;
 			});
 			par_into_cursors.push(quote! {
@@ -281,7 +290,7 @@ pub(crate) fn expand_reordered_struct_columnar(
 			par_left_idents.push(left_ident);
 			par_right_idents.push(right_ident);
 			par_active_nexts.push(quote! {
-				#crate_path::__private::ColumnCursor::next_item(&mut #cursor_slot)?
+				#crate_path::__private::ColumnCursor::next_row(&mut #cursor_slot, __bin_row, reader)?
 			});
 			par_active_val_idents.push(format_ident!("__bin_v_{}", field.index));
 		}
@@ -297,7 +306,7 @@ pub(crate) fn expand_reordered_struct_columnar(
 			let cursor_slot = format_ident!("__bin_cur_{}", field.index);
 			let val_ident = format_ident!("__bin_v_{}", field.index);
 			cursor_inits.push(field.init(quote! {
-				#crate_path::__private::ColumnCursor::next_item(&mut #cursor_slot)?
+				#crate_path::__private::ColumnCursor::next_row(&mut #cursor_slot, __bin_row, reader)?
 			}));
 			par_build_inits.push(field.init(quote! { #val_ident }));
 		}
@@ -305,24 +314,6 @@ pub(crate) fn expand_reordered_struct_columnar(
 
 	let build_from_cursors = construct_self(kind, &cursor_inits);
 	let build_from_par_vals = construct_self(kind, &par_build_inits);
-
-	let collect_rows = |n_expr: proc_macro2::TokenStream,
-	                    row_expr: &proc_macro2::TokenStream| {
-		quote! {
-			let mut __bin_out = ::std::vec::Vec::with_capacity(#n_expr);
-			for _ in 0..#n_expr {
-				let __bin_val = #row_expr;
-				// Prove spare capacity to LLVM so it can elide Vec::grow_one.
-				if __bin_out.len() == __bin_out.capacity() {
-					return ::std::result::Result::Err(
-						#crate_path::BinError::LengthOverflow(#n_expr as u64),
-					);
-				}
-				__bin_out.push(__bin_val);
-			}
-			::std::result::Result::Ok(__bin_out)
-		}
-	};
 
 	let deser_par_body = if parallel_struct_enabled {
 		let row_expr = if has_skipped {
@@ -332,17 +323,18 @@ pub(crate) fn expand_reordered_struct_columnar(
 		};
 		let finish_rows = if has_skipped {
 			quote! {
-				::std::result::Result::Ok(
-					__bin_rows?
+				let __bin_rows = __bin_rows?;
+				let mut __bin_out = reader.alloc_vec(count)?;
+				__bin_out.extend(
+					__bin_rows
 						.into_iter()
-						.map(|(#(#par_active_val_idents,)*)| #build_from_par_vals)
-						.collect(),
-				)
+						.map(|(#(#par_active_val_idents,)*)| #build_from_par_vals),
+				);
+				::std::result::Result::Ok(__bin_out)
 			}
 		} else {
 			quote! { __bin_rows }
 		};
-		let chunk_loop = collect_rows(quote! { __bin_n }, &row_expr);
 		quote! {
 			#(#par_send_checks)*
 			let __bin_start_rem = reader.remaining();
@@ -352,6 +344,7 @@ pub(crate) fn expand_reordered_struct_columnar(
 			let __bin_wire_bytes = __bin_start_rem - reader.remaining();
 			#(#cursor_unwraps)*
 			let __bin_rows = #crate_path::__private::decode_column_cursor_par(
+				reader,
 				(#(#cursor_idents,)*),
 				count,
 				__bin_wire_bytes,
@@ -364,41 +357,35 @@ pub(crate) fn expand_reordered_struct_columnar(
 				},
 				|(#(#cursor_idents,)*), __bin_n| {
 					#(#par_into_cursors)*
-					#chunk_loop
+					reader.child(&[]).collect_rows(__bin_n, |__bin_row, reader| {
+						::std::result::Result::Ok(#row_expr)
+					})
 				},
 			);
 			#finish_rows
 		}
 	} else {
-		let seq_loop = collect_rows(quote! { count }, &build_from_cursors);
 		quote! {
 			#(#cursor_decls)*
 			#(#cursor_open_seq_par_fixed)*
 			#(#cursor_open_seq_par_var)*
 			#(#cursor_unwraps)*
-			#seq_loop
+			reader.collect_rows(count, |__bin_row, reader| {
+				::std::result::Result::Ok(#build_from_cursors)
+			})
 		}
 	};
-	let range_loop = collect_rows(quote! { __bin_range.len() }, &build_from_cursors);
 
-	let has_zero_wire_width_terms = active.iter().map(|f| {
-		let ty = &f.ty;
-		quote! {
-			<<#ty as #crate_path::BinSerialize>::SequenceAlgorithm as #crate_path::__private::SequenceColumnExt<#ty>>::IS_ZERO_WIRE_WIDTH
-		}
-	});
+	let (zero_width, min_bytes) =
+		column_limits(crate_path, active.iter().map(|f| f.ty));
 
 	quote! {
 		#[allow(unused_variables, unused_mut)]
 		impl #impl_generics #crate_path::__private::ColumnarSequence for #type_ident #ty_generics #where_clause {
-			const HAS_ZERO_WIRE_WIDTH: bool = true #(&& #has_zero_wire_width_terms)*;
+			const HAS_ZERO_WIRE_WIDTH: bool = #zero_width;
 
 			#[inline]
-			fn min_column_bytes(count: usize) -> ::std::option::Option<usize> {
-				let mut __bin_min = 0usize;
-				#(#min_bytes_terms)*
-				::std::option::Option::Some(__bin_min)
-			}
+			fn min_column_bytes(count: usize) -> ::std::option::Option<usize> #min_bytes
 
 			fn serialize_column_items<__BinS: ::std::borrow::Borrow<Self>>(
 				values: &[__BinS],
@@ -496,7 +483,9 @@ pub(crate) fn expand_reordered_struct_columnar(
 				#(#cursor_open_fixed)*
 				#(#cursor_open_var)*
 				#(#cursor_unwraps)*
-				#range_loop
+				reader.collect_rows(__bin_range.len(), |__bin_row, reader| {
+					::std::result::Result::Ok(#build_from_cursors)
+				})
 			}
 
 			fn deserialize_column_par(
@@ -557,11 +546,7 @@ fn expand_empty_struct_columnar(
 				_count: usize,
 				range: ::std::ops::Range<usize>,
 			) -> #crate_path::BinResult<::std::vec::Vec<Self>> {
-				let mut out = ::std::vec::Vec::with_capacity(range.len());
-				for _ in range {
-					out.push(#default_self);
-				}
-				::std::result::Result::Ok(out)
+				_reader.collect_rows(range.len(), |_, _| ::std::result::Result::Ok(#default_self))
 			}
 		}
 	}

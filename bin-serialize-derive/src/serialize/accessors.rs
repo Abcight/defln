@@ -1,9 +1,7 @@
 use quote::{format_ident, quote};
 use syn::{Data, DeriveInput, Fields, Type};
 
-use crate::attrs::{
-	SerializeTypeOptions, field_skip_serialize, serialize_field_options,
-};
+use crate::attrs::{SerializeTypeOptions, serialize_field_options};
 use crate::bounds::{add_accessor_bounds, fixed_accessor_method_where};
 
 use super::{field_is_fixed, skip_field_stmt};
@@ -79,50 +77,21 @@ pub(super) fn expand_field_accessors_impl(
 		return Ok(quote! {});
 	};
 
-	let mut active_flags = Vec::with_capacity(fields.named.len());
-	for field in &fields.named {
-		active_flags.push(!field_skip_serialize(field)?);
-	}
-	if !active_flags.iter().any(|&active| active) {
-		return Ok(quote! {});
-	}
-
 	let crate_path = &options.crate_path;
 	let ident = &input.ident;
-	let mut field_options = Vec::with_capacity(fields.named.len());
-	for field in &fields.named {
-		field_options.push(serialize_field_options(field)?);
-	}
-
-	let col_is_zero_wire_width_terms: Vec<_> = fields
+	let field_options = fields
 		.named
 		.iter()
-		.enumerate()
-		.filter(|(i, _)| active_flags[*i])
-		.map(|(_, field)| {
-			let fty = &field.ty;
-			quote! {
-				<<#fty as #crate_path::BinSerialize>::SequenceAlgorithm as #crate_path::__private::SequenceColumnExt<#fty>>::IS_ZERO_WIRE_WIDTH
-			}
-		})
-		.collect();
-	let col_min_bytes_checks: Vec<_> = fields
+		.map(serialize_field_options)
+		.collect::<syn::Result<Vec<_>>>()?;
+	let active = fields
 		.named
 		.iter()
-		.enumerate()
-		.filter(|(i, _)| active_flags[*i])
-		.map(|(_, field)| {
-			let fty = &field.ty;
-			quote! {
-				__bin_min = __bin_min
-					.checked_add(
-						<<#fty as #crate_path::BinSerialize>::SequenceAlgorithm as #crate_path::__private::SequenceColumnExt<#fty>>::min_column_bytes(count)
-							.ok_or(#crate_path::BinError::LengthOverflow(count as u64))?,
-					)
-					.ok_or(#crate_path::BinError::LengthOverflow(count as u64))?;
-			}
-		})
-		.collect();
+		.zip(&field_options)
+		.filter(|(_, opts)| !opts.skip)
+		.map(|(field, _)| &field.ty);
+	let (zero_width, min_bytes) =
+		super::columnar_struct::column_limits(crate_path, active);
 
 	let mut seen_methods: std::collections::BTreeMap<
 		String,
@@ -130,7 +99,7 @@ pub(super) fn expand_field_accessors_impl(
 	> = std::collections::BTreeMap::new();
 	let mut accessors = Vec::new();
 	for (index, field) in fields.named.iter().enumerate() {
-		if !active_flags[index] || field_options[index].no_accessor {
+		if field_options[index].skip || field_options[index].no_accessor {
 			continue;
 		}
 		let vis = effective_accessor_vis(&input.vis, &field.vis);
@@ -147,6 +116,10 @@ pub(super) fn expand_field_accessors_impl(
 			};
 		let method =
 			format_ident!("deserialize_{accessor_suffix}", span = accessor_span);
+		let method_with = format_ident!(
+			"deserialize_{accessor_suffix}_with",
+			span = accessor_span
+		);
 		let mut check_collision = |method_name: String,
 		                           span: proc_macro2::Span|
 		 -> syn::Result<()> {
@@ -169,6 +142,7 @@ pub(super) fn expand_field_accessors_impl(
 			Ok(())
 		};
 		check_collision(method.to_string(), accessor_span)?;
+		check_collision(method_with.to_string(), accessor_span)?;
 		let ty = &field.ty;
 
 		if options.fixed {
@@ -177,7 +151,7 @@ pub(super) fn expand_field_accessors_impl(
 				.iter()
 				.enumerate()
 				.take(index)
-				.filter(|(i, _)| active_flags[*i])
+				.filter(|(i, _)| !field_options[*i].skip)
 				.map(|(_, f)| &f.ty)
 				.collect();
 			let preceding_sizes = preceding_types
@@ -194,77 +168,92 @@ pub(super) fn expand_field_accessors_impl(
 				#vis fn #method(bytes: &[u8]) -> #crate_path::BinResult<#ty>
 				#method_where
 				{
+					Self::#method_with(bytes, #crate_path::DecodeOptions::DEFAULT)
+				}
+
+				#[inline]
+				#[allow(dead_code, unused_mut, non_snake_case)]
+				#vis fn #method_with(
+					bytes: &[u8],
+					options: #crate_path::DecodeOptions,
+				) -> #crate_path::BinResult<#ty>
+				#method_where
+				{
 					let offset = const {
 						0usize #(.checked_add(#preceding_sizes).expect("fixed binary offset overflows usize"))*
 					};
 					let size = const { #target_size };
 					#crate_path::__private::ensure_len_at(bytes, offset, size)?;
-					<#ty as #crate_path::FixedWidth>::decode_region(&bytes[offset..offset + size])
+					<#ty as #crate_path::FixedWidth>::decode_region_with(
+						&bytes[offset..offset + size],
+						options,
+					)
 				}
 			});
 		} else {
 			let target_fixed = field_is_fixed(crate_path, ty);
-			let make_scalar_advance = |pred: bool, limit: usize| {
+			let make_advance = |pred: bool,
+			                    limit: usize,
+			                    step: fn(&syn::Path, &Type) -> proc_macro2::TokenStream| {
 				fields
 					.named
 					.iter()
 					.enumerate()
 					.take(limit)
-					.filter(|(i, _)| active_flags[*i])
+					.filter(|(i, _)| !field_options[*i].skip)
 					.map(move |(_, field)| {
 						let preceding_ty = &field.ty;
-						let preceding_fixed = field_is_fixed(crate_path, preceding_ty);
+						let preceding_fixed =
+							field_is_fixed(crate_path, preceding_ty);
 						let cond = if pred {
 							preceding_fixed
 						} else {
 							quote! { !#preceding_fixed }
 						};
-						let skip_step = skip_field_stmt(crate_path, preceding_ty);
-						quote! { if #cond { #skip_step } }
+						let advance = step(crate_path, preceding_ty);
+						quote! { if #cond { #advance } }
 					})
 			};
-			let fixed_preceding = make_scalar_advance(true, index);
-			let all_fixed = make_scalar_advance(true, fields.named.len());
-			let variable_preceding = make_scalar_advance(false, index);
+			let skip_col_step = |crate_path: &syn::Path, preceding_ty: &Type| {
+				let seq_alg = quote! { <#preceding_ty as #crate_path::BinSerialize>::SequenceAlgorithm };
+				quote! {
+					<#seq_alg as #crate_path::__private::SequenceColumnExt<#preceding_ty>>::skip_column(
+						reader, count,
+					)?;
+				}
+			};
+			let fixed_preceding = make_advance(true, index, skip_field_stmt);
+			let all_fixed = make_advance(true, fields.named.len(), skip_field_stmt);
+			let variable_preceding = make_advance(false, index, skip_field_stmt);
 			let col_method = format_ident!(
 				"deserialize_column_{accessor_suffix}",
 				span = accessor_span
 			);
+			let col_method_with = format_ident!(
+				"deserialize_column_{accessor_suffix}_with",
+				span = accessor_span
+			);
 			check_collision(col_method.to_string(), accessor_span)?;
-			let make_col_advance = |pred: bool, limit: usize| {
-				fields
-					.named
-					.iter()
-					.enumerate()
-					.take(limit)
-					.filter(|(i, _)| active_flags[*i])
-					.map(move |(_, field)| {
-						let preceding_ty = &field.ty;
-						let preceding_fixed = field_is_fixed(crate_path, preceding_ty);
-						let cond = if pred {
-							preceding_fixed
-						} else {
-							quote! { !#preceding_fixed }
-						};
-						let seq_alg = quote! { <#preceding_ty as #crate_path::BinSerialize>::SequenceAlgorithm };
-						quote! {
-							if #cond {
-								<#seq_alg as #crate_path::__private::SequenceColumnExt<#preceding_ty>>::skip_column(
-									reader, count,
-								)?;
-							}
-						}
-					})
-			};
-			let col_fixed_preceding = make_col_advance(true, index);
-			let col_all_fixed = make_col_advance(true, fields.named.len());
-			let col_variable_preceding = make_col_advance(false, index);
+			check_collision(col_method_with.to_string(), accessor_span)?;
+			let col_fixed_preceding = make_advance(true, index, skip_col_step);
+			let col_all_fixed = make_advance(true, fields.named.len(), skip_col_step);
+			let col_variable_preceding = make_advance(false, index, skip_col_step);
 			let target_seq_alg =
 				quote! { <#ty as #crate_path::BinSerialize>::SequenceAlgorithm };
 			accessors.push(quote! {
+				#[inline]
 				#[allow(dead_code, unused_mut, non_snake_case)]
 				#vis fn #method(bytes: &[u8]) -> #crate_path::BinResult<#ty> {
-					let mut reader = #crate_path::BinReader::new(bytes);
+					Self::#method_with(bytes, #crate_path::DecodeOptions::DEFAULT)
+				}
+
+				#[inline]
+				#[allow(dead_code, unused_mut, non_snake_case)]
+				#vis fn #method_with(
+					bytes: &[u8],
+					options: #crate_path::DecodeOptions,
+				) -> #crate_path::BinResult<#ty> {
+					let mut reader = #crate_path::BinReader::with_options(bytes, options);
 					let reader = &mut reader;
 					if #target_fixed {
 						#(#fixed_preceding)*
@@ -275,32 +264,29 @@ pub(super) fn expand_field_accessors_impl(
 					<#ty as #crate_path::BinSerialize>::deserialize(reader)
 				}
 
+				#[inline]
 				#[allow(dead_code, unused_mut, non_snake_case)]
 				#vis fn #col_method(bytes: &[u8]) -> #crate_path::BinResult<::std::vec::Vec<#ty>> {
-					let mut reader = #crate_path::BinReader::new(bytes);
+					Self::#col_method_with(bytes, #crate_path::DecodeOptions::DEFAULT)
+				}
+
+				#[inline]
+				#[allow(dead_code, unused_mut, non_snake_case)]
+				#vis fn #col_method_with(
+					bytes: &[u8],
+					options: #crate_path::DecodeOptions,
+				) -> #crate_path::BinResult<::std::vec::Vec<#ty>> {
+					let mut reader = #crate_path::BinReader::with_options(bytes, options);
 					let count = #crate_path::__private::read_len(&mut reader)?;
 					if count == 0 {
 						return ::std::result::Result::Ok(::std::vec::Vec::new());
 					}
-					if const { true #(&& #col_is_zero_wire_width_terms)* } {
-						#crate_path::__private::ensure_collection_len::<Self>(
-							count,
-							0,
-							#crate_path::WireWidth::Zero,
-							0,
-						)?;
+					if const { #zero_width } {
+						reader.charge_zero_width_mut(count)?;
 					} else {
-						let mut __bin_min = 0usize;
-						#(#col_min_bytes_checks)*
-						let __bin_rem = reader.remaining();
-						if __bin_min > __bin_rem {
-							return ::std::result::Result::Err(
-								#crate_path::BinError::UnexpectedEof {
-									needed: __bin_min,
-									remaining: __bin_rem,
-								},
-							);
-						}
+						let needed = (|| #min_bytes)()
+							.ok_or(#crate_path::BinError::LengthOverflow(count as u64))?;
+						#crate_path::__private::ensure_len_at(reader.rest(), 0, needed)?;
 					}
 					let mut guard = reader.enter_nested()?;
 					let reader = &mut *guard;

@@ -85,84 +85,64 @@ impl WireWidth {
 pub(crate) const MAX_8BYTE_VARINT: u64 = 0x3eff_ffff_ffff_ffff;
 pub(crate) const MIN_9BYTE_VARINT: u64 = 0x3f00_0000_0000_0000;
 pub(crate) const MAX_PREALLOC_BYTES: usize = 1024 * 1024;
-/// Default maximum element count for zero-wire-width collections (such as `Vec<()>`).
+/// Default cumulative element work limit for zero-wire-width collections and
+/// arrays (such as `Vec<()>`).
 pub const MAX_ZERO_WIDTH_ELEMENTS: usize = 1024 * 1024;
-/// Default maximum decoded memory budget (in bytes) for zero-wire-width collections.
-pub const MAX_ZERO_WIDTH_BYTES: usize = 16 * 1024 * 1024;
 
 #[inline]
-pub(crate) fn bounded_capacity_for<T>(len: usize, remaining_bytes: usize) -> usize {
-	let elem_size = std::mem::size_of::<T>();
+pub(crate) fn bounded_capacity_for<T>(
+	len: usize,
+	width: WireWidth,
+	remaining_bytes: usize,
+) -> usize {
+	let elem_size = size_of::<T>();
 	if elem_size == 0 {
 		return 0;
 	}
-	len.min(remaining_bytes).min(MAX_PREALLOC_BYTES / elem_size)
-}
-
-#[inline]
-pub(crate) const fn max_zero_width_len<T>(extra_bytes_per_elem: usize) -> usize {
-	let elem_bytes = std::mem::size_of::<T>().saturating_add(extra_bytes_per_elem);
-	match MAX_ZERO_WIDTH_BYTES.checked_div(elem_bytes) {
-		None => MAX_ZERO_WIDTH_ELEMENTS,
-		Some(0) => 1,
-		Some(by_mem) if by_mem < MAX_ZERO_WIDTH_ELEMENTS => by_mem,
-		Some(_) => MAX_ZERO_WIDTH_ELEMENTS,
+	let cap_bound = (MAX_PREALLOC_BYTES / elem_size).max(1);
+	if width.is_zero() {
+		len.min(cap_bound)
+	} else {
+		len.min(remaining_bytes).min(cap_bound)
 	}
 }
 
-/// Returns the maximum element count accepted by default when decoding a
-/// zero-wire-width `Vec<T>` (capped by [`MAX_ZERO_WIDTH_ELEMENTS`] and
-/// [`MAX_ZERO_WIDTH_BYTES`]).
+/// Validates minimum wire byte availability for nonzero fixed and variable-width
+/// collections without charging zero-width work.
 #[inline]
-pub const fn max_zero_width_collection_len<T>() -> usize {
-	max_zero_width_len::<T>(0)
-}
-
-/// Checks whether a zero-wire-width collection of `len` elements of `T` fits
-/// within [`max_zero_width_collection_len`].
-#[inline]
-pub fn check_zero_width_collection_len<T>(len: usize) -> BinResult<()> {
-	ensure_collection_len::<T>(len, 0, WireWidth::Zero, 0)
-}
-
-#[cold]
-#[inline(never)]
-pub(crate) fn zero_width_len_exceeded() -> BinError {
-	BinError::InvalidValue {
-		type_name: "collection",
-		detail: "zero-width collection length exceeds limit",
-	}
-}
-
-/// Validates a collection element count against remaining input bytes and the
-/// zero-wire-width allocation/iteration cap without adding per-element work.
-///
-/// For variable-width items the caller checks that each item consumes input.
-/// Zero-byte items must explicitly declare [`WireWidth::Zero`].
-#[inline]
-pub fn ensure_collection_len<T>(
+pub(crate) fn ensure_min_wire_bytes(
+	rest: &[u8],
 	len: usize,
-	remaining_bytes: usize,
 	wire_width: WireWidth,
-	extra_bytes_per_elem: usize,
 ) -> BinResult<()> {
 	match wire_width {
-		WireWidth::Zero => {
-			if len > max_zero_width_len::<T>(extra_bytes_per_elem) {
-				return Err(zero_width_len_exceeded());
-			}
-		}
+		WireWidth::Zero => Ok(()),
 		WireWidth::Fixed(width) => {
 			let needed = len
 				.checked_mul(width.get())
 				.ok_or_else(|| length_overflow(len as u64))?;
-			if needed > remaining_bytes {
-				return Err(unexpected_eof_at(needed, remaining_bytes));
-			}
+			ensure_len_at(rest, 0, needed)
 		}
-		WireWidth::Variable => {}
+		WireWidth::Variable => ensure_len_at(rest, 0, len),
 	}
-	Ok(())
+}
+
+/// Validates a collection element count against remaining input bytes and the
+/// zero-wire-width work limit without adding per-element work.
+///
+/// For variable-width items each value must consume at least 1 byte (enforced
+/// by progress checks). Zero-byte items must explicitly declare
+/// [`WireWidth::Zero`].
+#[inline]
+pub(crate) fn ensure_collection_len(
+	reader: &mut BinReader<'_>,
+	len: usize,
+	wire_width: WireWidth,
+) -> BinResult<()> {
+	match wire_width {
+		WireWidth::Zero => reader.charge_zero_width_mut(len),
+		_ => ensure_min_wire_bytes(reader.rest(), len, wire_width),
+	}
 }
 
 #[cold]
@@ -236,7 +216,7 @@ pub const fn serialized_varint_u64_len(value: u64) -> usize {
 	}
 }
 
-#[inline]
+#[inline(always)]
 pub fn read_varint_u64(reader: &mut BinReader<'_>) -> BinResult<u64> {
 	let first = reader.read_u8()?;
 	if first < 0x40 {
@@ -253,7 +233,7 @@ pub fn read_varint_u64(reader: &mut BinReader<'_>) -> BinResult<u64> {
 	read_varint_u64_multibyte(reader, first)
 }
 
-#[inline]
+#[inline(always)]
 pub fn read_len(reader: &mut BinReader<'_>) -> BinResult<usize> {
 	let value = read_varint_u64(reader)?;
 	usize::try_from(value).map_err(|_| length_overflow(value))
@@ -287,56 +267,13 @@ fn read_varint_u64_multibyte(
 	validate_varint_u64(value, tag)
 }
 
-#[inline]
-fn read_varint_u64_at_with_prefix_len(
-	bytes: &[u8],
-	offset: usize,
-) -> BinResult<(u64, usize)> {
-	let first = read_u8_at(bytes, offset)?;
-	if first < 0x40 {
-		return Ok((u64::from(first), 1));
-	}
-	if first < 0x80 {
-		let second = read_u8_at(bytes, offset + 1)?;
-		let value = (u64::from(first & 0x3f) << 8) | u64::from(second);
-		if value < 0x40 {
-			return Err(non_canonical_length(value));
-		}
-		return Ok((value, 2));
-	}
-	read_varint_u64_at_multibyte(bytes, offset, first)
-}
-
-#[cold]
-fn read_varint_u64_at_multibyte(
-	bytes: &[u8],
-	offset: usize,
-	first: u8,
-) -> BinResult<(u64, usize)> {
-	let slice = &bytes[offset + 1..];
-	let mut reader = BinReader::new(slice);
-	let value = read_varint_u64_multibyte(&mut reader, first)?;
-	Ok((value, 1 + (slice.len() - reader.remaining())))
-}
-
-#[inline]
-pub(crate) fn read_len_at_with_prefix_len(
-	bytes: &[u8],
-	offset: usize,
-) -> BinResult<(usize, usize)> {
-	let (value, prefix_len) = read_varint_u64_at_with_prefix_len(bytes, offset)?;
-	let len = usize::try_from(value).map_err(|_| length_overflow(value))?;
-	Ok((len, prefix_len))
-}
-
-#[inline]
-pub(crate) fn read_varint_u32_at_with_prefix_len(
-	bytes: &[u8],
-	offset: usize,
-) -> BinResult<(u32, usize)> {
-	let (value, prefix_len) = read_varint_u64_at_with_prefix_len(bytes, offset)?;
-	let val = u32::try_from(value).map_err(|_| length_overflow(value))?;
-	Ok((val, prefix_len))
+// Read a single length from a borrowed table. Commit the suffix only on success.
+#[inline(always)]
+pub(crate) fn read_table_len(bytes: &mut &[u8]) -> BinResult<usize> {
+	let mut reader = BinReader::new(bytes);
+	let len = read_len(&mut reader)?;
+	*bytes = reader.rest();
+	Ok(len)
 }
 
 #[inline]
@@ -357,15 +294,6 @@ fn validate_varint_u64(value: u64, tag: u8) -> BinResult<u64> {
 pub(crate) fn skip_bytes(reader: &mut BinReader<'_>) -> BinResult<()> {
 	let len = read_len(reader)?;
 	reader.skip(len)
-}
-
-#[inline]
-fn read_u8_at(bytes: &[u8], offset: usize) -> BinResult<u8> {
-	if let Some(&byte) = bytes.get(offset) {
-		Ok(byte)
-	} else {
-		Err(unexpected_eof_at(1, 0))
-	}
 }
 
 #[inline]
@@ -468,7 +396,9 @@ mod tests {
 			let mut reader = BinReader::new(&buf);
 			assert_eq!(read_len(&mut reader), Ok(val));
 			assert!(reader.is_empty());
-			assert_eq!(read_len_at_with_prefix_len(&buf, 0), Ok((val, buf.len())));
+			let mut table = buf.as_slice();
+			assert_eq!(read_table_len(&mut table), Ok(val));
+			assert!(table.is_empty());
 		}
 
 		// Non-canonical 9-byte encoding of a value < MIN_9BYTE_VARINT must fail.
@@ -480,7 +410,7 @@ mod tests {
 			Err(BinError::NonCanonicalLength(MAX_8BYTE_VARINT))
 		);
 		assert_eq!(
-			read_len_at_with_prefix_len(&non_canon, 0),
+			read_table_len(&mut non_canon.as_slice()),
 			Err(BinError::NonCanonicalLength(MAX_8BYTE_VARINT))
 		);
 	}

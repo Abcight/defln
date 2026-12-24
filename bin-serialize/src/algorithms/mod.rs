@@ -10,8 +10,7 @@ use std::ops::Range;
 use crate::api::{
 	BinSerialize, BinaryArrayAlgorithm, BinarySequenceAlgorithm, ColumnarSequence,
 	FixedWidth, ParColumnCursor, SequenceColumnExt, VecDequeCursor,
-	deserialize_column_scanning_with, ensure_progress, len_at_via_skip, sealed,
-	skip_value_checked,
+	deserialize_column_scanning, sealed, skip_value_checked,
 };
 use crate::direct::Fallback;
 use crate::error::{BinError, BinResult};
@@ -22,8 +21,8 @@ pub use fixed::{
 	ByteSequenceAlgorithm, FixedSequenceAlgorithm, PackedBoolArrayAlgorithm,
 	PackedBoolSequenceAlgorithm,
 };
+pub(crate) use length_prefixed::validate_utf8;
 pub use length_prefixed::{ColumnarVecAlgorithm, StringCollectionAlgorithm};
-pub(crate) use length_prefixed::{decode_owned_utf8, validate_utf8};
 pub use tagged::{
 	ColumnarOptionAlgorithm, ColumnarResultAlgorithm, EnumTagIter,
 	UnitEnumSequenceAlgorithm, read_enum_tags_and_tally,
@@ -52,6 +51,7 @@ fn split_optional_cursor<P: ParColumnCursor>(
 	cursor: Option<P>,
 	left_count: usize,
 	right_count: usize,
+	budget: &BinReader<'_>,
 ) -> BinResult<(Option<P>, Option<P>)> {
 	if left_count == 0 {
 		Ok((None, cursor))
@@ -62,7 +62,7 @@ fn split_optional_cursor<P: ParColumnCursor>(
 			needed: 1,
 			remaining: 0,
 		})?;
-		let (l, r) = c.split_at(left_count)?;
+		let (l, r) = c.split_at(left_count, budget)?;
 		Ok((Some(l), Some(r)))
 	}
 }
@@ -123,11 +123,7 @@ impl<T: BinSerialize> SequenceColumnExt<T> for ScanningSequenceAlgorithm {
 		range: Range<usize>,
 	) -> BinResult<Self::Cursor<'a>> {
 		<Self as SequenceColumnExt<T>>::skip_column(reader, range.start)?;
-		let rows = deserialize_column_scanning_with::<T>(
-			reader,
-			range.len(),
-			T::deserialize,
-		)?;
+		let rows = deserialize_column_scanning::<T>(reader, range.len(), false)?;
 		<Self as SequenceColumnExt<T>>::skip_column(reader, count - range.end)?;
 		Ok(VecDequeCursor(rows.into()))
 	}
@@ -139,24 +135,21 @@ impl<T: BinSerialize> SequenceColumnExt<T> for ScanningSequenceAlgorithm {
 		index: usize,
 	) -> BinResult<T::DeserTarget> {
 		<Self as SequenceColumnExt<T>>::skip_column(reader, index)?;
-		let before = reader.remaining();
-		let value = T::deserialize(reader)?;
-		ensure_progress::<T>(before, reader.remaining())?;
-		Ok(value)
+		reader.read_element::<T>(false)
 	}
 
 	fn deserialize_column_par(
 		reader: &mut BinReader<'_>,
 		count: usize,
 	) -> BinResult<Vec<T::DeserTarget>> {
-		deserialize_column_scanning_with::<T>(reader, count, T::deserialize_par)
+		deserialize_column_scanning::<T>(reader, count, true)
 	}
 
 	fn deserialize_column(
 		reader: &mut BinReader<'_>,
 		count: usize,
 	) -> BinResult<Vec<T::DeserTarget>> {
-		deserialize_column_scanning_with::<T>(reader, count, T::deserialize)
+		deserialize_column_scanning::<T>(reader, count, false)
 	}
 }
 
@@ -178,6 +171,31 @@ impl<T: BinSerialize> BinarySequenceAlgorithm<T> for ScanningSequenceAlgorithm {
 			buffer,
 		);
 	}
+}
+
+// This bounds every slot offset, including zero-width elements.
+#[inline]
+fn check_array_region<T: FixedWidth, const N: usize>(actual: usize) -> BinResult<()> {
+	crate::api::check_region_len(actual, fixed::fixed_bytes::<T>(N)?)
+}
+
+#[inline]
+fn deserialize_array_with<T: BinSerialize, const N: usize>(
+	reader: &mut BinReader<'_>,
+	decode: fn(&mut BinReader<'_>) -> BinResult<T::DeserTarget>,
+) -> BinResult<[T::DeserTarget; N]> {
+	if const { T::WIRE_WIDTH.is_zero() && N > 1 } {
+		reader.charge_zero_width_mut(N)?;
+	}
+	if let Some(width) =
+		<StandardArrayAlgorithm as BinaryArrayAlgorithm<T, N>>::WIRE_WIDTH.as_fixed()
+	{
+		let region = reader.read_exact(width)?;
+		return reader.decode_region(region, reader.remaining_depth(), |sub| {
+			try_init_array(|_| decode(sub))
+		});
+	}
+	try_init_array(|_| decode(reader))
 }
 
 /// The default fixed-length array algorithm.
@@ -224,25 +242,13 @@ impl<T: BinSerialize, const N: usize> BinaryArrayAlgorithm<T, N>
 	}
 
 	#[inline]
-	fn serialized_len_at(bytes: &[u8], offset: usize) -> BinResult<usize> {
-		len_at_via_skip(bytes, offset, <Self as BinaryArrayAlgorithm<T, N>>::skip)
-	}
-
-	#[inline]
 	fn deserialize(reader: &mut BinReader<'_>) -> BinResult<[T::DeserTarget; N]> {
-		if let Some(width) =
-			<Self as BinaryArrayAlgorithm<T, N>>::WIRE_WIDTH.as_fixed()
-		{
-			let bytes = reader.read_exact(width)?;
-			let mut sub = BinReader::with_max_depth(bytes, reader.remaining_depth());
-			return try_init_array(|_| T::deserialize(&mut sub));
-		}
-		try_init_array(|_| T::deserialize(reader))
+		deserialize_array_with::<T, N>(reader, T::deserialize)
 	}
 
 	#[inline]
 	fn deserialize_par(reader: &mut BinReader<'_>) -> BinResult<[T::DeserTarget; N]> {
-		try_init_array(|_| T::deserialize_par(reader))
+		deserialize_array_with::<T, N>(reader, T::deserialize_par)
 	}
 
 	#[inline]
@@ -250,58 +256,31 @@ impl<T: BinSerialize, const N: usize> BinaryArrayAlgorithm<T, N>
 	where
 		T: FixedWidth,
 	{
-		let element_width = T::WIDTH;
-		let expected = element_width
-			.checked_mul(N)
-			.ok_or(BinError::LengthOverflow(N as u64))?;
-		if destination.len() != expected {
-			return Err(BinError::InvalidRegionLength {
-				expected,
-				actual: destination.len(),
-			});
-		}
-		if element_width == 0 {
-			for value in values {
-				value.encode_region(&mut [])?;
-			}
-		} else {
-			for (value, region) in values
-				.iter()
-				.zip(destination.chunks_exact_mut(element_width))
-			{
-				value.encode_region(region)?;
-			}
+		check_array_region::<T, N>(destination.len())?;
+		for (i, value) in values.iter().enumerate() {
+			value
+				.encode_region(&mut destination[i * T::WIDTH..(i + 1) * T::WIDTH])?;
 		}
 		Ok(())
 	}
 
 	#[inline]
-	fn decode_region(bytes: &[u8]) -> BinResult<[T::DeserTarget; N]>
+	fn decode_region_in(
+		bytes: &[u8],
+		budget: &BinReader<'_>,
+		remaining_depth: u32,
+	) -> BinResult<[T::DeserTarget; N]>
 	where
 		T: FixedWidth,
 	{
-		let element_width = T::WIDTH;
-		let expected = element_width
-			.checked_mul(N)
-			.ok_or(BinError::LengthOverflow(N as u64))?;
-		if bytes.len() != expected {
-			return Err(BinError::InvalidRegionLength {
-				expected,
-				actual: bytes.len(),
-			});
+		check_array_region::<T, N>(bytes.len())?;
+		if const { T::WIRE_WIDTH.is_zero() && N > 1 } {
+			budget.charge_zero_width(N)?;
 		}
-		if element_width == 0 {
-			try_init_array(|_| T::decode_region(&[]))
-		} else {
-			let mut chunks = bytes.chunks_exact(element_width);
-			try_init_array(|_| {
-				let region = chunks.next().ok_or(BinError::InvalidRegionLength {
-					expected,
-					actual: bytes.len(),
-				})?;
-				T::decode_region(region)
-			})
-		}
+		try_init_array(|i| {
+			let slot = &bytes[i * T::WIDTH..(i + 1) * T::WIDTH];
+			T::decode_region_in(slot, budget, remaining_depth)
+		})
 	}
 }
 

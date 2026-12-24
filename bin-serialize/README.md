@@ -35,8 +35,7 @@ and parallel deserialization.
   values and `Vec<Enum>`, so appending new variants preserves wire compatibility
   for both standalone enums and `Vec<VersionedEnum>`.
 - **100% safe Rust** — `#![forbid(unsafe_code)]` across both crates, with
-  infallible serialization and decode-time DoS guards (`DEFAULT_MAX_DEPTH`
-  recursion depth limit, `MAX_ZERO_WIDTH_ELEMENTS`, `MAX_ZERO_WIDTH_BYTES`).
+  infallible serialization and configurable decode limits.
 
 ## Quick Start
 

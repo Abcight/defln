@@ -56,11 +56,39 @@
 //!
 //! # Untrusted Input
 //!
-//! Deserialization validates canonical varint lengths, enforces a nesting
-//! depth cap ([`DEFAULT_MAX_DEPTH`], configurable via
-//! [`BinReader::with_max_depth`]), bounds initial pre-allocation capacities via
-//! [`SafeCount`], and caps zero-wire-width collection element counts
-//! ([`MAX_ZERO_WIDTH_ELEMENTS`], [`MAX_ZERO_WIDTH_BYTES`]).
+//! [`DecodeOptions::DEFAULT`] configures 128 levels of decoder recursion,
+//! 256 MiB of cumulative decoded storage, and [`MAX_ZERO_WIDTH_ELEMENTS`]
+//! cumulative zero-wire-width elements. Parallel workers and nested readers
+//! share the same counters. Reusing a [`BinReader`] also reuses its budgets.
+//!
+//! ```
+//! use bin_serialize::{BinSerialize, BinError, DecodeOptions};
+//! let bytes = vec![1u32, 2].to_bytes();
+//! let options = DecodeOptions::DEFAULT.with_max_memory_bytes(7);
+//! assert_eq!(
+//!     Vec::<u32>::from_bytes_with(&bytes, options),
+//!     Err(BinError::MemoryLimitExceeded),
+//! );
+//! assert_eq!(
+//!     Vec::<u32>::from_bytes_with(&bytes, DecodeOptions::Trusted),
+//!     Ok(vec![1, 2]),
+//! );
+//! ```
+//!
+//! The decoder charges element storage, container bookkeeping for standard
+//! collections, owned payloads, and temporary column buffers before
+//! allocation. Charges accumulate and are not refunded. Parallel decoding can
+//! require more storage than sequential decoding. The budget excludes input,
+//! stack, allocator fragmentation, and arbitrary user code such as
+//! skipped-field `Default` implementations. Custom implementations should use
+//! [`BinReader::charge_memory`] or [`BinReader::alloc_vec`].
+//!
+//! Recursion depth tracks actual decoder recursion; structural `O(1)` skips of
+//! fixed-width regions do not recurse into elements.
+//!
+//! [`DecodeOptions::Trusted`] lifts depth, memory, and zero-width limits while
+//! retaining full wire validation and checked arithmetic. Only use it when
+//! inputs are known to fit available heap and stack space.
 
 #![forbid(unsafe_code)]
 
@@ -77,19 +105,22 @@ pub use algorithms::{
 	StandardArrayAlgorithm,
 };
 #[cfg(feature = "parallel")]
-pub use api::{BinDeserializePromise, spawn_deserialize_range};
+pub use api::{
+	BinDeserializePromise, spawn_deserialize_range, spawn_deserialize_range_with,
+};
 pub use api::{
 	BinFormat, BinReflect, BinSerialize, BinVersioned, BinaryArrayAlgorithm,
-	BinarySequenceAlgorithm, FixedWidth, deserialize_vec_element, from_bytes,
-	from_bytes_par, from_bytes_prefix, to_bytes,
+	BinarySequenceAlgorithm, FixedWidth, deserialize_vec_element,
+	deserialize_vec_element_with, from_bytes, from_bytes_par, from_bytes_par_with,
+	from_bytes_prefix, from_bytes_prefix_with, from_bytes_with, to_bytes,
 };
 pub use bin_serialize_derive::{BinFormat, BinReflect, BinSerialize, BinVersioned};
 pub use error::{BinError, BinReflectError, BinResult};
-pub use format::{
-	MAX_ZERO_WIDTH_BYTES, MAX_ZERO_WIDTH_ELEMENTS, WireWidth,
-	check_zero_width_collection_len, max_zero_width_collection_len,
+pub use format::{MAX_ZERO_WIDTH_ELEMENTS, WireWidth};
+pub use reader::{
+	BinReader, DEFAULT_MAX_DEPTH, DEFAULT_MAX_MEMORY_BYTES, DecodeOptions,
+	DepthGuard, SafeCount,
 };
-pub use reader::{BinReader, DEFAULT_MAX_DEPTH, DepthGuard, SafeCount};
 
 #[doc(hidden)]
 pub mod __private {
@@ -108,9 +139,8 @@ pub mod __private {
 		append_reserved_vec,
 	};
 	pub use crate::format::{
-		ensure_collection_len, ensure_len_at, read_len, read_varint_u32,
-		serialized_len_prefix, serialized_varint_u64_len, write_len,
-		write_varint_u64,
+		ensure_len_at, read_len, read_varint_u32, serialized_len_prefix,
+		serialized_varint_u64_len, write_len, write_varint_u64,
 	};
 
 	pub mod par {

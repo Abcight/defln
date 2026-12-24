@@ -51,7 +51,7 @@ impl ReflectArms {
 		});
 		self.set.push(quote! {
 			#field_index => {
-				#access = #crate_path::from_bytes::<#ty>(data)?;
+				#access = #crate_path::from_bytes_with::<#ty>(data, options)?;
 				::std::result::Result::Ok(())
 			}
 		});
@@ -132,10 +132,11 @@ pub(crate) fn expand_bin_reflect(
 				}
 			}
 
-			fn set_field(
+			fn set_field_with(
 				&mut self,
 				index: usize,
 				data: &[u8],
+				options: #crate_path::DecodeOptions,
 			) -> ::std::result::Result<(), #crate_path::BinReflectError> {
 				match index {
 					#(#set_arms,)*
@@ -244,7 +245,7 @@ fn expand_enum_reflect(
 		});
 		arms.set.push(quote! {
 			#index => {
-				let mut __bin_reader = #crate_path::BinReader::new(data);
+				let mut __bin_reader = #crate_path::BinReader::with_options(data, options);
 				#(
 					let #bindings = <#field_types as #crate_path::BinSerialize>::deserialize(&mut __bin_reader)?;
 				)*
