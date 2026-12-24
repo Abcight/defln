@@ -32,7 +32,10 @@ fn parse_crate_path(input: syn::parse::ParseStream<'_>) -> syn::Result<syn::Path
 	}
 }
 
-fn parse_flag(meta: &syn::meta::ParseNestedMeta<'_>, expected: &str) -> syn::Result<()> {
+fn parse_flag(
+	meta: &syn::meta::ParseNestedMeta<'_>,
+	expected: &str,
+) -> syn::Result<()> {
 	if meta.input.peek(syn::Token![=]) || meta.input.peek(syn::token::Paren) {
 		return Err(meta.error(expected));
 	}

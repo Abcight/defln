@@ -307,10 +307,8 @@ fn expand_enum_columnar(
 	}
 
 	let all_tags_1byte = variant_tags.iter().all(|&t| t <= 63);
-	let tags_are_identity = variant_tags
-		.iter()
-		.enumerate()
-		.all(|(i, &t)| i as u32 == t);
+	let tags_are_identity =
+		variant_tags.iter().enumerate().all(|(i, &t)| i as u32 == t);
 
 	let item_to_vidx_and_tag_arms: Vec<_> = data
 		.variants

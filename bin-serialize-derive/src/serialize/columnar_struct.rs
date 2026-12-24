@@ -17,8 +17,9 @@ pub(super) fn fields_zero_width<'a>(
 	crate_path: &Path,
 	fields: impl Iterator<Item = &'a Type>,
 ) -> TokenStream {
-	let checks = fields
-		.map(|ty| quote! { <#ty as #crate_path::BinSerialize>::WIRE_WIDTH.is_zero() });
+	let checks = fields.map(
+		|ty| quote! { <#ty as #crate_path::BinSerialize>::WIRE_WIDTH.is_zero() },
+	);
 	quote! { true #(&& #checks)* }
 }
 
@@ -63,8 +64,10 @@ impl<'a> ColumnField<'a> {
 		type_param_names: &HashSet<String>,
 	) -> Self {
 		let ty = field.ty;
-		let seq_alg = quote! { <#ty as #crate_path::BinSerialize>::SequenceAlgorithm };
-		let col_ext = quote! { <#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>> };
+		let seq_alg =
+			quote! { <#ty as #crate_path::BinSerialize>::SequenceAlgorithm };
+		let col_ext =
+			quote! { <#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>> };
 		let direct_ty = quote! { #col_ext::Direct };
 		let direct_ext =
 			quote! { <#direct_ty as #crate_path::__private::DirectEncode<#ty>> };
@@ -376,10 +379,7 @@ fn emit_wire_order<'a>(
 	quote! { #(#fixed_pass)* #(#var_pass)* }
 }
 
-fn emit_direct_serialize(
-	crate_path: &Path,
-	cols: &[ColumnField<'_>],
-) -> TokenStream {
+fn emit_direct_serialize(crate_path: &Path, cols: &[ColumnField<'_>]) -> TokenStream {
 	let all_direct = cols.iter().map(ColumnField::direct_supported);
 	let needs_measure = cols.iter().map(ColumnField::direct_needs_measure);
 	let measure_decls = cols.iter().map(ColumnField::measure_decl);

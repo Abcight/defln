@@ -27,7 +27,8 @@ pub(crate) fn expand_fixed_struct(
 	let fixed_total = quote! {
 		0usize #(.checked_add(#fixed_sizes).expect("fixed binary size overflows usize"))*
 	};
-	let fixed_total_const = quote! { const { <Self as #crate_path::FixedWidth>::WIDTH } };
+	let fixed_total_const =
+		quote! { const { <Self as #crate_path::FixedWidth>::WIDTH } };
 
 	let serialize_fields = active.iter().map(|field| {
 		let access = field.access(quote! { self });
@@ -256,7 +257,8 @@ pub(crate) fn expand_reordered_struct(
 		parallel_struct_enabled,
 	);
 
-	let zero_width = fields_zero_width(crate_path, active.iter().map(|field| field.ty));
+	let zero_width =
+		fields_zero_width(crate_path, active.iter().map(|field| field.ty));
 	Ok(SerializeMethods {
 		sequence_algorithm: quote! { #crate_path::__private::ColumnarSequenceAlgorithm },
 		wire_width: quote! {

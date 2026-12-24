@@ -54,12 +54,16 @@
 //!   fields in contiguous columns for cache-friendly encoding/decoding and
 //!   direct `deserialize_column_<field>` projection.
 //!
-//! # Untrusted Input
+//! # Untrusted Input & Round-Trip Limits
 //!
-//! [`DecodeOptions::DEFAULT`] configures 128 levels of decoder recursion,
+//! Serialization is infallible and unbounded, whereas default decoding entry
+//! points enforce: 128 levels of decoder recursion,
 //! 256 MiB of cumulative decoded storage, and [`MAX_ZERO_WIDTH_ELEMENTS`]
-//! cumulative zero-wire-width elements. Parallel workers and nested readers
-//! share the same counters. Reusing a [`BinReader`] also reuses its budgets.
+//! cumulative zero-wire-width elements. Policy limits return
+//! [`BinError::MaxDepthExceeded`], [`BinError::MemoryLimitExceeded`], or
+//! [`BinError::ZeroWidthLimitExceeded`], distinct from corrupt wire data.
+//! Parallel workers and nested readers share the same counters, and reusing a
+//! [`BinReader`] reuses its budgets.
 //!
 //! ```
 //! use bin_serialize::{BinSerialize, BinError, DecodeOptions};
@@ -86,9 +90,12 @@
 //! Recursion depth tracks actual decoder recursion; structural `O(1)` skips of
 //! fixed-width regions do not recurse into elements.
 //!
+//! Values larger than [`DecodeOptions::DEFAULT`] round-trip through any
+//! `*_with` entry point with an explicit budget or [`DecodeOptions::Trusted`].
 //! [`DecodeOptions::Trusted`] lifts depth, memory, and zero-width limits while
 //! retaining full wire validation and checked arithmetic. Only use it when
-//! inputs are known to fit available heap and stack space.
+//! inputs are known to fit available heap and stack space (even a well-formed,
+//! deeply recursive value can overflow the call stack).
 
 #![forbid(unsafe_code)]
 

@@ -1,41 +1,36 @@
 # bin-serialize
 
-Compact, deterministic binary serialization for Rust with direct field accessors,
-and parallel deserialization.
+Compact binary serialization for Rust with direct field and column projection,
+opt-in parallel decoding, and built-in limits for untrusted input.
 
 > [!NOTE]
 > This crate is not yet published to crates.io. For now, consume it via a local
 > path or git dependency alongside [`bin-serialize-derive`](../bin-serialize-derive).
 
-## Features
+## Highlights
 
-- **Compact wire format (deterministic for ordered types)** — little-endian
-  primitives, canonical QUIC varint length prefixes (RFC 9000 §16), bit-packed
-  `[bool; N]` arrays, and columnar encoding for `Vec<String>`, `[String]`, and
-  derived struct/enum sequences. Note that `HashMap` / `HashSet` serialize in
-  their hasher's iteration order; use `BTreeMap` / `BTreeSet` when byte-for-byte
-  determinism is required.
-- **Direct field & column projection accessors** — generates
-  `Type::deserialize_<field>(&bytes)` and `Type::deserialize_column_<field>(&bytes)`
-  accessors that read fixed fields/columns directly without decoding unrelated
-  fields. These perform partial projection (validating only the requested
-  field/column and any preceding fields needed to locate it), not full-message
-  validation.
-- **Fixed-width fast paths** — `#[bin_serialize(fixed)]` implements
-  `FixedWidth` and enforces fixed-width fields at type-check time in declaration
-  order.
-- **Opt-in parallel decoding** — `#[bin_serialize(par)]` decodes struct fields
-  and large columnar batches in parallel via Rayon; `spawn_deserialize_range` /
-  `BinDeserializePromise::wait` are worker-aware and safe to call from inside a
-  Rayon pool.
+- **Compact, schema-driven wire format** — little-endian primitives, varint
+  lengths covering the full `u64`/`usize` range, bit-packed booleans, and
+  columnar storage for sequences of structs, enums, strings, and nested
+  containers. Deterministic for ordered types (use `BTreeMap`/`BTreeSet` instead
+  of `HashMap`/`HashSet` when byte-for-byte determinism matters).
+- **Direct field & column projection** — `#[derive(BinSerialize)]` generates
+  `deserialize_<field>` and `deserialize_column_<field>` accessors so you can
+  read one field or column without decoding the rest of a message.
+  `#[bin_serialize(fixed)]` structs keep fields in declaration order with
+  row-major sequences and scalar-only accessors. Projections validate only what
+  they read; use `from_bytes` when you need full-message validation.
+- **Opt-in parallel decoding** — annotate structs with `#[bin_serialize(par)]`
+  to decode fields and large columnar batches in parallel with Rayon, or decode
+  byte ranges asynchronously with `spawn_deserialize_range`.
 - **Reflection & schema migrations** — `#[derive(BinReflect)]` (or
-  `#[derive(BinFormat)]` for both) exposes field/variant inspection and
-  serialized field updates, and `#[derive(BinVersioned)]` chains `From`
-  migrations. Enum tags use canonical QUIC varints uniformly across single
-  values and `Vec<Enum>`, so appending new variants preserves wire compatibility
-  for both standalone enums and `Vec<VersionedEnum>`.
-- **100% safe Rust** — `#![forbid(unsafe_code)]` across both crates, with
-  infallible serialization and configurable decode limits.
+  `#[derive(BinFormat)]` for both) provides field/variant inspection and
+  in-place serialized field updates, while `#[derive(BinVersioned)]` chains
+  `From` migrations across enum versions without breaking wire compatibility
+  when appending variants.
+- **Safe by default** — `#![forbid(unsafe_code)]` across both crates,
+  infallible serialization, and default recursion, memory, and zero-width
+  limits on decode (`DecodeOptions`).
 
 ## Quick Start
 
@@ -58,8 +53,7 @@ let packet = Packet {
 let bytes = packet.to_bytes();
 assert_eq!(from_bytes::<Packet>(&bytes), Ok(packet));
 
-// Fixed-width fields are placed upfront, so generated accessors read them
-// directly without decoding variable-width fields like `label`.
+// Read a fixed field directly without decoding `label`.
 assert_eq!(Packet::deserialize_flags(&bytes), Ok([true, false, true, false]));
 
 // Decode a single value from the start of a concatenated stream.
@@ -69,18 +63,16 @@ let (_, used) = from_bytes_prefix::<Packet>(&stream).unwrap();
 assert_eq!(from_bytes::<u32>(&stream[used..]), Ok(99));
 ```
 
-For full wire-format details and trait docs, build the crate documentation with
-`cargo doc --no-deps --open`.
 
 ## Derive Attributes
 
 | Attribute | Target | Effect |
 | --- | --- | --- |
-| `#[bin_serialize(fixed)]` | Struct | Require fixed-width fields, preserve declaration order |
+| `#[bin_serialize(fixed)]` | Struct | Require fixed-width fields in declaration order (scalar accessors only) |
 | `#[bin_serialize(par)]` | Struct | Decode active fields and large columns in parallel |
 | `#[bin_serialize(skip)]` | Struct field | Omit from wire format; restore via `Default::default()` |
-| `#[bin_serialize(no_accessor)]` | Struct field | Suppress generated `deserialize_*` accessors for this field |
-| `#[bin_serialize(accessor = "name")]` | Struct field | Rename generated `deserialize_<name>` / `deserialize_column_<name>` |
+| `#[bin_serialize(no_accessor)]` | Struct field | Suppress generated accessors for this field |
+| `#[bin_serialize(accessor = "name")]` | Struct field | Rename generated accessors |
 | `#[bin_serialize(debug_print)]` | Struct / Enum | Print per-field deserialization timing diagnostics |
 | `#[bin_reflect(skip)]` | Struct field | Omit from `BinReflect` metadata and field access |
 | `#[bin_versioned(latest = T)]` | Enum | Chain sequential `From` upgrades from older variants into `T` |
@@ -89,11 +81,9 @@ For full wire-format details and trait docs, build the crate documentation with
 
 ## Cargo Features
 
-- `parallel` *(enabled by default)* — enables Rayon-backed parallel field
-  decoding (`#[bin_serialize(par)]`) and `spawn_deserialize_range`. Disabling
-  default features removes the `rayon` dependency and runs `deserialize_par`
-  sequentially.
-- `simd-utf8` — enables SIMD-accelerated UTF-8 validation via `simdutf8`.
+- `parallel` *(enabled by default)* — Rayon-backed parallel decoding and async
+  range decoding. Disable default features to drop the `rayon` dependency.
+- `simd-utf8` — SIMD-accelerated UTF-8 validation via `simdutf8`.
 
 ## Development
 

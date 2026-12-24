@@ -124,10 +124,8 @@ pub(super) fn expand_field_accessors_impl(
 			};
 		let method =
 			format_ident!("deserialize_{accessor_suffix}", span = accessor_span);
-		let method_with = format_ident!(
-			"deserialize_{accessor_suffix}_with",
-			span = accessor_span
-		);
+		let method_with =
+			format_ident!("deserialize_{accessor_suffix}_with", span = accessor_span);
 		let mut check_collision = |method_name: String,
 		                           span: proc_macro2::Span|
 		 -> syn::Result<()> {

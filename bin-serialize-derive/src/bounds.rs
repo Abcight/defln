@@ -254,16 +254,64 @@ fn is_known_std_type_name(name: &str) -> bool {
 	matches!(
 		name,
 		"bool"
-			| "char" | "str" | "u8" | "u16" | "u32" | "u64" | "u128" | "usize"
-			| "i8" | "i16" | "i32" | "i64" | "i128" | "isize" | "f32" | "f64"
-			| "Option" | "Result" | "Box" | "Rc" | "Arc" | "Weak" | "Cow" | "Pin"
-			| "Cell" | "RefCell" | "UnsafeCell" | "OnceCell" | "OnceLock"
-			| "Mutex" | "RwLock" | "ManuallyDrop" | "Wrapping" | "Saturating"
-			| "Reverse" | "ControlFlow" | "Poll" | "PhantomData" | "String"
-			| "Vec" | "VecDeque" | "LinkedList" | "BinaryHeap" | "BTreeMap"
-			| "BTreeSet" | "HashMap" | "HashSet" | "Range" | "RangeFrom"
-			| "RangeTo" | "RangeInclusive" | "RangeToInclusive" | "Duration"
-			| "IpAddr" | "Ipv4Addr" | "Ipv6Addr" | "SocketAddr" | "SocketAddrV4"
+			| "char"
+			| "str"
+			| "u8"
+			| "u16"
+			| "u32"
+			| "u64"
+			| "u128"
+			| "usize"
+			| "i8"
+			| "i16"
+			| "i32"
+			| "i64"
+			| "i128"
+			| "isize"
+			| "f32"
+			| "f64"
+			| "Option"
+			| "Result"
+			| "Box"
+			| "Rc"
+			| "Arc"
+			| "Weak"
+			| "Cow"
+			| "Pin"
+			| "Cell"
+			| "RefCell"
+			| "UnsafeCell"
+			| "OnceCell"
+			| "OnceLock"
+			| "Mutex"
+			| "RwLock"
+			| "ManuallyDrop"
+			| "Wrapping"
+			| "Saturating"
+			| "Reverse"
+			| "ControlFlow"
+			| "Poll"
+			| "PhantomData"
+			| "String"
+			| "Vec"
+			| "VecDeque"
+			| "LinkedList"
+			| "BinaryHeap"
+			| "BTreeMap"
+			| "BTreeSet"
+			| "HashMap"
+			| "HashSet"
+			| "Range"
+			| "RangeFrom"
+			| "RangeTo"
+			| "RangeInclusive"
+			| "RangeToInclusive"
+			| "Duration"
+			| "IpAddr"
+			| "Ipv4Addr"
+			| "Ipv6Addr"
+			| "SocketAddr"
+			| "SocketAddrV4"
 			| "SocketAddrV6"
 	)
 }
@@ -290,8 +338,16 @@ fn is_unconditional_std_default(ty: &Type) -> bool {
 	if matches!(
 		name.as_str(),
 		"Option"
-			| "Vec" | "VecDeque" | "LinkedList" | "BinaryHeap" | "BTreeMap"
-			| "BTreeSet" | "PhantomData" | "Weak" | "OnceCell" | "OnceLock"
+			| "Vec"
+			| "VecDeque"
+			| "LinkedList"
+			| "BinaryHeap"
+			| "BTreeMap"
+			| "BTreeSet"
+			| "PhantomData"
+			| "Weak"
+			| "OnceCell"
+			| "OnceLock"
 	) {
 		return true;
 	}
@@ -386,11 +442,9 @@ fn collect_skipped_default_targets(
 				}
 				if type_path.qself.is_some()
 					|| (type_path.path.leading_colon.is_none()
-						&& type_path
-							.path
-							.segments
-							.first()
-							.is_some_and(|first| params.contains(&first.ident.to_string())))
+						&& type_path.path.segments.first().is_some_and(|first| {
+							params.contains(&first.ident.to_string())
+						}))
 					|| vis_covers
 					|| type_uses_only_std_or_param_paths(ty, params)
 				{
