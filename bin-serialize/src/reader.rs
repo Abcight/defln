@@ -111,9 +111,86 @@ impl DecodeOptions {
 	}
 }
 
-struct Counters {
-	memory: AtomicUsize,
-	zero_width: AtomicUsize,
+/// A monotonically decreasing resource quota where `usize::MAX` means unlimited.
+struct LimitCounter(AtomicUsize);
+
+impl LimitCounter {
+	#[inline(always)]
+	fn new(limit: usize) -> Self {
+		Self(AtomicUsize::new(limit))
+	}
+
+	#[inline(always)]
+	fn is_unlimited(&self) -> bool {
+		self.0.load(Ordering::Relaxed) == usize::MAX
+	}
+
+	#[inline(always)]
+	fn snapshot(&self) -> Self {
+		Self(AtomicUsize::new(self.0.load(Ordering::Relaxed)))
+	}
+
+	#[inline]
+	fn charge(&self, amount: usize, error: BinError) -> BinResult<()> {
+		if amount == 0 || self.is_unlimited() {
+			return Ok(());
+		}
+		self.0
+			.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+				n.checked_sub(amount)
+			})
+			.map(|_| ())
+			.map_err(|_| error)
+	}
+
+	#[inline]
+	fn charge_mut(&mut self, amount: usize, error: BinError) -> BinResult<()> {
+		let remaining = self.0.get_mut();
+		if *remaining != usize::MAX {
+			*remaining = remaining.checked_sub(amount).ok_or(error)?;
+		}
+		Ok(())
+	}
+}
+
+#[derive(Clone, Copy)]
+enum Quota {
+	Memory = 0,
+	ZeroWidth = 1,
+}
+
+impl Quota {
+	#[inline(always)]
+	const fn error(self) -> BinError {
+		match self {
+			Self::Memory => BinError::MemoryLimitExceeded,
+			Self::ZeroWidth => BinError::ZeroWidthLimitExceeded,
+		}
+	}
+}
+
+struct Counters([LimitCounter; 2]);
+
+impl Counters {
+	#[inline(always)]
+	fn new(memory: usize, zero_width: usize) -> Self {
+		Self([LimitCounter::new(memory), LimitCounter::new(zero_width)])
+	}
+
+	#[inline(always)]
+	fn get(&self, quota: Quota) -> &LimitCounter {
+		&self.0[quota as usize]
+	}
+
+	#[inline(always)]
+	fn get_mut(&mut self, quota: Quota) -> &mut LimitCounter {
+		&mut self.0[quota as usize]
+	}
+
+	#[inline(always)]
+	fn snapshot(&self) -> Self {
+		Self([self.0[0].snapshot(), self.0[1].snapshot()])
+	}
 }
 
 // Children borrow the root counters for the duration of a scoped decode.
@@ -131,6 +208,23 @@ impl Budget<'_> {
 			Self::Local(c) => Some(c),
 			Self::Shared(c) => Some(c),
 			Self::Unlimited => None,
+		}
+	}
+
+	#[inline(always)]
+	fn charge(&self, quota: Quota, amount: usize) -> BinResult<()> {
+		match self.counters() {
+			Some(c) => c.get(quota).charge(amount, quota.error()),
+			None => Ok(()),
+		}
+	}
+
+	#[inline(always)]
+	fn charge_mut(&mut self, quota: Quota, amount: usize) -> BinResult<()> {
+		match self {
+			Self::Local(c) => c.get_mut(quota).charge_mut(amount, quota.error()),
+			Self::Shared(c) => c.get(quota).charge(amount, quota.error()),
+			Self::Unlimited => Ok(()),
 		}
 	}
 }
@@ -232,23 +326,6 @@ fn array_bytes<T>(count: usize) -> BinResult<usize> {
 		.ok_or(BinError::MemoryLimitExceeded)
 }
 
-#[inline]
-fn charge_atomic(
-	counter: &AtomicUsize,
-	amount: usize,
-	error: BinError,
-) -> BinResult<()> {
-	if amount == 0 {
-		return Ok(());
-	}
-	counter
-		.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-			n.checked_sub(amount)
-		})
-		.map(|_| ())
-		.map_err(|_| error)
-}
-
 impl<'a> BinReader<'a> {
 	/// Creates a new reader over `bytes` with [`DecodeOptions::DEFAULT`].
 	#[inline(always)]
@@ -272,10 +349,7 @@ impl<'a> BinReader<'a> {
 		let budget = if memory == usize::MAX && zero_width == usize::MAX {
 			Budget::Unlimited
 		} else {
-			Budget::Local(Counters {
-				memory: AtomicUsize::new(memory),
-				zero_width: AtomicUsize::new(zero_width),
-			})
+			Budget::Local(Counters::new(memory, zero_width))
 		};
 		Self {
 			rest: bytes,
@@ -284,37 +358,29 @@ impl<'a> BinReader<'a> {
 		}
 	}
 
+	#[inline(always)]
+	fn is_memory_unlimited(&self) -> bool {
+		self.budget
+			.counters()
+			.is_none_or(|c| c.get(Quota::Memory).is_unlimited())
+	}
+
 	// An exclusive borrow of the root rules out live children.
 	#[inline]
 	pub(crate) fn charge_memory_mut(&mut self, bytes: usize) -> BinResult<()> {
-		match &mut self.budget {
-			Budget::Local(c) => {
-				let remaining = c.memory.get_mut();
-				*remaining = remaining
-					.checked_sub(bytes)
-					.ok_or(BinError::MemoryLimitExceeded)?;
-				Ok(())
-			}
-			Budget::Shared(c) => {
-				charge_atomic(&c.memory, bytes, BinError::MemoryLimitExceeded)
-			}
-			Budget::Unlimited => Ok(()),
-		}
+		self.budget.charge_mut(Quota::Memory, bytes)
 	}
 
 	/// Charge storage before allocating it in a custom deserializer.
 	#[inline]
 	pub fn charge_memory(&self, bytes: usize) -> BinResult<()> {
-		let Some(c) = self.budget.counters() else {
-			return Ok(());
-		};
-		charge_atomic(&c.memory, bytes, BinError::MemoryLimitExceeded)
+		self.budget.charge(Quota::Memory, bytes)
 	}
 
 	#[doc(hidden)]
 	#[inline]
 	pub fn charge_array<T>(&self, count: usize) -> BinResult<()> {
-		if matches!(self.budget, Budget::Unlimited) {
+		if self.is_memory_unlimited() {
 			return size_of::<T>()
 				.checked_mul(count)
 				.map(|_| ())
@@ -355,7 +421,7 @@ impl<'a> BinReader<'a> {
 	// Avoid an atomic update when we hold the root exclusively.
 	#[inline(always)]
 	pub(crate) fn alloc_vec_mut<T>(&mut self, count: usize) -> BinResult<Vec<T>> {
-		if !matches!(self.budget, Budget::Unlimited) {
+		if !self.is_memory_unlimited() {
 			self.charge_memory_mut(array_bytes::<T>(count)?)?;
 		}
 		Self::reserve_vec(count)
@@ -389,31 +455,13 @@ impl<'a> BinReader<'a> {
 	#[doc(hidden)]
 	#[inline]
 	pub fn charge_zero_width(&self, len: usize) -> BinResult<()> {
-		let Some(c) = self.budget.counters() else {
-			return Ok(());
-		};
-		if c.zero_width.load(Ordering::Relaxed) == usize::MAX {
-			return Ok(());
-		}
-		charge_atomic(&c.zero_width, len, BinError::ZeroWidthLimitExceeded)
+		self.budget.charge(Quota::ZeroWidth, len)
 	}
 
 	#[doc(hidden)]
 	#[inline]
 	pub fn charge_zero_width_mut(&mut self, len: usize) -> BinResult<()> {
-		match &mut self.budget {
-			Budget::Local(c) => {
-				let remaining = c.zero_width.get_mut();
-				if *remaining != usize::MAX {
-					*remaining = remaining
-						.checked_sub(len)
-						.ok_or(BinError::ZeroWidthLimitExceeded)?;
-				}
-				Ok(())
-			}
-			Budget::Shared(_) => self.charge_zero_width(len),
-			Budget::Unlimited => Ok(()),
-		}
+		self.budget.charge_mut(Quota::ZeroWidth, len)
 	}
 
 	/// Borrow the same storage and work budgets and inherit the current depth.
@@ -436,13 +484,10 @@ impl<'a> BinReader<'a> {
 	#[doc(hidden)]
 	#[inline(always)]
 	pub fn scan_child<'b>(&'b self, rest: &'b [u8]) -> BinReader<'b> {
-		let budget = match self.budget.counters() {
-			Some(c) => Budget::Local(Counters {
-				memory: AtomicUsize::new(c.memory.load(Ordering::Relaxed)),
-				zero_width: AtomicUsize::new(c.zero_width.load(Ordering::Relaxed)),
-			}),
-			None => Budget::Unlimited,
-		};
+		let budget = self
+			.budget
+			.counters()
+			.map_or(Budget::Unlimited, |c| Budget::Local(c.snapshot()));
 		BinReader {
 			rest,
 			remaining_depth: self.remaining_depth,
@@ -450,8 +495,9 @@ impl<'a> BinReader<'a> {
 		}
 	}
 
+	#[doc(hidden)]
 	#[inline(always)]
-	pub(crate) fn decode_region<T>(
+	pub fn decode_region<T>(
 		&self,
 		region: &[u8],
 		remaining_depth: u32,

@@ -24,8 +24,8 @@ use crate::algorithms::{
 use crate::api::{
 	BinSerialize, BinaryArrayAlgorithm, BinarySequenceAlgorithm, ColumnCursor,
 	ColumnarSequence, FixedWidth, ParColumnCursor, SequenceColumnExt,
-	check_region_len, deserialize_column_scanning, skip_collection,
-	skip_value_checked,
+	check_region_len, decode_fixed_or_var, deserialize_column_scanning,
+	skip_collection, skip_value_checked,
 };
 use crate::direct::{DirectEncode, Finish, append_reserved_vec};
 use crate::error::{BinError, BinResult};
@@ -69,6 +69,7 @@ macro_rules! impl_zero_width {
 					bytes: &[u8],
 					_budget: &BinReader<'_>,
 					_remaining_depth: u32,
+					_par: bool,
 				) -> BinResult<Self> {
 					Self::decode_region(bytes)
 				}
@@ -125,6 +126,7 @@ macro_rules! impl_fixed_number {
 					bytes: &[u8],
 					_budget: &BinReader<'_>,
 					_remaining_depth: u32,
+					_par: bool,
 				) -> BinResult<Self> {
 					Self::decode_region(bytes)
 				}
@@ -199,6 +201,7 @@ macro_rules! impl_fixed_via {
 					bytes: &[u8],
 					_budget: &BinReader<'_>,
 					_remaining_depth: u32,
+					_par: bool,
 				) -> BinResult<Self> {
 					Self::decode_region(bytes)
 				}
@@ -294,8 +297,8 @@ impl BinSerialize for str {
 			return Ok(String::new());
 		}
 		let bytes = reader.read_exact(len)?;
-		let text = validate_utf8(bytes)?;
 		reader.charge_memory_mut(len)?;
+		let text = validate_utf8(bytes)?;
 		BinReader::copy_str(text)
 	}
 }
@@ -477,11 +480,13 @@ impl<T: FixedWidth, const N: usize> FixedWidth for [T; N] {
 		bytes: &[u8],
 		budget: &BinReader<'_>,
 		remaining_depth: u32,
+		par: bool,
 	) -> BinResult<Self::DeserTarget> {
 		<T::ArrayAlgorithm<N> as BinaryArrayAlgorithm<T, N>>::decode_region_in(
 			bytes,
 			budget,
 			remaining_depth,
+			par,
 		)
 	}
 
@@ -719,11 +724,11 @@ macro_rules! impl_smart_pointer {
 			fn deserialize(reader: &mut BinReader<'_>) -> BinResult<Self> {
 				let len = read_len(reader)?;
 				let bytes = reader.read_exact(len)?;
-				let text = validate_utf8(bytes)?;
 				reader.charge_memory_mut(
 					len.checked_add($overhead)
 						.ok_or(BinError::MemoryLimitExceeded)?,
 				)?;
+				let text = validate_utf8(bytes)?;
 				Ok($ptr::from(text))
 			}
 		}
@@ -1061,7 +1066,7 @@ macro_rules! impl_double_bound_range {
 				type DeserTarget = $ty<T::DeserTarget>;
 				type ArrayAlgorithm<const N: usize> = StandardArrayAlgorithm;
 				type SequenceAlgorithm = ScanningSequenceAlgorithm;
-				const WIRE_WIDTH: WireWidth = zero_width_of::<T>();
+				const WIRE_WIDTH: WireWidth = T::WIRE_WIDTH.checked_add(T::WIRE_WIDTH);
 
 				#[inline]
 				fn serialize(&self, buffer: &mut Vec<u8>) {
@@ -1072,27 +1077,62 @@ macro_rules! impl_double_bound_range {
 
 				#[inline]
 				fn serialized_len(&self) -> usize {
+					if let Some(width) = Self::WIRE_WIDTH.as_fixed() {
+						return width;
+					}
 					let $s = self;
 					($start).serialized_len() + ($end).serialized_len()
 				}
 
 				#[inline]
 				fn skip(reader: &mut BinReader<'_>) -> BinResult<()> {
-					skip_value_checked::<T>(reader)?;
-					skip_value_checked::<T>(reader)
+					if let Some(width) = Self::WIRE_WIDTH.as_fixed() {
+						return reader.skip(width);
+					}
+					T::skip(reader)?;
+					T::skip(reader)
 				}
 
 				#[inline]
 				fn deserialize(reader: &mut BinReader<'_>) -> BinResult<Self::DeserTarget> {
-					let $a = T::deserialize(reader)?;
-					let $b = T::deserialize(reader)?;
-					Ok($ctor)
+					decode_fixed_or_var::<Self>(reader, |r| {
+						let ($a, $b) = (T::deserialize(r)?, T::deserialize(r)?);
+						Ok($ctor)
+					})
 				}
 
 				#[inline]
 				fn deserialize_par(reader: &mut BinReader<'_>) -> BinResult<Self::DeserTarget> {
-					let $a = T::deserialize_par(reader)?;
-					let $b = T::deserialize_par(reader)?;
+					decode_fixed_or_var::<Self>(reader, |r| {
+						let ($a, $b) = (T::deserialize_par(r)?, T::deserialize_par(r)?);
+						Ok($ctor)
+					})
+				}
+			}
+
+			impl<T: FixedWidth> FixedWidth for $ty<T> {
+				const WIDTH: usize = T::WIDTH
+					.checked_mul(2)
+					.expect("fixed range byte width overflows usize");
+
+				#[inline]
+				fn encode_region(&self, destination: &mut [u8]) -> BinResult<()> {
+					check_region_len(destination.len(), Self::WIDTH)?;
+					let $s = self;
+					($start).encode_region(&mut destination[..T::WIDTH])?;
+					($end).encode_region(&mut destination[T::WIDTH..])
+				}
+
+				#[inline]
+				fn decode_region_in(
+					bytes: &[u8],
+					budget: &BinReader<'_>,
+					remaining_depth: u32,
+					par: bool,
+				) -> BinResult<Self::DeserTarget> {
+					check_region_len(bytes.len(), Self::WIDTH)?;
+					let $a = T::decode_region_in(&bytes[..T::WIDTH], budget, remaining_depth, par)?;
+					let $b = T::decode_region_in(&bytes[T::WIDTH..], budget, remaining_depth, par)?;
 					Ok($ctor)
 				}
 			}
@@ -1112,7 +1152,7 @@ macro_rules! impl_single_bound_range {
 				type DeserTarget = $ty<T::DeserTarget>;
 				type ArrayAlgorithm<const N: usize> = StandardArrayAlgorithm;
 				type SequenceAlgorithm = ScanningSequenceAlgorithm;
-				const WIRE_WIDTH: WireWidth = zero_width_of::<T>();
+				const WIRE_WIDTH: WireWidth = T::WIRE_WIDTH;
 
 				#[inline]
 				fn serialize(&self, buffer: &mut Vec<u8>) {
@@ -1137,6 +1177,27 @@ macro_rules! impl_single_bound_range {
 				#[inline]
 				fn deserialize_par(reader: &mut BinReader<'_>) -> BinResult<Self::DeserTarget> {
 					Ok($ty { $field: T::deserialize_par(reader)? })
+				}
+			}
+
+			impl<T: FixedWidth> FixedWidth for $ty<T> {
+				const WIDTH: usize = T::WIDTH;
+
+				#[inline]
+				fn encode_region(&self, destination: &mut [u8]) -> BinResult<()> {
+					self.$field.encode_region(destination)
+				}
+
+				#[inline]
+				fn decode_region_in(
+					bytes: &[u8],
+					budget: &BinReader<'_>,
+					remaining_depth: u32,
+					par: bool,
+				) -> BinResult<Self::DeserTarget> {
+					Ok($ty {
+						$field: T::decode_region_in(bytes, budget, remaining_depth, par)?,
+					})
 				}
 			}
 		)*
@@ -1171,9 +1232,7 @@ macro_rules! impl_fixed_composite {
 
 			#[inline]
 			fn deserialize(reader: &mut BinReader<'_>) -> BinResult<Self> {
-				$(let $f = <$fty as BinSerialize>::deserialize(reader)?;)+
-				let ($($arg,)+) = ($($f,)+);
-				$build
+				Self::decode_region(reader.read_exact($width)?)
 			}
 		}
 
@@ -1195,6 +1254,7 @@ macro_rules! impl_fixed_composite {
 				bytes: &[u8],
 				_budget: &BinReader<'_>,
 				_remaining_depth: u32,
+				_par: bool,
 			) -> BinResult<Self> {
 				Self::decode_region(bytes)
 			}
@@ -1327,15 +1387,14 @@ macro_rules! impl_tuple {
 			type DeserTarget = ($($name::DeserTarget,)+);
 			type ArrayAlgorithm<const N: usize> = StandardArrayAlgorithm;
 			type SequenceAlgorithm = ColumnarSequenceAlgorithm;
-			const WIRE_WIDTH: WireWidth = if true $(&& $name::WIRE_WIDTH.is_zero())+ {
-				WireWidth::Zero
-			} else {
-				WireWidth::Variable
-			};
+			const WIRE_WIDTH: WireWidth = WireWidth::Zero $(.checked_add($name::WIRE_WIDTH))+;
 
 			#[inline]
 			#[allow(non_snake_case)]
 			fn serialize(&self, buffer: &mut Vec<u8>) {
+				if let Some(width) = Self::WIRE_WIDTH.as_fixed() {
+					buffer.reserve(width);
+				}
 				let ($($name,)+) = self;
 				$($name.serialize(buffer);)+
 			}
@@ -1343,24 +1402,66 @@ macro_rules! impl_tuple {
 			#[inline]
 			#[allow(non_snake_case)]
 			fn serialized_len(&self) -> usize {
+				if let Some(width) = Self::WIRE_WIDTH.as_fixed() {
+					return width;
+				}
 				let ($($name,)+) = self;
 				0usize $(+ $name.serialized_len())+
 			}
 
 			#[inline]
 			fn skip(reader: &mut BinReader<'_>) -> BinResult<()> {
-				$(skip_value_checked::<$name>(reader)?;)+
+				if let Some(width) = Self::WIRE_WIDTH.as_fixed() {
+					return reader.skip(width);
+				}
+				$($name::skip(reader)?;)+
 				Ok(())
 			}
 
 			#[inline]
 			fn deserialize(reader: &mut BinReader<'_>) -> BinResult<Self::DeserTarget> {
-				Ok(($($name::deserialize(reader)?,)+))
+				decode_fixed_or_var::<Self>(reader, |r| Ok(($($name::deserialize(r)?,)+)))
 			}
 
 			#[inline]
 			fn deserialize_par(reader: &mut BinReader<'_>) -> BinResult<Self::DeserTarget> {
-				Ok(($($name::deserialize_par(reader)?,)+))
+				decode_fixed_or_var::<Self>(reader, |r| Ok(($($name::deserialize_par(r)?,)+)))
+			}
+		}
+
+		impl<$($name: FixedWidth),+> FixedWidth for ($($name,)+) {
+			const WIDTH: usize = 0usize
+				$(.checked_add($name::WIDTH).expect("fixed tuple byte width overflows usize"))+;
+
+			#[inline]
+			#[allow(unused_assignments)]
+			fn encode_region(&self, destination: &mut [u8]) -> BinResult<()> {
+				check_region_len(destination.len(), Self::WIDTH)?;
+				let mut offset = 0usize;
+				$(
+					let end = offset + $name::WIDTH;
+					self.$idx.encode_region(&mut destination[offset..end])?;
+					offset = end;
+				)+
+				Ok(())
+			}
+
+			#[inline]
+			#[allow(unused_assignments)]
+			fn decode_region_in(
+				bytes: &[u8],
+				budget: &BinReader<'_>,
+				remaining_depth: u32,
+				par: bool,
+			) -> BinResult<Self::DeserTarget> {
+				check_region_len(bytes.len(), Self::WIDTH)?;
+				let mut offset = 0usize;
+				Ok(($({
+					let end = offset + $name::WIDTH;
+					let val = $name::decode_region_in(&bytes[offset..end], budget, remaining_depth, par)?;
+					offset = end;
+					val
+				},)+))
 			}
 		}
 

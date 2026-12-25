@@ -114,7 +114,7 @@ pub(crate) fn reject_enum_field_attrs(
 
 pub(crate) struct SerializeFieldOptions {
 	pub(crate) skip: bool,
-	pub(crate) no_accessor: bool,
+	pub(crate) no_accessor: Option<proc_macro2::Span>,
 	pub(crate) accessor: Option<syn::Ident>,
 }
 
@@ -142,7 +142,7 @@ pub(crate) fn serialize_field_options(
 ) -> syn::Result<SerializeFieldOptions> {
 	let mut options = SerializeFieldOptions {
 		skip: false,
-		no_accessor: false,
+		no_accessor: None,
 		accessor: None,
 	};
 	parse_attr_lists(
@@ -156,7 +156,11 @@ pub(crate) fn serialize_field_options(
 				Ok(())
 			} else if meta.path.is_ident("no_accessor") {
 				parse_flag(meta, "expected #[bin_serialize(no_accessor)]")?;
-				options.no_accessor = true;
+				options.no_accessor = Some(
+					meta.path
+						.get_ident()
+						.map_or_else(proc_macro2::Span::call_site, syn::Ident::span),
+				);
 				Ok(())
 			} else if meta.path.is_ident("accessor") {
 				let lit: syn::LitStr = meta.value()?.parse()?;
@@ -179,13 +183,32 @@ pub(crate) fn serialize_field_options(
 			}
 		},
 	)?;
-	if options.no_accessor
+	if options.no_accessor.is_some()
 		&& let Some(ref ident) = options.accessor
 	{
 		return Err(syn::Error::new(
 			ident.span(),
 			"#[bin_serialize(no_accessor)] and #[bin_serialize(accessor = \"...\")] cannot both be specified",
 		));
+	}
+	if let Some(span) = options
+		.accessor
+		.as_ref()
+		.map(syn::Ident::span)
+		.or(options.no_accessor)
+	{
+		if field.ident.is_none() {
+			return Err(syn::Error::new(
+				span,
+				"#[bin_serialize(accessor = \"...\")] and #[bin_serialize(no_accessor)] are only supported on named struct fields",
+			));
+		}
+		if options.skip {
+			return Err(syn::Error::new(
+				span,
+				"#[bin_serialize(accessor = \"...\")] and #[bin_serialize(no_accessor)] cannot be combined with #[bin_serialize(skip)]",
+			));
+		}
 	}
 	Ok(options)
 }

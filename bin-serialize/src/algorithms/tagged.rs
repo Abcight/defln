@@ -5,7 +5,7 @@ use std::ops::Range;
 
 use crate::api::{
 	BinSerialize, BinarySequenceAlgorithm, ColumnCursor, ParColumnCursor,
-	SequenceColumnExt, UnitEnumColumn, VecDequeCursor, collect_cursor, sealed,
+	SequenceColumnExt, UnitEnumColumn, collect_cursor, sealed,
 	split_par_cursor_range,
 };
 use crate::direct::{
@@ -20,9 +20,13 @@ use crate::format::{
 use crate::reader::BinReader;
 
 use super::fixed::{
-	BitmapCursor, count_bitmap_ones, read_bit_at, write_bitmask_iter,
+	BitmapCursor, count_bitmap_ones, read_bit_at, validate_bitmap_padding,
+	write_bitmask_iter,
 };
-use super::{ScanningSequenceAlgorithm, open_inner_range, split_optional_cursor};
+use super::{
+	ScanningSequenceAlgorithm, open_inner_range, par_deque, split_optional_cursor,
+	stream_column_par,
+};
 
 // A clear bit selects None or Ok, a set bit selects Some or Err.
 // Only Result has a payload for clear bits, so Option uses () for that column.
@@ -30,8 +34,10 @@ use super::{ScanningSequenceAlgorithm, open_inner_range, split_optional_cursor};
 fn read_tags<'a, Clear: BinSerialize, Set: BinSerialize>(
 	reader: &mut BinReader<'a>,
 	count: usize,
+	type_name: &'static str,
 ) -> BinResult<(&'a [u8], usize, usize)> {
 	let bitmap = reader.read_exact(count.div_ceil(8))?;
+	validate_bitmap_padding(bitmap, count, type_name)?;
 	let set = count_bitmap_ones(bitmap, count);
 	let clear = count - set;
 	let needed = Clear::SequenceAlgorithm::min_column_bytes(clear)
@@ -283,7 +289,8 @@ fn open_option_cursor<'a, T: BinSerialize, C>(
 	count: usize,
 	open_inner: impl FnOnce(&mut BinReader<'a>, usize) -> BinResult<C>,
 ) -> BinResult<OptionCursor<'a, C>> {
-	let (bitmap, _, some_count) = read_tags::<(), T>(reader, count)?;
+	let (bitmap, _, some_count) =
+		read_tags::<(), T>(reader, count, std::any::type_name::<Option<T>>())?;
 	let inner = if some_count > 0 {
 		let mut inner_reader = reader.enter_nested()?;
 		Some(open_inner(&mut inner_reader, some_count)?)
@@ -307,6 +314,8 @@ impl<T: BinSerialize> SequenceColumnExt<Option<T>> for ColumnarOptionAlgorithm {
 	>;
 	type Direct = OptionDirect<T>;
 	type ArraySequenceAlgorithm<const N: usize> = ScanningSequenceAlgorithm;
+	const HAS_PARALLEL_COLUMN_DECODE: bool =
+		<T::SequenceAlgorithm as SequenceColumnExt<T>>::HAS_PARALLEL_COLUMN_DECODE;
 
 	#[inline]
 	fn open_cursor<'a>(
@@ -333,7 +342,8 @@ impl<T: BinSerialize> SequenceColumnExt<Option<T>> for ColumnarOptionAlgorithm {
 		count: usize,
 		range: Range<usize>,
 	) -> BinResult<Self::Cursor<'a>> {
-		let (bitmap, _, total) = read_tags::<(), T>(reader, count)?;
+		let (bitmap, _, total) =
+			read_tags::<(), T>(reader, count, std::any::type_name::<Option<T>>())?;
 		let selected = if range.len() == 1 && !read_bit_at(bitmap, range.start) {
 			0..0
 		} else {
@@ -357,11 +367,13 @@ impl<T: BinSerialize> SequenceColumnExt<Option<T>> for ColumnarOptionAlgorithm {
 		reader: &mut BinReader<'_>,
 		count: usize,
 	) -> BinResult<Vec<Option<T::DeserTarget>>> {
-		open_option_cursor::<T, _>(reader, count, |r, n| {
-			T::SequenceAlgorithm::deserialize_column_par(r, n)
-				.map(|v| VecDequeCursor(v.into()))
-		})?
-		.take_items(count, reader)
+		if const { !T::SequenceAlgorithm::HAS_PARALLEL_COLUMN_DECODE }
+			|| !crate::api::can_parallelize_bytes(reader.remaining())
+		{
+			return stream_column_par::<Option<T>, Self>(reader, count);
+		}
+		open_option_cursor::<T, _>(reader, count, par_deque::<T>)?
+			.take_items(count, reader)
 	}
 
 	fn serialize_column<'a, I>(values: I, count: usize, buffer: &mut Vec<u8>)
@@ -411,7 +423,8 @@ impl<T: BinSerialize> SequenceColumnExt<Option<T>> for ColumnarOptionAlgorithm {
 	}
 
 	fn skip_column(reader: &mut BinReader<'_>, count: usize) -> BinResult<()> {
-		let (_, _, some_count) = read_tags::<(), T>(reader, count)?;
+		let (_, _, some_count) =
+			read_tags::<(), T>(reader, count, std::any::type_name::<Option<T>>())?;
 		if some_count > 0 {
 			let mut inner_reader = reader.enter_nested()?;
 			T::SequenceAlgorithm::skip_column(&mut inner_reader, some_count)?;
@@ -576,7 +589,8 @@ fn open_result_cursor<'a, T: BinSerialize, E: BinSerialize, OkC, ErrC>(
 	open_ok: impl FnOnce(&mut BinReader<'a>, usize) -> BinResult<OkC>,
 	open_err: impl FnOnce(&mut BinReader<'a>, usize) -> BinResult<ErrC>,
 ) -> BinResult<ResultCursor<'a, OkC, ErrC>> {
-	let (bitmap, ok_count, err_count) = read_tags::<T, E>(reader, count)?;
+	let (bitmap, ok_count, err_count) =
+		read_tags::<T, E>(reader, count, std::any::type_name::<Result<T, E>>())?;
 	let (ok, err) = if ok_count > 0 || err_count > 0 {
 		let mut inner_reader = reader.enter_nested()?;
 		let ok = (ok_count > 0)
@@ -614,6 +628,9 @@ impl<T: BinSerialize, E: BinSerialize> SequenceColumnExt<Result<T, E>>
 	>;
 	type Direct = Fallback;
 	type ArraySequenceAlgorithm<const N: usize> = ScanningSequenceAlgorithm;
+	const HAS_PARALLEL_COLUMN_DECODE: bool =
+		<T::SequenceAlgorithm as SequenceColumnExt<T>>::HAS_PARALLEL_COLUMN_DECODE
+			|| <E::SequenceAlgorithm as SequenceColumnExt<E>>::HAS_PARALLEL_COLUMN_DECODE;
 
 	#[inline]
 	fn open_cursor<'a>(
@@ -646,7 +663,8 @@ impl<T: BinSerialize, E: BinSerialize> SequenceColumnExt<Result<T, E>>
 		count: usize,
 		range: Range<usize>,
 	) -> BinResult<Self::Cursor<'a>> {
-		let (bitmap, ok_count, err_count) = read_tags::<T, E>(reader, count)?;
+		let (bitmap, ok_count, err_count) =
+			read_tags::<T, E>(reader, count, std::any::type_name::<Result<T, E>>())?;
 		let err_range = bitmap_ones_range(bitmap, count, err_count, range.clone());
 		let ok_range = range.start - err_range.start..range.end - err_range.end;
 		let ok_total = ok_range.len();
@@ -672,17 +690,18 @@ impl<T: BinSerialize, E: BinSerialize> SequenceColumnExt<Result<T, E>>
 		reader: &mut BinReader<'_>,
 		count: usize,
 	) -> BinResult<Vec<Result<T::DeserTarget, E::DeserTarget>>> {
+		if const {
+			!T::SequenceAlgorithm::HAS_PARALLEL_COLUMN_DECODE
+				&& !E::SequenceAlgorithm::HAS_PARALLEL_COLUMN_DECODE
+		} || !crate::api::can_parallelize_bytes(reader.remaining())
+		{
+			return stream_column_par::<Result<T, E>, Self>(reader, count);
+		}
 		open_result_cursor::<T, E, _, _>(
 			reader,
 			count,
-			|r, n| {
-				T::SequenceAlgorithm::deserialize_column_par(r, n)
-					.map(|v| VecDequeCursor(v.into()))
-			},
-			|r, n| {
-				E::SequenceAlgorithm::deserialize_column_par(r, n)
-					.map(|v| VecDequeCursor(v.into()))
-			},
+			par_deque::<T>,
+			par_deque::<E>,
 		)?
 		.take_items(count, reader)
 	}
@@ -745,7 +764,8 @@ impl<T: BinSerialize, E: BinSerialize> SequenceColumnExt<Result<T, E>>
 	}
 
 	fn skip_column(reader: &mut BinReader<'_>, count: usize) -> BinResult<()> {
-		let (_, ok_count, err_count) = read_tags::<T, E>(reader, count)?;
+		let (_, ok_count, err_count) =
+			read_tags::<T, E>(reader, count, std::any::type_name::<Result<T, E>>())?;
 		if ok_count > 0 || err_count > 0 {
 			let mut inner_reader = reader.enter_nested()?;
 			if ok_count > 0 {

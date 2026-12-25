@@ -4,7 +4,8 @@ use syn::{Fields, Path, Type};
 use super::columnar_struct::{expand_reordered_struct_columnar, fields_zero_width};
 use super::{
 	SerializeMethods, StructField, StructKind, construct_self,
-	deserialize_field_expr, field_is_fixed, parse_struct_fields, skip_field_stmt,
+	deserialize_field_expr, emit_wire_order, field_is_fixed, parse_struct_fields,
+	skip_field_stmt,
 };
 
 pub(crate) fn expand_fixed_struct(
@@ -40,42 +41,47 @@ pub(crate) fn expand_fixed_struct(
 	};
 	let serialized_len = quote! { #fixed_total_const };
 	let skip = quote! { reader.skip(#fixed_total_const) };
-	// Force compile-time overflow evaluation of `FixedWidth::WIDTH` on paths that
-	// do not otherwise reference it.
-	let deserialize = if debug_print {
-		let body = expand_declaration_order_deserialize(
-			crate_path, type_ident, &kind, &parsed, false, true,
-		);
-		quote! { let _ = #fixed_total_const; #body }
-	} else {
-		quote! {
-			let bytes = reader.read_exact(#fixed_total_const)?;
-			<Self as #crate_path::FixedWidth>::decode_region_in(bytes, reader, reader.remaining_depth())
+	let make_fixed_deser = |par: bool| {
+		if debug_print {
+			let body = expand_declaration_order_deserialize(
+				crate_path, type_ident, &kind, &parsed, par, true,
+			);
+			quote! {
+				let __bin_bytes = reader.read_exact(#fixed_total_const)?;
+				reader.decode_region(__bin_bytes, reader.remaining_depth(), |reader| { #body })
+			}
+		} else {
+			quote! {
+				let __bin_bytes = reader.read_exact(#fixed_total_const)?;
+				<Self as #crate_path::FixedWidth>::decode_region_in(
+					__bin_bytes,
+					reader,
+					reader.remaining_depth(),
+					#par,
+				)
+			}
 		}
 	};
+	let deserialize = make_fixed_deser(false);
 	let deserialize_par = if parallel_struct_enabled {
-		let body = expand_parallel_struct_deserialize(
+		expand_parallel_struct_deserialize(
 			crate_path,
 			type_ident,
 			&kind,
 			&parsed,
 			debug_print,
-			true,
-		);
-		quote! { let _ = #fixed_total_const; #body }
+			Some(&fixed_total_const),
+		)
 	} else {
-		let body = expand_declaration_order_deserialize(
-			crate_path,
-			type_ident,
-			&kind,
-			&parsed,
-			true,
-			debug_print,
-		);
-		quote! { let _ = #fixed_total_const; #body }
+		make_fixed_deser(true)
 	};
-	let region_methods =
-		expand_fixed_region_methods(crate_path, &kind, &parsed, &fixed_total_const);
+	let region_methods = expand_fixed_region_methods(
+		crate_path,
+		&kind,
+		&parsed,
+		&fixed_total_const,
+		parallel_struct_enabled || debug_print,
+	);
 	let fixed_impl = quote! {
 		#[allow(unused_variables, unused_mut)]
 		impl #impl_generics #crate_path::FixedWidth for #type_ident #ty_generics #where_clause {
@@ -102,15 +108,10 @@ fn expand_fixed_region_methods(
 	kind: &StructKind,
 	fields: &[StructField<'_>],
 	fixed_total: &proc_macro2::TokenStream,
+	delegate_par_to_deserialize: bool,
 ) -> proc_macro2::TokenStream {
 	let check_len_result = quote! {
-		let __bin_expected = #fixed_total;
-		if bytes.len() != __bin_expected {
-			return ::std::result::Result::Err(#crate_path::BinError::InvalidRegionLength {
-				expected: __bin_expected,
-				actual: bytes.len(),
-			});
-		}
+		#crate_path::__private::check_region_len(bytes.len(), #fixed_total)?;
 	};
 
 	let mut encode_steps = Vec::new();
@@ -136,7 +137,7 @@ fn expand_fixed_region_methods(
 		decode_steps.push(quote! {
 			let __bin_end = __bin_offset + #size;
 			let #slot = <#ty as #crate_path::FixedWidth>::decode_region_in(
-				&bytes[__bin_offset..__bin_end], budget, remaining_depth,
+				&bytes[__bin_offset..__bin_end], budget, remaining_depth, par,
 			)?;
 			__bin_offset = __bin_end;
 		});
@@ -144,6 +145,17 @@ fn expand_fixed_region_methods(
 	}
 
 	let decode_self = construct_self(kind, &decode_inits);
+	let par_dispatch = delegate_par_to_deserialize.then(|| {
+		quote! {
+			if par {
+				return budget.decode_region(
+					bytes,
+					remaining_depth,
+					<Self as #crate_path::BinSerialize>::deserialize_par,
+				);
+			}
+		}
+	});
 	quote! {
 		#[inline]
 		fn encode_region(&self, bytes: &mut [u8]) -> #crate_path::BinResult<()> {
@@ -159,8 +171,10 @@ fn expand_fixed_region_methods(
 			bytes: &[u8],
 			budget: &#crate_path::BinReader<'_>,
 			remaining_depth: u32,
+			par: bool,
 		) -> #crate_path::BinResult<Self> {
 			#check_len_result
+			#par_dispatch
 			let mut __bin_offset = 0usize;
 			#(#decode_steps)*
 			::std::result::Result::Ok(#decode_self)
@@ -173,15 +187,11 @@ fn emit_reordered_passes<'a>(
 	fields: &[&StructField<'a>],
 	mut step: impl FnMut(&StructField<'a>) -> proc_macro2::TokenStream,
 ) -> proc_macro2::TokenStream {
-	let mut fixed_pass = Vec::with_capacity(fields.len());
-	let mut var_pass = Vec::with_capacity(fields.len());
-	for field in fields {
-		let fixed = field_is_fixed(crate_path, field.ty);
-		let body = step(field);
-		fixed_pass.push(quote! { if #fixed { #body } });
-		var_pass.push(quote! { if !#fixed { #body } });
-	}
-	quote! { #(#fixed_pass)* #(#var_pass)* }
+	emit_wire_order(
+		fields,
+		|field| field_is_fixed(crate_path, field.ty),
+		|field| step(field),
+	)
 }
 
 pub(crate) fn expand_reordered_struct(
@@ -227,7 +237,7 @@ pub(crate) fn expand_reordered_struct(
 			&kind,
 			&parsed,
 			debug_print,
-			false,
+			None,
 		)
 	} else {
 		expand_reordered_struct_deserialize(
@@ -308,9 +318,6 @@ fn expand_reordered_struct_deserialize(
 	debug_print: bool,
 	use_par: bool,
 ) -> proc_macro2::TokenStream {
-	if matches!(kind, StructKind::Unit) {
-		return quote! { ::std::result::Result::Ok(Self) };
-	}
 	let active: Vec<&StructField<'_>> =
 		fields.iter().filter(|f| !f.skipped).collect();
 	let slots = active.iter().map(|field| {
@@ -365,18 +372,11 @@ fn expand_parallel_struct_deserialize(
 	kind: &StructKind,
 	fields: &[StructField<'_>],
 	debug_print: bool,
-	fixed_layout: bool,
+	fixed_total: Option<&proc_macro2::TokenStream>,
 ) -> proc_macro2::TokenStream {
 	let active: Vec<&StructField<'_>> =
 		fields.iter().filter(|f| !f.skipped).collect();
-	if active.is_empty() {
-		let inits: Vec<_> = fields
-			.iter()
-			.map(|f| f.init(quote! { ::std::default::Default::default() }))
-			.collect();
-		let constructed = construct_self(kind, &inits);
-		return quote! { ::std::result::Result::Ok(#constructed) };
-	}
+	debug_assert!(!active.is_empty());
 
 	let mut scan_decls = Vec::new();
 	let mut scan_fixed_fields = Vec::new();
@@ -411,11 +411,11 @@ fn expand_parallel_struct_deserialize(
 			let mut #start = 0usize;
 			let mut #end = 0usize;
 		});
-		if fixed_layout {
+		if fixed_total.is_some() {
 			scan_fixed_fields.push(quote! {
-				#start = __bin_total - __bin_scan.remaining();
-				__bin_scan.skip(<#ty as #crate_path::FixedWidth>::WIDTH)?;
-				#end = __bin_total - __bin_scan.remaining();
+				#start = __bin_offset;
+				__bin_offset += <#ty as #crate_path::FixedWidth>::WIDTH;
+				#end = __bin_offset;
 			});
 		} else {
 			let fixed = field_is_fixed(crate_path, ty);
@@ -491,15 +491,37 @@ fn expand_parallel_struct_deserialize(
 		.collect();
 	let constructed = construct_self(kind, &inits);
 
+	let (prepare_region, advance_reader) = if let Some(total_width) = fixed_total {
+		(
+			quote! {
+				let __bin_bytes = reader.read_exact(#total_width)?;
+				let __bin_parent = &*reader;
+				let mut __bin_offset = 0usize;
+				#(#scan_decls)*
+				#(#scan_fixed_fields)*
+			},
+			quote! {},
+		)
+	} else {
+		(
+			quote! {
+				let __bin_bytes = reader.rest();
+				let __bin_parent = &*reader;
+				let mut __bin_scan = __bin_parent.scan_child(__bin_bytes);
+				let __bin_total = __bin_scan.remaining();
+				#(#scan_decls)*
+				#(#scan_fixed_fields)*
+				#(#scan_variable_fields)*
+				let __bin_consumed = __bin_total - __bin_scan.remaining();
+			},
+			quote! {
+				reader.skip(__bin_consumed)?;
+			},
+		)
+	};
+
 	quote! {
-		let __bin_bytes = reader.rest();
-		let __bin_parent = &*reader;
-		let mut __bin_scan = __bin_parent.scan_child(__bin_bytes);
-		let __bin_total = __bin_scan.remaining();
-		#(#scan_decls)*
-		#(#scan_fixed_fields)*
-		#(#scan_variable_fields)*
-		let __bin_consumed = __bin_total - __bin_scan.remaining();
+		#prepare_region
 		#(#slot_decls)*
 		let __bin_needs_scope = false #(#needs_scope_checks)*;
 		if __bin_needs_scope {
@@ -510,7 +532,7 @@ fn expand_parallel_struct_deserialize(
 		} else {
 			#(#inline_all)*
 		}
-		reader.skip(__bin_consumed)?;
+		#advance_reader
 		#(#take_fields)*
 		::std::result::Result::Ok(#constructed)
 	}

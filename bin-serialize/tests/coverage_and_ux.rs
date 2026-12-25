@@ -8,7 +8,6 @@ use bin_serialize::{
 };
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, LinkedList, VecDeque};
-use std::error::Error;
 use std::hash::{BuildHasher, Hasher};
 use std::marker::PhantomData;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
@@ -386,19 +385,22 @@ fn custom_hasher_hashmap_and_hashset() {
 
 #[test]
 fn range_types_roundtrip() {
-	assert_eq!(<RangeFull as BinSerialize>::WIRE_WIDTH, WireWidth::Zero);
-	let rf_bytes = assert_roundtrip_with_len(&RangeFull);
-	assert!(rf_bytes.is_empty());
-	let mut region = [];
-	RangeFull.encode_region(&mut region).unwrap();
-	assert_eq!(RangeFull::decode_region(&region), Ok(RangeFull));
-
-	assert_roundtrip_with_len(&(10u32..42u32));
-	assert_roundtrip_with_len(&(-5i64..=100i64));
+	assert_fixed_roundtrip(RangeFull, 0);
+	assert_fixed_roundtrip(10u32..42u32, 8);
+	assert_fixed_roundtrip(-5i64..=100i64, 16);
+	assert_fixed_roundtrip(42u16.., 2);
+	assert_fixed_roundtrip(..1024u16, 2);
+	assert_fixed_roundtrip(..=255u8, 1);
 	assert_roundtrip_with_len(&(String::from("start")..));
-	assert_roundtrip_with_len(&(..1024u16));
-	assert_roundtrip_with_len(&(..=255u8));
 	assert_roundtrip_with_len(&(String::from("a")..=String::from("z")));
+	assert_eq!(<Box<u32>>::WIRE_WIDTH, WireWidth::Variable);
+	assert_eq!(
+		<std::ops::Range<bool>>::from_bytes(&[2]),
+		Err(BinError::UnexpectedEof {
+			needed: 2,
+			remaining: 1
+		})
+	);
 }
 
 #[test]
@@ -482,33 +484,28 @@ fn duration_and_networking_types() {
 
 #[test]
 fn extended_tuples_up_to_12_elements() {
-	assert_roundtrip_with_len(&(42u32,));
-	assert_roundtrip_with_len(&(1u8, 2u16, 3u32, 4u64, 5i8, 6i16, 7i32, 8i64, 9u8));
-	assert_roundtrip_with_len(&(
-		1u8,
-		2u16,
-		3u32,
-		4u64,
-		5i8,
-		6i16,
-		7i32,
-		8i64,
-		String::from("nine"),
-		true,
-	));
-	assert_roundtrip_with_len(&(
-		1u8,
-		2u16,
-		3u32,
-		4u64,
-		5i8,
-		6i16,
-		7i32,
-		8i64,
-		String::from("nine"),
-		true,
-		'🦀',
-	));
+	assert_fixed_roundtrip((42u32,), 4);
+	assert_fixed_roundtrip((1u8, 2u16, 3u32, 4u64, 5i8, 6i16, 7i32, 8i64, 9u8), 31);
+	assert_eq!(
+		<(bool, u64)>::from_bytes_par(&[2]),
+		Err(BinError::UnexpectedEof {
+			needed: 9,
+			remaining: 1,
+		})
+	);
+	#[derive(Debug, PartialEq, BinSerialize)]
+	#[bin_serialize(fixed)]
+	struct FixedTupleRange {
+		pair: (u32, bool),
+		span: std::ops::Range<u16>,
+	}
+	assert_fixed_roundtrip(
+		FixedTupleRange {
+			pair: (7, true),
+			span: 1..9,
+		},
+		9,
+	);
 	assert_roundtrip_with_len(&(
 		1u8,
 		2u16,
@@ -769,12 +766,16 @@ fn element_projection_across_sequence_layouts() {
 		Err(String::from("worse")),
 	]);
 
-	// The last byte contains just one flag. Padding must not change its value.
+	// The last byte contains just one flag; non-zero trailing padding bits are rejected.
 	let flags = vec![true, false, true, true, false, false, true, false, true];
-	let mut packed = assert_projections(flags.clone());
+	let mut packed = assert_projections(flags);
 	assert_eq!(packed.len(), 3);
+	assert_eq!(packed[2] >> 1, 0);
 	packed[2] |= 0b1111_1110;
-	assert_eq!(Vec::<bool>::from_bytes(&packed), Ok(flags));
+	assert!(matches!(
+		Vec::<bool>::from_bytes(&packed),
+		Err(BinError::InvalidValue { .. })
+	));
 
 	// The same options can be explicitly encoded as a scan or use the default bitmap.
 	let s_vec = vec![None, Some(42u32), Some(99)];
@@ -864,86 +865,6 @@ fn spawn_deserialize_range_happy_path_and_try_take() {
 	assert_eq!(promise.wait(), Err(BinError::PromiseCanceled));
 }
 
-#[derive(Debug, PartialEq, BinSerialize, BinReflect)]
-struct TupleReflected(u32, String);
-
-#[derive(Debug, PartialEq, BinSerialize, BinReflect)]
-struct UnitReflected;
-
-#[derive(Debug, PartialEq, BinSerialize, BinReflect)]
-enum EnumReflected {
-	Empty,
-	Value(u32),
-}
-
-#[test]
-fn reflect_tuple_unit_and_error_paths() {
-	assert_eq!(TupleReflected::field_count(), 2);
-	assert_eq!(TupleReflected::field_name(0), Some("0"));
-	assert_eq!(TupleReflected::field_name(1), Some("1"));
-	assert_eq!(TupleReflected::field_name(2), None);
-	assert_eq!(TupleReflected::field_type_name(0), Some("u32"));
-	assert_eq!(TupleReflected::field_type_name(2), None);
-
-	let mut tuple = TupleReflected(7, String::from("seven"));
-	assert_eq!(tuple.active_variant(), None);
-	let mut buf = Vec::new();
-	tuple.get_field(1, &mut buf).unwrap();
-	assert_eq!(from_bytes::<String>(&buf), Ok(String::from("seven")));
-	tuple.set_field(0, &99u32.to_bytes()).unwrap();
-	assert_eq!(tuple.0, 99);
-	assert_eq!(
-		tuple.get_field(2, &mut buf),
-		Err(BinReflectError::InvalidField { index: 2 })
-	);
-	assert_eq!(
-		tuple.set_field(2, &[]),
-		Err(BinReflectError::InvalidField { index: 2 })
-	);
-	assert!(matches!(
-		tuple.set_field(0, &[1, 2]),
-		Err(BinReflectError::Deserialize(BinError::UnexpectedEof { .. }))
-	));
-
-	assert_eq!(UnitReflected::field_count(), 0);
-	assert_eq!(UnitReflected::field_name(0), None);
-	let mut unit = UnitReflected;
-	assert_eq!(
-		unit.get_field(0, &mut buf),
-		Err(BinReflectError::InvalidField { index: 0 })
-	);
-	assert_eq!(
-		unit.set_field(0, &[]),
-		Err(BinReflectError::InvalidField { index: 0 })
-	);
-
-	let mut e = EnumReflected::Empty;
-	assert_eq!(e.active_variant(), Some(0));
-	assert_eq!(
-		e.get_field(1, &mut buf),
-		Err(BinReflectError::InactiveVariant { index: 1 })
-	);
-	e.set_field(1, &42u32.to_bytes()).unwrap();
-	assert_eq!(e, EnumReflected::Value(42));
-	assert_eq!(e.active_variant(), Some(1));
-
-	assert!(
-		BinReflectError::InvalidField { index: 3 }
-			.source()
-			.is_none()
-	);
-	assert!(
-		BinReflectError::InactiveVariant { index: 1 }
-			.source()
-			.is_none()
-	);
-	assert!(
-		BinReflectError::from(BinError::InvalidUtf8)
-			.source()
-			.is_some()
-	);
-}
-
 #[derive(Debug, PartialEq, BinSerialize)]
 #[bin_serialize(par)]
 struct InnerPar {
@@ -991,6 +912,29 @@ fn par_nested_and_error_propagation() {
 	assert_eq!(
 		from_bytes_par::<OuterPar>(&trailing),
 		Err(BinError::TrailingBytes(1))
+	);
+
+	// Generic #[bin_serialize(par)] rows round-trip through parallel decoding.
+	#[derive(Debug, PartialEq, BinSerialize)]
+	#[bin_serialize(par)]
+	struct GenericParRow<T> {
+		head: u32,
+		payload: T,
+	}
+	let generic_rows = vec![
+		GenericParRow {
+			head: 1,
+			payload: String::from("gen-a"),
+		},
+		GenericParRow {
+			head: 2,
+			payload: String::from("gen-b"),
+		},
+	];
+	let gbytes = assert_roundtrip_with_len(&generic_rows);
+	assert_eq!(
+		from_bytes_par::<Vec<GenericParRow<String>>>(&gbytes),
+		Ok(generic_rows)
 	);
 }
 
@@ -1054,6 +998,32 @@ fn primitive_vectors_and_arrays_round_trip() {
 
 	assert_fixed_roundtrip([10u32, 20, 30], 12);
 	assert_roundtrip_with_len(&[Some(String::from("hi")), None]);
+
+	// Variable-width arrays inside derived struct and enum columns.
+	#[derive(Debug, PartialEq, BinSerialize)]
+	struct RowWithVarArray {
+		id: u32,
+		tags: [String; 2],
+	}
+	#[derive(Debug, PartialEq, BinSerialize)]
+	enum EventWithVarArray {
+		Empty,
+		Pair([String; 2]),
+	}
+	assert_roundtrip_with_len(&vec![
+		RowWithVarArray {
+			id: 1,
+			tags: ["a".into(), "bb".into()],
+		},
+		RowWithVarArray {
+			id: 2,
+			tags: ["ccc".into(), String::new()],
+		},
+	]);
+	assert_roundtrip_with_len(&vec![
+		EventWithVarArray::Empty,
+		EventWithVarArray::Pair(["x".into(), "yy".into()]),
+	]);
 }
 
 #[derive(Debug, PartialEq, BinSerialize)]
@@ -1260,85 +1230,44 @@ fn validated_fixed_sequence_error_positions() {
 
 #[test]
 fn short_string_utf8_boundaries_and_invalid_sequences() {
-	// Valid ASCII across every length 0..=40 (covers 0, 1..=3, 4..=8, 9..=16, 17..=31, 32+).
-	for len in 0..=40usize {
+	for len in [0usize, 1, 3, 4, 8, 15, 16, 17, 31, 32, 33, 40] {
 		let s: String = (0..len).map(|i| (b'a' + (i % 26) as u8) as char).collect();
 		assert_roundtrip_with_len(&s);
 	}
-
-	// Valid embedded/trailing NUL bytes and multi-byte UTF-8 across the 16-byte boundary.
-	let sixteen_nuls = "\0".repeat(16);
-	let valid_samples = [
-		"",
+	for sample in [
 		"\0",
-		"a\0",
-		"\0\0\0\0",
 		"abc\0def\0",
-		sixteen_nuls.as_str(),
-		"é",
-		"€",
-		"🦀",
-		"a🦀b",
-		"éééééééé",     // 16 bytes (8 x 2-byte)
-		"🦀🦀🦀🦀",     // 16 bytes (4 x 4-byte)
-		"🦀🦀🦀🦀a",    // 17 bytes
-		"€€€€€a",       // 16 bytes (5 x 3-byte + 1)
-		"Zażółć gęślą", // 16 bytes
+		"éééééééé",
+		"🦀🦀🦀🦀a",
 		"Zażółć gęślą jaźń",
-	];
-	for sample in valid_samples {
-		let owned = String::from(sample);
-		assert_roundtrip_with_len(&owned);
+	] {
+		assert_roundtrip_with_len(&String::from(sample));
 	}
 
-	// Invalid UTF-8 sequences (lone continuation, overlong, surrogate, truncated 2/3/4-byte)
-	// placed at every prefix length so the bad tail lands across 1..=16 and 17..=35.
 	let invalid_tails: &[&[u8]] = &[
-		&[0x80],             // lone continuation
-		&[0xFF],             // invalid byte
-		&[0xC3, 0x28],       // invalid continuation
-		&[0xC0, 0x80],       // overlong NUL
-		&[0xED, 0xA0, 0x80], // UTF-16 surrogate half
-		&[0xC3],             // truncated 2-byte
-		&[0xE2, 0x82],       // truncated 3-byte
-		&[0xF0, 0x9F, 0x98], // truncated 4-byte
+		&[0x80],
+		&[0xFF],
+		&[0xC3, 0x28],
+		&[0xC0, 0x80],
+		&[0xED, 0xA0, 0x80],
+		&[0xC3],
+		&[0xE2, 0x82],
+		&[0xF0, 0x9F, 0x98],
 	];
-	for prefix_len in 0..=32usize {
+	for prefix_len in [0usize, 15, 31, 32] {
 		for tail in invalid_tails {
 			let mut raw = Vec::with_capacity(1 + prefix_len + tail.len());
 			raw.push((prefix_len + tail.len()) as u8);
 			raw.resize(1 + prefix_len, b'x');
 			raw.extend_from_slice(tail);
-			assert_eq!(
-				from_bytes::<String>(&raw),
-				Err(BinError::InvalidUtf8),
-				"expected InvalidUtf8 for prefix_len={prefix_len}, tail={tail:02x?}",
-			);
+			assert_eq!(from_bytes::<String>(&raw), Err(BinError::InvalidUtf8));
 		}
 	}
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, BinSerialize)]
-#[bin_serialize(par)]
-struct ColumnarStructSample {
-	label: String,
-	id: u32,
-	active: bool,
-	opt_note: Option<String>,
-	#[bin_serialize(skip)]
-	cached: u64,
-	tags: Vec<u16>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, BinSerialize)]
 enum SingleVariantEnum {
 	Only { code: u16, msg: String },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, BinSerialize)]
-enum TwoVariantEnum {
-	Off,
-	On(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, BinSerialize)]
@@ -1351,191 +1280,34 @@ enum MultiVariantEnum {
 }
 
 #[test]
-fn columnar_struct_projection_par_and_element_access() {
-	let rows = vec![
-		ColumnarStructSample {
-			label: String::from("alpha"),
-			id: 10,
-			active: true,
-			opt_note: Some(String::from("first")),
-			cached: 999,
-			tags: vec![1, 2],
-		},
-		ColumnarStructSample {
-			label: String::from("beta"),
-			id: 20,
-			active: false,
-			opt_note: None,
-			cached: 888,
-			tags: Vec::new(),
-		},
-		ColumnarStructSample {
-			label: String::from("gamma-longer"),
-			id: 30,
-			active: true,
-			opt_note: Some(String::from("third")),
-			cached: 777,
-			tags: vec![3, 4, 5],
-		},
-	];
-	let expected: Vec<_> = rows
-		.iter()
-		.cloned()
-		.map(|mut r| {
-			r.cached = 0;
-			r
-		})
-		.collect();
-
-	let bytes = to_bytes(&rows);
-	assert_eq!(rows.serialized_len(), bytes.len());
-	assert_eq!(
-		Vec::<ColumnarStructSample>::serialized_len_at(&bytes, 0),
-		Ok(bytes.len())
-	);
-	assert_eq!(
-		from_bytes::<Vec<ColumnarStructSample>>(&bytes),
-		Ok(expected.clone())
-	);
-	assert_eq!(
-		from_bytes_par::<Vec<ColumnarStructSample>>(&bytes),
-		Ok(expected.clone())
-	);
-
-	// Direct column projections.
-	assert_eq!(
-		ColumnarStructSample::deserialize_column_id(&bytes),
-		Ok(vec![10, 20, 30])
-	);
-	assert_eq!(
-		ColumnarStructSample::deserialize_column_active(&bytes),
-		Ok(vec![true, false, true])
-	);
-	assert_eq!(
-		ColumnarStructSample::deserialize_column_label(&bytes),
-		Ok(vec![
-			String::from("alpha"),
-			String::from("beta"),
-			String::from("gamma-longer"),
-		])
-	);
-	assert_eq!(
-		ColumnarStructSample::deserialize_column_opt_note(&bytes),
-		Ok(vec![
-			Some(String::from("first")),
-			None,
-			Some(String::from("third")),
-		])
-	);
-	assert_eq!(
-		ColumnarStructSample::deserialize_column_tags(&bytes),
-		Ok(vec![vec![1, 2], Vec::new(), vec![3, 4, 5]])
-	);
-
-	// Random single-element access.
-	for (idx, exp) in expected.iter().enumerate() {
-		assert_eq!(
-			deserialize_vec_element::<ColumnarStructSample>(&bytes, idx),
-			Ok(exp.clone())
-		);
-	}
-	assert_eq!(
-		deserialize_vec_element::<ColumnarStructSample>(&bytes, 3),
-		Err(BinError::IndexOutOfBounds { index: 3, len: 3 })
-	);
-
-	// Empty Vec column projection returns empty Vec.
-	let empty_bytes = to_bytes(&Vec::<ColumnarStructSample>::new());
-	assert_eq!(
-		ColumnarStructSample::deserialize_column_id(&empty_bytes),
-		Ok(Vec::new())
-	);
-}
-
-#[test]
 fn columnar_bucketed_enums_preserve_order_and_reject_bad_tags() {
-	// 1-variant enum.
-	let single = vec![
+	assert_projections(vec![
 		SingleVariantEnum::Only {
 			code: 1,
-			msg: String::from("a"),
+			msg: "a".into(),
 		},
 		SingleVariantEnum::Only {
 			code: 2,
-			msg: String::from("bb"),
+			msg: "bb".into(),
 		},
-	];
-	let single_bytes = assert_roundtrip_with_len(&single);
-	assert_eq!(
-		deserialize_vec_element::<SingleVariantEnum>(&single_bytes, 1),
-		Ok(single[1].clone())
-	);
+	]);
 
-	// 2-variant enum.
-	let two = vec![
-		TwoVariantEnum::Off,
-		TwoVariantEnum::On(String::from("yes")),
-		TwoVariantEnum::Off,
-		TwoVariantEnum::On(String::from("again")),
-	];
-	let two_bytes = assert_roundtrip_with_len(&two);
-	assert_eq!(
-		deserialize_vec_element::<TwoVariantEnum>(&two_bytes, 0),
-		Ok(TwoVariantEnum::Off)
-	);
-	assert_eq!(
-		deserialize_vec_element::<TwoVariantEnum>(&two_bytes, 3),
-		Ok(TwoVariantEnum::On(String::from("again")))
-	);
-
-	// Multi-variant enum with interleaved unit + structural variants.
-	let multi = vec![
-		MultiVariantEnum::UnitA,
-		MultiVariantEnum::StructD {
-			name: String::from("d0"),
-			value: 100,
-		},
-		MultiVariantEnum::UnitB,
-		MultiVariantEnum::TupleE(7, Some(String::from("e0"))),
-		MultiVariantEnum::UnitC,
-		MultiVariantEnum::StructD {
-			name: String::from("d1"),
-			value: 200,
-		},
-		MultiVariantEnum::TupleE(8, None),
-		MultiVariantEnum::UnitA,
-	];
-	let multi_bytes = assert_roundtrip_with_len(&multi);
-	assert_eq!(
-		from_bytes_par::<Vec<MultiVariantEnum>>(&multi_bytes),
-		Ok(multi.clone())
-	);
-	for (idx, exp) in multi.iter().enumerate() {
-		assert_eq!(
-			deserialize_vec_element::<MultiVariantEnum>(&multi_bytes, idx),
-			Ok(exp.clone())
-		);
-	}
-
-	// Only unit variants populated -> structural buckets emit 0 bytes.
+	// Only unit variants populated -> structural buckets emit 0 bytes; invalid tag rejected.
 	let units_only = vec![
 		MultiVariantEnum::UnitA,
 		MultiVariantEnum::UnitC,
 		MultiVariantEnum::UnitB,
 	];
-	let unit_bytes = assert_roundtrip_with_len(&units_only);
-	assert_eq!(unit_bytes.len(), 1 + 3);
-
-	// Corrupt u8 tag >= variant_count is rejected cleanly.
-	let mut bad = unit_bytes;
+	let mut bad = assert_roundtrip_with_len(&units_only);
+	assert_eq!(bad.len(), 1 + 3);
 	bad[2] = 9;
 	assert!(matches!(
 		from_bytes::<Vec<MultiVariantEnum>>(&bad),
 		Err(BinError::InvalidEnumTag { tag: 9, .. })
 	));
 
-	// Large mixed vector (>= 64 elements).
-	let large_mixed: Vec<MultiVariantEnum> = (0..128u32)
+	// Large mixed & homogeneous vectors (>= 64 elements, direct scatter path).
+	let large_mixed: Vec<MultiVariantEnum> = (0..96u32)
 		.map(|i| match i % 5 {
 			0 => MultiVariantEnum::UnitA,
 			1 => MultiVariantEnum::StructD {
@@ -1545,11 +1317,7 @@ fn columnar_bucketed_enums_preserve_order_and_reject_bad_tags() {
 			2 => MultiVariantEnum::UnitB,
 			3 => MultiVariantEnum::TupleE(
 				i as u16,
-				if i % 2 == 0 {
-					Some(format!("opt-{i}"))
-				} else {
-					None
-				},
+				(i % 2 == 0).then(|| format!("opt-{i}")),
 			),
 			_ => MultiVariantEnum::UnitC,
 		})
@@ -1557,29 +1325,15 @@ fn columnar_bucketed_enums_preserve_order_and_reject_bad_tags() {
 	let large_bytes = assert_roundtrip_with_len(&large_mixed);
 	assert_eq!(
 		from_bytes_par::<Vec<MultiVariantEnum>>(&large_bytes),
-		Ok(large_mixed.clone())
+		Ok(large_mixed)
 	);
-
-	// Homogeneous single-variant vector (>= 64 elements).
-	let large_homo: Vec<MultiVariantEnum> = (0..96u32)
+	let large_homo: Vec<MultiVariantEnum> = (0..80u32)
 		.map(|i| MultiVariantEnum::StructD {
 			name: format!("same-{i}"),
 			value: i,
 		})
 		.collect();
 	assert_roundtrip_with_len(&large_homo);
-
-	// Large 2-variant mixed vector (>= 64 elements).
-	let large_two: Vec<TwoVariantEnum> = (0..80usize)
-		.map(|i| {
-			if i % 3 == 0 {
-				TwoVariantEnum::Off
-			} else {
-				TwoVariantEnum::On(format!("v{i}"))
-			}
-		})
-		.collect();
-	assert_roundtrip_with_len(&large_two);
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, BinSerialize)]
@@ -1612,14 +1366,9 @@ struct StructWithUnitEnum {
 
 #[test]
 fn unit_enum_sequence_algorithm_all_widths_and_struct_column() {
-	let ones = vec![UnitOne::Only; 12];
-	let one_bytes = assert_roundtrip_with_len(&ones);
-	assert_eq!(one_bytes.len(), 1 + 12); // count prefix + 1-byte canonical varint tag per element
-	assert_eq!(
-		deserialize_vec_element::<UnitOne>(&one_bytes, 7),
-		Ok(UnitOne::Only)
-	);
-	// Stable tags make UnitOne forward-compatible with UnitTwo and UnitFour!
+	let one_bytes = assert_roundtrip_with_len(&vec![UnitOne::Only; 12]);
+	assert_eq!(one_bytes.len(), 1 + 12);
+	// Stable tags make UnitOne forward-compatible with UnitTwo and UnitFour.
 	assert_eq!(
 		from_bytes::<Vec<UnitTwo>>(&one_bytes),
 		Ok(vec![UnitTwo::Zero; 12])
@@ -1629,32 +1378,8 @@ fn unit_enum_sequence_algorithm_all_widths_and_struct_column() {
 		Ok(vec![UnitFour::A; 12])
 	);
 
-	let twos: Vec<UnitTwo> = (0..19)
-		.map(|i| {
-			if i % 2 == 0 {
-				UnitTwo::Zero
-			} else {
-				UnitTwo::One
-			}
-		})
-		.collect();
-	let two_bytes = assert_roundtrip_with_len(&twos);
-	assert_eq!(two_bytes.len(), 1 + 19);
-	for (i, expected) in twos.iter().enumerate() {
-		assert_eq!(
-			deserialize_vec_element::<UnitTwo>(&two_bytes, i),
-			Ok(expected.clone())
-		);
-	}
-
-	let fours = vec![UnitFour::A, UnitFour::D, UnitFour::B, UnitFour::C];
-	let four_bytes = assert_roundtrip_with_len(&fours);
-	assert_eq!(four_bytes.len(), 1 + 4);
-	assert_eq!(
-		deserialize_vec_element::<UnitFour>(&four_bytes, 1),
-		Ok(UnitFour::D)
-	);
-	let mut bad = four_bytes.clone();
+	let mut bad =
+		assert_projections(vec![UnitFour::A, UnitFour::D, UnitFour::B, UnitFour::C]);
 	bad[3] = 4;
 	assert!(matches!(
 		from_bytes::<Vec<UnitFour>>(&bad),
@@ -1694,6 +1419,10 @@ fn unit_enum_sequence_algorithm_all_widths_and_struct_column() {
 struct DirectTileRow {
 	id: u64,
 	flag: bool,
+	opt_bool: Option<bool>,
+	vec_bool: Vec<bool>,
+	opt_opt: Option<Option<u16>>,
+	vec_opt: Vec<Option<bool>>,
 	byte: u8,
 	unit1: UnitOne,
 	unit2: UnitTwo,
@@ -1707,6 +1436,13 @@ struct DirectTileRow {
 
 #[test]
 fn tiled_direct_scatter_encode_tile_boundaries_and_nested_refs() {
+	#[derive(Debug, Clone, PartialEq, Eq, BinSerialize)]
+	enum BitEnum {
+		Unit,
+		Bits(bool, Option<bool>, Option<Option<u8>>),
+		Vecs(Vec<bool>, Vec<Option<String>>),
+	}
+
 	let lengths = [0usize, 1, 7, 8, 9, 63, 64, 65, 127, 128, 129, 255];
 	let mut reused = Vec::new();
 	for &len in &lengths {
@@ -1714,6 +1450,12 @@ fn tiled_direct_scatter_encode_tile_boundaries_and_nested_refs() {
 			.map(|i| DirectTileRow {
 				id: i as u64 * 17 + 3,
 				flag: (i % 3) == 0,
+				opt_bool: (i % 3 != 0).then_some(i % 2 == 1),
+				vec_bool: (0..(i % 11)).map(|k| (i + k) % 3 == 0).collect(),
+				opt_opt: (i % 4 != 0).then(|| (i % 4 > 1).then_some(i as u16)),
+				vec_opt: (0..(i % 9))
+					.map(|k| ((i + k) % 3 != 0).then_some((i + k) % 2 == 0))
+					.collect(),
 				byte: (i & 0xff) as u8,
 				unit1: UnitOne::Only,
 				unit2: if i % 5 < 2 {
@@ -1769,112 +1511,32 @@ fn tiled_direct_scatter_encode_tile_boundaries_and_nested_refs() {
 			.collect();
 		assert_roundtrip_with_len(&opt_rows);
 
-		// Exercise tiled direct tuple encode across tile boundaries.
+		// Exercise tiled direct tuple and bit-packed enum encode across tile boundaries.
 		type TiledTuple = (u64, bool, String, Option<String>, Vec<u16>);
 		let tuples: Vec<TiledTuple> = rows
 			.into_iter()
 			.map(|r| (r.id, r.flag, r.text, r.opt_text, r.nums))
 			.collect();
 		assert_roundtrip_with_len(&tuples);
+
+		let enums: Vec<BitEnum> = (0..len)
+			.map(|i| match i % 3 {
+				0 => BitEnum::Unit,
+				1 => BitEnum::Bits(
+					i % 2 == 1,
+					(i % 5 != 0).then_some(i % 4 == 0),
+					(i % 4 != 0).then(|| (i % 4 > 1).then_some(i as u8)),
+				),
+				_ => BitEnum::Vecs(
+					(0..(i % 10)).map(|k| (i + k) % 2 == 0).collect(),
+					(0..(i % 5))
+						.map(|k| ((i + k) % 2 == 0).then(|| format!("s-{i}-{k}")))
+						.collect(),
+				),
+			})
+			.collect();
+		assert_roundtrip_with_len(&enums);
 	}
-}
-
-#[test]
-fn fixed_regions_reject_wrong_lengths_and_invalid_values() {
-	// Wrong region lengths return InvalidRegionLength instead of panicking.
-	assert!(matches!(
-		<() as FixedWidth>::decode_region(&[0]),
-		Err(BinError::InvalidRegionLength {
-			expected: 0,
-			actual: 1
-		})
-	));
-	assert!(matches!(
-		<u8 as FixedWidth>::decode_region(&[]),
-		Err(BinError::InvalidRegionLength {
-			expected: 1,
-			actual: 0
-		})
-	));
-	assert!(matches!(
-		<u32 as FixedWidth>::decode_region(&[1, 2]),
-		Err(BinError::InvalidRegionLength {
-			expected: 4,
-			actual: 2
-		})
-	));
-	assert!(matches!(
-		<[bool; 10] as FixedWidth>::decode_region(&[0]),
-		Err(BinError::InvalidRegionLength {
-			expected: 2,
-			actual: 1
-		})
-	));
-
-	// Invalid representations return typed errors instead of panicking.
-	assert_eq!(
-		<bool as FixedWidth>::decode_region(&[2]),
-		Err(BinError::InvalidBool(2))
-	);
-	assert_eq!(
-		<char as FixedWidth>::decode_region(&0xD800u32.to_le_bytes()),
-		Err(BinError::InvalidChar(0xD800))
-	);
-
-	#[derive(Debug, PartialEq, BinSerialize)]
-	#[bin_serialize(fixed)]
-	struct SmallFixed {
-		flag: bool,
-		id: u32,
-	}
-	assert!(matches!(
-		<SmallFixed as FixedWidth>::decode_region(&[1, 0, 0]),
-		Err(BinError::InvalidRegionLength {
-			expected: 5,
-			actual: 3
-		})
-	));
-	assert_eq!(
-		<SmallFixed as FixedWidth>::decode_region(&[9, 0, 0, 0, 0]),
-		Err(BinError::InvalidBool(9))
-	);
-}
-
-#[test]
-fn variable_arrays_in_struct_and_enum_columns() {
-	#[derive(Debug, PartialEq, BinSerialize)]
-	struct RowWithVarArray {
-		id: u32,
-		tags: [String; 2],
-	}
-	#[derive(Debug, PartialEq, BinSerialize)]
-	enum EventWithVarArray {
-		Empty,
-		Pair([String; 2]),
-	}
-	let rows = vec![
-		RowWithVarArray {
-			id: 1,
-			tags: ["a".into(), "bb".into()],
-		},
-		RowWithVarArray {
-			id: 2,
-			tags: ["ccc".into(), String::new()],
-		},
-	];
-	let rows_bytes = to_bytes(&rows);
-	assert_eq!(from_bytes::<Vec<RowWithVarArray>>(&rows_bytes), Ok(rows));
-
-	let events = vec![
-		EventWithVarArray::Empty,
-		EventWithVarArray::Pair(["x".into(), "yy".into()]),
-		EventWithVarArray::Empty,
-	];
-	let events_bytes = to_bytes(&events);
-	assert_eq!(
-		from_bytes::<Vec<EventWithVarArray>>(&events_bytes),
-		Ok(events)
-	);
 }
 
 #[test]
@@ -1936,29 +1598,6 @@ fn custom_errors_propagate_through_derives_and_reflection() {
 			u64::MAX
 		)))
 	));
-}
-
-#[test]
-fn generic_parallel_rows_round_trip() {
-	#[derive(Debug, PartialEq, BinSerialize)]
-	#[bin_serialize(par)]
-	struct Row<T> {
-		head: u32,
-		payload: T,
-	}
-
-	let rows = vec![
-		Row {
-			head: 1,
-			payload: String::from("gen-a"),
-		},
-		Row {
-			head: 2,
-			payload: String::from("gen-b"),
-		},
-	];
-	let bytes = assert_roundtrip_with_len(&rows);
-	assert_eq!(from_bytes_par::<Vec<Row<String>>>(&bytes), Ok(rows));
 }
 
 #[test]

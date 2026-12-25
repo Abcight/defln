@@ -262,13 +262,15 @@ fn expand_enum_reflect(
 		});
 	}
 
-	Ok((
-		data.variants.len(),
-		arms,
+	let active_variant = if active_variant_arms.is_empty() {
+		quote! { match *self {} }
+	} else {
 		quote! {
 			match self {
 				#(#active_variant_arms),*
 			}
-		},
-	))
+		}
+	};
+
+	Ok((data.variants.len(), arms, active_variant))
 }

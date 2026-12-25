@@ -6,7 +6,9 @@ use syn::{Ident, Path, Type};
 
 use crate::bounds::type_mentions_param;
 
-use super::{StructField, StructKind, construct_self, field_is_fixed};
+use super::{
+	StructField, StructKind, construct_self, emit_wire_order, field_is_fixed,
+};
 
 /// Evaluates whether every active field has `BinSerialize::WIRE_WIDTH.is_zero()`.
 ///
@@ -99,21 +101,11 @@ impl<'a> ColumnField<'a> {
 	}
 }
 
-/// Emits a per-field operation in canonical reordered wire order:
-/// all fixed-width fields first, then all variable-width fields.
-fn emit_wire_order<'a>(
+fn emit_col_wire_order<'a>(
 	cols: &[ColumnField<'a>],
-	mut emit: impl FnMut(&ColumnField<'a>) -> TokenStream,
+	emit: impl FnMut(&ColumnField<'a>) -> TokenStream,
 ) -> TokenStream {
-	let mut fixed = Vec::with_capacity(cols.len());
-	let mut var = Vec::with_capacity(cols.len());
-	for c in cols {
-		let cond = &c.fixed;
-		let step = emit(c);
-		fixed.push(quote! { if #cond { #step } });
-		var.push(quote! { if !#cond { #step } });
-	}
-	quote! { #(#fixed)* #(#var)* }
+	emit_wire_order(cols, |c| c.fixed.clone(), emit)
 }
 
 fn emit_direct_serialize(crate_path: &Path, cols: &[ColumnField<'_>]) -> TokenStream {
@@ -148,7 +140,7 @@ fn emit_direct_serialize(crate_path: &Path, cols: &[ColumnField<'_>]) -> TokenSt
 		let (w, d) = (&c.writer, &c.direct_ext);
 		quote! { let mut #w = <#d::Writer<'_> as ::std::default::Default>::default(); }
 	});
-	let writer_inits = emit_wire_order(cols, |c| {
+	let writer_inits = emit_col_wire_order(cols, |c| {
 		let (ty, m, dlen, w) = (c.ty, &c.measure, &c.dlen, &c.writer);
 		quote! {
 			let __bin_col_dst = __bin_region.take_prefix(#dlen);
@@ -221,7 +213,7 @@ fn emit_deserialize_par_body(
 			let (cur, ext) = (&c.cursor, &c.col_ext);
 			quote! { let mut #cur: ::std::option::Option<#ext::Cursor<'_>> = ::std::option::Option::None; }
 		});
-		let opens = emit_wire_order(cols, |c| {
+		let opens = emit_col_wire_order(cols, |c| {
 			let (cur, ext) = (&c.cursor, &c.col_ext);
 			quote! {
 				#cur = ::std::option::Option::Some(
@@ -253,7 +245,7 @@ fn emit_deserialize_par_body(
 			quote! { let mut #cur: ::std::option::Option<#ext::ParCursor<'_>> = ::std::option::Option::None; }
 		}
 	});
-	let opens = emit_wire_order(cols, |c| {
+	let opens = emit_col_wire_order(cols, |c| {
 		let (cur, ext) = (&c.cursor, &c.col_ext);
 		if c.mentions_param {
 			quote! {
@@ -337,34 +329,6 @@ pub(crate) fn expand_reordered_struct_columnar(
 	let active: Vec<&StructField<'_>> =
 		fields.iter().filter(|f| !f.skipped).collect();
 
-	if active.is_empty() {
-		let default_inits: Vec<_> = fields
-			.iter()
-			.map(|f| f.init(quote! { ::std::default::Default::default() }))
-			.collect();
-		let default_self = construct_self(kind, &default_inits);
-		return quote! {
-			#[allow(unused_variables, unused_mut)]
-			impl #impl_generics #crate_path::__private::ColumnarSequence for #type_ident #ty_generics #where_clause {
-				fn serialize_column_items<__BinS: ::std::borrow::Borrow<Self>>(
-					values: &[__BinS], with_len: bool, buffer: &mut ::std::vec::Vec<u8>,
-				) {
-					if with_len { #crate_path::__private::write_len(buffer, values.len()); }
-				}
-				fn column_serialized_len<'__bin_a, __BinI>(_values: __BinI, _count: usize) -> usize
-				where Self: '__bin_a, __BinI: ::std::iter::Iterator<Item = &'__bin_a Self> + ::std::clone::Clone { 0 }
-				fn skip_column(_reader: &mut #crate_path::BinReader<'_>, _count: usize) -> #crate_path::BinResult<()> {
-					::std::result::Result::Ok(())
-				}
-				fn deserialize_column_range(
-					reader: &mut #crate_path::BinReader<'_>, _count: usize, range: ::std::ops::Range<usize>,
-				) -> #crate_path::BinResult<::std::vec::Vec<Self>> {
-					reader.collect_rows(range.len(), |_, _| ::std::result::Result::Ok(#default_self))
-				}
-			}
-		};
-	}
-
 	let has_skipped = fields.iter().any(|f| f.skipped);
 	let type_param_names: HashSet<String> = generics
 		.type_params()
@@ -406,7 +370,7 @@ pub(crate) fn expand_reordered_struct_columnar(
 			);
 		}
 	});
-	let fallback_ser = emit_wire_order(&cols, |c| {
+	let fallback_ser = emit_col_wire_order(&cols, |c| {
 		let (ext, map) = (&c.col_ext, &c.borrow_map);
 		quote! { #ext::serialize_column(values.iter().map(#map), __bin_count, buffer); }
 	});
@@ -419,7 +383,7 @@ pub(crate) fn expand_reordered_struct_columnar(
 			);
 		}
 	});
-	let col_skips = emit_wire_order(&cols, |c| {
+	let col_skips = emit_col_wire_order(&cols, |c| {
 		let ext = &c.col_ext;
 		quote! { #ext::skip_column(reader, count)?; }
 	});
@@ -427,7 +391,7 @@ pub(crate) fn expand_reordered_struct_columnar(
 		let (cur, ext) = (&c.cursor, &c.col_ext);
 		quote! { let mut #cur: ::std::option::Option<#ext::Cursor<'_>> = ::std::option::Option::None; }
 	});
-	let cursor_opens = emit_wire_order(&cols, |c| {
+	let cursor_opens = emit_col_wire_order(&cols, |c| {
 		let (cur, ext) = (&c.cursor, &c.col_ext);
 		quote! {
 			#cur = ::std::option::Option::Some(if __bin_range.len() == count {
@@ -447,6 +411,43 @@ pub(crate) fn expand_reordered_struct_columnar(
 		parallel_struct_enabled,
 	);
 
+	let serialize_items_body = if cols.is_empty() {
+		quote! {
+			if with_len {
+				#crate_path::__private::write_len(buffer, values.len());
+			}
+		}
+	} else {
+		quote! {
+			let __bin_count = values.len();
+			if __bin_count == 0 {
+				if with_len {
+					#crate_path::__private::write_len(buffer, 0);
+				}
+				return;
+			}
+			#direct_ser
+			let __bin_prefix = if with_len {
+				#crate_path::__private::serialized_len_prefix(__bin_count)
+			} else {
+				0usize
+			};
+			let __bin_min_needed = __bin_prefix.saturating_add(
+				<Self as #crate_path::__private::ColumnarSequence>::min_column_bytes(__bin_count)
+					.unwrap_or(usize::MAX),
+			);
+			if buffer.capacity() - buffer.len() < __bin_min_needed {
+				let mut __bin_total_hint = 0usize;
+				#(#size_hints)*
+				buffer.reserve(__bin_prefix.saturating_add(__bin_total_hint));
+			}
+			if with_len {
+				#crate_path::__private::write_len(buffer, __bin_count);
+			}
+			#fallback_ser
+		}
+	};
+
 	quote! {
 		#[allow(unused_variables, unused_mut)]
 		impl #impl_generics #crate_path::__private::ColumnarSequence for #type_ident #ty_generics #where_clause {
@@ -458,32 +459,7 @@ pub(crate) fn expand_reordered_struct_columnar(
 				with_len: bool,
 				buffer: &mut ::std::vec::Vec<u8>,
 			) {
-				let __bin_count = values.len();
-				if __bin_count == 0 {
-					if with_len {
-						#crate_path::__private::write_len(buffer, 0);
-					}
-					return;
-				}
-				#direct_ser
-				let __bin_prefix = if with_len {
-					#crate_path::__private::serialized_len_prefix(__bin_count)
-				} else {
-					0usize
-				};
-				let __bin_min_needed = __bin_prefix.saturating_add(
-					<Self as #crate_path::__private::ColumnarSequence>::min_column_bytes(__bin_count)
-						.unwrap_or(usize::MAX),
-				);
-				if buffer.capacity() - buffer.len() < __bin_min_needed {
-					let mut __bin_total_hint = 0usize;
-					#(#size_hints)*
-					buffer.reserve(__bin_prefix.saturating_add(__bin_total_hint));
-				}
-				if with_len {
-					#crate_path::__private::write_len(buffer, __bin_count);
-				}
-				#fallback_ser
+				#serialize_items_body
 			}
 
 			fn column_serialized_len<'__bin_a, __BinI>(

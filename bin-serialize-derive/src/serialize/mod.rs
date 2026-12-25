@@ -118,6 +118,24 @@ pub(crate) fn field_is_fixed(
 	}
 }
 
+/// Emits per-field steps in canonical reordered wire order:
+/// all fixed-width fields first, then all variable-width fields.
+pub(crate) fn emit_wire_order<T>(
+	items: &[T],
+	mut is_fixed: impl FnMut(&T) -> proc_macro2::TokenStream,
+	mut step: impl FnMut(&T) -> proc_macro2::TokenStream,
+) -> proc_macro2::TokenStream {
+	let mut fixed = Vec::with_capacity(items.len());
+	let mut var = Vec::with_capacity(items.len());
+	for item in items {
+		let cond = is_fixed(item);
+		let body = step(item);
+		fixed.push(quote! { if #cond { #body } });
+		var.push(quote! { if !#cond { #body } });
+	}
+	quote! { #(#fixed)* #(#var)* }
+}
+
 pub(crate) fn deserialize_field_expr(
 	crate_path: &Path,
 	type_ident: &syn::Ident,

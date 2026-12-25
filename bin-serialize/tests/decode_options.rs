@@ -13,16 +13,20 @@ fn budget(max_memory_bytes: usize) -> DecodeOptions {
 	DecodeOptions::DEFAULT.with_max_memory_bytes(max_memory_bytes)
 }
 
-fn boundary<T: BinSerialize<DeserTarget = T> + std::fmt::Debug + PartialEq>(
+fn boundary<
+	T: BinSerialize<DeserTarget = T> + Clone + std::fmt::Debug + PartialEq,
+>(
 	value: T,
 	bytes: usize,
 ) {
 	let wire = value.to_bytes();
-	assert_eq!(
-		T::from_bytes_with(&wire, budget(bytes - 1)),
-		Err(BinError::MemoryLimitExceeded)
-	);
-	assert_eq!(T::from_bytes_with(&wire, budget(bytes)), Ok(value));
+	for decode in [T::from_bytes_with, T::from_bytes_par_with] {
+		assert_eq!(
+			decode(&wire, budget(bytes - 1)),
+			Err(BinError::MemoryLimitExceeded)
+		);
+		assert_eq!(decode(&wire, budget(bytes)), Ok(value.clone()));
+	}
 }
 
 #[derive(Debug, PartialEq, BinSerialize)]
@@ -32,7 +36,7 @@ struct Record {
 	second: Vec<u8>,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 struct Custom(u8);
 
 impl BinSerialize for Custom {
@@ -155,6 +159,20 @@ fn trusted_options_keep_wire_validation_and_builders_compose() {
 		),
 		Err(BinError::MaxDepthExceeded)
 	);
+
+	// Trusted.with_max_zero_width_elements / max_memory_bytes(usize::MAX) keep memory unlimited.
+	for opts in [
+		DecodeOptions::Trusted.with_max_zero_width_elements(100),
+		DecodeOptions::DEFAULT.with_max_memory_bytes(usize::MAX),
+	] {
+		let reader = BinReader::with_options(&[], opts);
+		assert_eq!(
+			reader.alloc_vec::<u64>(usize::MAX),
+			Err(BinError::AllocationFailed)
+		);
+		reader.charge_memory(usize::MAX).unwrap();
+		reader.charge_memory(1).unwrap();
+	}
 }
 
 #[test]
@@ -175,6 +193,10 @@ fn budget_bounds_flat_storage_owned_payloads_and_std_containers() {
 		3 * size_of::<Vec<u16>>() + 6,
 	);
 	boundary(vec![None, Some(1u32)], 2 * size_of::<Option<u32>>());
+	boundary(
+		vec![Ok::<u32, u32>(1), Err(2), Ok(3)],
+		3 * size_of::<Result<u32, u32>>(),
+	);
 	boundary(VecDeque::from([42u16, 1]), 4);
 
 	// Numeric columns preserve bit patterns (including NaN/-0.0) under exact budget.
@@ -190,7 +212,7 @@ fn budget_bounds_flat_storage_owned_payloads_and_std_containers() {
 	}
 
 	// Derived rows charge inline skipped storage, enum temporary columns, and dense unit enums.
-	#[derive(Debug, PartialEq, BinSerialize)]
+	#[derive(Debug, Clone, PartialEq, BinSerialize)]
 	struct Row {
 		text: String,
 		#[bin_serialize(skip)]
@@ -337,7 +359,7 @@ fn fixed_regions_and_nested_fixed_cursors_inherit_depth_and_budget() {
 		Err(BinError::MaxDepthExceeded)
 	);
 
-	#[derive(Debug, PartialEq, BinSerialize)]
+	#[derive(Debug, Clone, PartialEq, BinSerialize)]
 	#[bin_serialize(fixed)]
 	struct Pair {
 		left: Custom,
@@ -499,7 +521,7 @@ fn zero_width_work_limit_is_configurable_and_bounds_nested_arrays() {
 		2048
 	);
 
-	#[derive(Debug, PartialEq, BinSerialize)]
+	#[derive(Debug, Clone, PartialEq, BinSerialize)]
 	struct Cache(#[bin_serialize(skip)] [u8; 32]);
 	boundary(vec![Cache([0; 32]), Cache([0; 32])], 64);
 
@@ -579,6 +601,15 @@ fn projections_accessors_reflect_and_async_honour_decode_options() {
 	assert_eq!(
 		Packet::deserialize_column_label_with(&rows_wire, budget(col_bytes)),
 		Ok(vec!["hello".into(), "world".into()])
+	);
+	let depth_0 = DecodeOptions::DEFAULT.with_max_recursion_depth(0);
+	assert_eq!(
+		Packet::deserialize_column_id_with(&[0], depth_0),
+		Err(BinError::MaxDepthExceeded)
+	);
+	assert_eq!(
+		Packet::deserialize_column_id_with(&[5], depth_0),
+		Err(BinError::MaxDepthExceeded)
 	);
 
 	let str_vec_wire = vec!["hello".to_string(), "world".to_string()].to_bytes();
@@ -688,14 +719,53 @@ fn malformed_inputs_and_rejected_charges_preserve_reader_budget() {
 	));
 	reader.charge_memory(100).unwrap();
 
-	// Invalid UTF-8 in String and Vec<String> does not drain the budget.
-	let mut reader = BinReader::with_options(&[2, 0xff, 0xfe], budget(2));
-	assert_eq!(reader.read::<String>(), Err(BinError::InvalidUtf8));
-	reader.charge_memory(2).unwrap();
-
-	let mut reader = BinReader::with_options(&[1, 2, 0xff, 0xfe], budget(2));
-	assert_eq!(reader.read::<Vec<String>>(), Err(BinError::InvalidUtf8));
-	reader.charge_memory(2).unwrap();
+	// Upfront memory charge precedes UTF-8 validation identically in seq and par modes.
+	assert_eq!(
+		String::from_bytes_with(&[2, 0xff, 0xfe], budget(1)),
+		Err(BinError::MemoryLimitExceeded)
+	);
+	assert_eq!(
+		Box::<str>::from_bytes_with(&[2, 0xff, 0xfe], budget(1)),
+		Err(BinError::MemoryLimitExceeded)
+	);
+	#[derive(Debug, PartialEq, BinSerialize)]
+	struct StringRow {
+		text: String,
+	}
+	for decode in [
+		Vec::<String>::from_bytes_with,
+		Vec::<String>::from_bytes_par_with,
+	] {
+		assert_eq!(
+			decode(&[1, 2, 0xff, 0xfe], budget(1)),
+			Err(BinError::MemoryLimitExceeded)
+		);
+		assert_eq!(
+			decode(&[1, 2, 0xff, 0xfe], budget(2)),
+			Err(BinError::InvalidUtf8)
+		);
+	}
+	for decode in [
+		Vec::<StringRow>::from_bytes_with,
+		Vec::<StringRow>::from_bytes_par_with,
+	] {
+		assert_eq!(
+			decode(&[1, 2, 0xff, 0xfe], budget(1)),
+			Err(BinError::MemoryLimitExceeded)
+		);
+	}
+	for mut r in [
+		BinReader::with_options(&[1, 2, 0xff, 0xfe], budget(2)),
+		BinReader::with_options(&[1, 2, 0xff, 0xfe], budget(2)),
+	] {
+		let err = if r.remaining() == 4 {
+			r.read_par::<Vec<String>>()
+		} else {
+			r.read::<Vec<String>>()
+		};
+		assert_eq!(err, Err(BinError::InvalidUtf8));
+		assert_eq!(r.charge_memory(1), Err(BinError::MemoryLimitExceeded));
+	}
 
 	// Variable-width collections verify minimum bytes before charging.
 	let huge_count = ((1_000_000u32) | (0b10 << 30)).to_be_bytes();
@@ -773,4 +843,40 @@ fn array_skip_preserves_depth_and_par_validates_fixed_region_upfront() {
 			remaining: 4,
 		})
 	);
+
+	// Fixed structs validate their complete region upfront across seq, par, and debug_print.
+	#[derive(Debug, PartialEq, BinSerialize)]
+	#[bin_serialize(fixed)]
+	struct FixedChargingU64 {
+		first: Custom,
+		second: u64,
+	}
+	#[derive(Debug, PartialEq, BinSerialize)]
+	#[bin_serialize(fixed, par)]
+	struct FixedParBig {
+		a: [u8; 100],
+		b: [u8; 100],
+	}
+	#[derive(Debug, PartialEq, BinSerialize)]
+	#[bin_serialize(fixed, debug_print)]
+	struct FixedDebug {
+		flag: bool,
+		val: u64,
+	}
+	let eof9 = BinError::UnexpectedEof {
+		needed: 9,
+		remaining: 1,
+	};
+	let mut r = BinReader::with_options(&[7], budget(3));
+	assert_eq!(r.read::<FixedChargingU64>(), Err(eof9.clone()));
+	assert_eq!(r.read_par::<FixedChargingU64>(), Err(eof9.clone()));
+	r.charge_memory(3).unwrap();
+	assert_eq!(FixedDebug::from_bytes(&[2]), Err(eof9.clone()));
+	assert_eq!(FixedDebug::from_bytes_par(&[2]), Err(eof9));
+	let eof200 = BinError::UnexpectedEof {
+		needed: 200,
+		remaining: 10,
+	};
+	assert_eq!(FixedParBig::from_bytes(&[0; 10]), Err(eof200.clone()));
+	assert_eq!(FixedParBig::from_bytes_par(&[0; 10]), Err(eof200));
 }

@@ -91,6 +91,11 @@ pub trait BinSerialize {
 	/// Returns the serialized byte length of the value starting at `offset` in
 	/// `bytes` without fully materializing it where possible, using
 	/// [`DecodeOptions::DEFAULT`].
+	///
+	/// Validates structural framing (varint lengths, tags, and bit-packed tag
+	/// padding) while skipping leaf payloads (`bool`, `char`, `NonZero*`,
+	/// `Duration`, UTF-8 bytes in `String`) without validating leaf value
+	/// invariants.
 	#[inline]
 	fn serialized_len_at(bytes: &[u8], offset: usize) -> BinResult<usize> {
 		Self::serialized_len_at_with(bytes, offset, DecodeOptions::DEFAULT)
@@ -119,8 +124,13 @@ pub trait BinSerialize {
 	/// Implementations must advance `reader` while preserving its recursion
 	/// depth and shared budget, and must not delegate back to
 	/// `serialized_len_at*`. Enforces decoder recursion depth where skipping
-	/// recurses into nested structure; fixed-width regions are skipped
-	/// structurally in `O(1)` without recursing into elements.
+	/// recurses into nested structure; fixed-width regions and leaf payloads
+	/// (`bool`, `char`, `NonZero*`, `Duration`, UTF-8 bytes in `String`) are
+	/// skipped structurally without validating leaf value invariants, while
+	/// structural tags (`Option`, `Result`, enums, varints, bit-packed tag
+	/// padding) are validated. Manual variable-width types placed inside
+	/// `#[bin_serialize(par)]` structs should implement a non-allocating `skip`
+	/// so parallel field-range pre-scans do not materialize transient values.
 	#[inline]
 	fn skip(reader: &mut BinReader<'_>) -> BinResult<()> {
 		if let Some(width) = Self::WIRE_WIDTH.as_fixed() {
@@ -196,7 +206,7 @@ pub trait FixedWidth: BinSerialize {
 	) -> BinResult<Self::DeserTarget> {
 		check_region_len(bytes.len(), Self::WIDTH)?;
 		let reader = BinReader::with_options(bytes, options);
-		Self::decode_region_in(bytes, &reader, reader.remaining_depth())
+		Self::decode_region_in(bytes, &reader, reader.remaining_depth(), false)
 	}
 
 	/// Decode an already delimited slot with the enclosing reader's limits.
@@ -207,8 +217,13 @@ pub trait FixedWidth: BinSerialize {
 		bytes: &[u8],
 		budget: &BinReader<'_>,
 		remaining_depth: u32,
+		par: bool,
 	) -> BinResult<Self::DeserTarget> {
-		budget.decode_region(bytes, remaining_depth, Self::deserialize)
+		if par {
+			budget.decode_region(bytes, remaining_depth, Self::deserialize_par)
+		} else {
+			budget.decode_region(bytes, remaining_depth, Self::deserialize)
+		}
 	}
 }
 
@@ -303,8 +318,22 @@ pub(crate) fn len_at_via_skip_with(
 	Ok(before - reader.remaining())
 }
 
+#[inline(always)]
+pub(crate) fn decode_fixed_or_var<T: BinSerialize>(
+	reader: &mut BinReader<'_>,
+	decode: impl FnOnce(&mut BinReader<'_>) -> BinResult<T::DeserTarget>,
+) -> BinResult<T::DeserTarget> {
+	if let Some(width) = T::WIRE_WIDTH.as_fixed() {
+		let region = reader.read_exact(width)?;
+		reader.decode_region(region, reader.remaining_depth(), decode)
+	} else {
+		decode(reader)
+	}
+}
+
+#[doc(hidden)]
 #[inline]
-pub(crate) fn check_region_len(actual: usize, expected: usize) -> BinResult<()> {
+pub fn check_region_len(actual: usize, expected: usize) -> BinResult<()> {
 	if actual != expected {
 		return Err(BinError::InvalidRegionLength { expected, actual });
 	}
@@ -499,6 +528,11 @@ pub trait SequenceColumnExt<T: BinSerialize>: sealed::Sealed {
 	/// Marks raw byte-slice bulk extension (`u8`), where standalone nested
 	/// vectors (`Vec<Vec<u8>>`) prefer `extend_from_slice` over `VecDirect`.
 	const HAS_BULK_SLICE_EXTEND: bool = false;
+	/// `true` when [`Self::deserialize_column_par`] can spawn parallel column
+	/// work beyond what [`Self::open_par_cursor`] already performs (currently
+	/// `String` columns when `parallel` is enabled, and columnar containers
+	/// wrapping them).
+	const HAS_PARALLEL_COLUMN_DECODE: bool = false;
 
 	fn open_cursor<'a>(
 		reader: &mut BinReader<'a>,
@@ -774,10 +808,26 @@ pub trait UnitEnumColumn: BinSerialize<DeserTarget = Self> + Sized {
 #[inline(always)]
 pub fn assert_send<T: Send>() {}
 
+pub(crate) const PARALLEL_MIN_WIRE_BYTES: usize = 128 * 1024;
+
+#[inline(always)]
+pub(crate) fn can_parallelize_bytes(remaining_wire_bytes: usize) -> bool {
+	#[cfg(feature = "parallel")]
+	{
+		remaining_wire_bytes >= PARALLEL_MIN_WIRE_BYTES
+			&& rayon::current_num_threads() > 1
+	}
+	#[cfg(not(feature = "parallel"))]
+	{
+		let _ = remaining_wire_bytes;
+		false
+	}
+}
+
 #[cfg(feature = "parallel")]
 #[inline]
 fn parallel_chunk_size(count: usize, wire_bytes: usize) -> Option<usize> {
-	if count < 512 || wire_bytes < 128 * 1024 {
+	if count < 512 || wire_bytes < PARALLEL_MIN_WIRE_BYTES {
 		return None;
 	}
 	let threads = rayon::current_num_threads();
@@ -940,7 +990,7 @@ pub trait BinaryArrayAlgorithm<T: BinSerialize, const N: usize> {
 			return reader.skip(width);
 		}
 		for _ in 0..N {
-			skip_value_checked::<T>(reader)?;
+			T::skip(reader)?;
 		}
 		Ok(())
 	}
@@ -965,11 +1015,16 @@ pub trait BinaryArrayAlgorithm<T: BinSerialize, const N: usize> {
 		bytes: &[u8],
 		budget: &BinReader<'_>,
 		remaining_depth: u32,
+		par: bool,
 	) -> BinResult<[T::DeserTarget; N]>
 	where
 		T: FixedWidth,
 	{
-		budget.decode_region(bytes, remaining_depth, Self::deserialize)
+		if par {
+			budget.decode_region(bytes, remaining_depth, Self::deserialize_par)
+		} else {
+			budget.decode_region(bytes, remaining_depth, Self::deserialize)
+		}
 	}
 
 	#[inline]
@@ -993,7 +1048,7 @@ pub trait BinaryArrayAlgorithm<T: BinSerialize, const N: usize> {
 			.ok_or(BinError::LengthOverflow(N as u64))?;
 		check_region_len(bytes.len(), expected)?;
 		let reader = BinReader::with_options(bytes, options);
-		Self::decode_region_in(bytes, &reader, reader.remaining_depth())
+		Self::decode_region_in(bytes, &reader, reader.remaining_depth(), false)
 	}
 }
 
@@ -1011,7 +1066,8 @@ pub trait BinReflect {
 	where
 		Self: Sized;
 
-	/// Stringified Rust type name of the field or variant payload at `index`.
+	/// Stringified Rust type name of the struct field at `index`, or the
+	/// qualified variant path (`module::Enum::Variant`) for enums.
 	fn field_type_name(index: usize) -> Option<&'static str>
 	where
 		Self: Sized;
@@ -1197,6 +1253,9 @@ impl<T> std::fmt::Debug for BinDeserializePromise<T> {
 #[cfg(feature = "parallel")]
 impl<T> BinDeserializePromise<T> {
 	/// Non-blocking poll for the deserialized result.
+	///
+	/// Returns `None` both while the background task is still pending and after
+	/// the result has already been taken.
 	pub fn try_take(&mut self) -> Option<BinResult<T>> {
 		let receiver = self.receiver.as_ref()?;
 		match receiver.try_recv() {
@@ -1254,6 +1313,9 @@ impl<T> BinDeserializePromise<T> {
 /// Spawns deserialization of `&bytes[range]` onto the current Rayon thread pool
 /// (or the global pool when called outside Rayon) using
 /// [`DecodeOptions::DEFAULT`].
+///
+/// Each spawned range decodes sequentially via [`from_bytes_with`] so decoding
+/// many ranges concurrently does not oversubscribe the Rayon pool.
 #[cfg(feature = "parallel")]
 pub fn spawn_deserialize_range<T>(
 	bytes: Arc<[u8]>,
@@ -1268,6 +1330,9 @@ where
 /// Spawns deserialization of `&bytes[range]` onto the current Rayon thread pool
 /// (or the global pool when called outside Rayon) using the supplied
 /// [`DecodeOptions`].
+///
+/// Each spawned range decodes sequentially via [`from_bytes_with`] so decoding
+/// many ranges concurrently does not oversubscribe the Rayon pool.
 #[cfg(feature = "parallel")]
 pub fn spawn_deserialize_range_with<T>(
 	bytes: Arc<[u8]>,

@@ -8,9 +8,9 @@ use std::mem;
 use std::ops::Range;
 
 use crate::api::{
-	BinSerialize, BinaryArrayAlgorithm, BinarySequenceAlgorithm, ColumnarSequence,
-	FixedWidth, ParColumnCursor, SequenceColumnExt, VecDequeCursor,
-	deserialize_column_scanning, sealed, skip_value_checked,
+	BinSerialize, BinaryArrayAlgorithm, BinarySequenceAlgorithm, ColumnCursor,
+	ColumnarSequence, FixedWidth, ParColumnCursor, SequenceColumnExt, VecDequeCursor,
+	decode_fixed_or_var, deserialize_column_scanning, sealed,
 };
 use crate::direct::Fallback;
 use crate::error::{BinError, BinResult};
@@ -65,6 +65,25 @@ fn split_optional_cursor<P: ParColumnCursor>(
 		let (l, r) = c.split_at(left_count, budget)?;
 		Ok((Some(l), Some(r)))
 	}
+}
+
+#[inline]
+pub(super) fn par_deque<T: BinSerialize>(
+	reader: &mut BinReader<'_>,
+	count: usize,
+) -> BinResult<VecDequeCursor<T::DeserTarget>> {
+	T::SequenceAlgorithm::deserialize_column_par(reader, count)
+		.map(|v| VecDequeCursor(v.into()))
+}
+
+#[inline]
+pub(super) fn stream_column_par<T: BinSerialize, A: SequenceColumnExt<T>>(
+	reader: &mut BinReader<'_>,
+	count: usize,
+) -> BinResult<Vec<T::DeserTarget>> {
+	A::open_par_cursor(reader, count)?
+		.into_cursor()?
+		.take_items(count, reader)
 }
 
 #[inline]
@@ -186,15 +205,7 @@ fn deserialize_array_with<T: BinSerialize, const N: usize>(
 	if const { T::WIRE_WIDTH.is_zero() && N > 1 } {
 		reader.charge_zero_width_mut(N)?;
 	}
-	if let Some(width) =
-		<StandardArrayAlgorithm as BinaryArrayAlgorithm<T, N>>::WIRE_WIDTH.as_fixed()
-	{
-		let region = reader.read_exact(width)?;
-		return reader.decode_region(region, reader.remaining_depth(), |sub| {
-			try_init_array(|_| decode(sub))
-		});
-	}
-	try_init_array(|_| decode(reader))
+	decode_fixed_or_var::<[T; N]>(reader, |sub| try_init_array(|_| decode(sub)))
 }
 
 /// The default fixed-length array algorithm.
@@ -235,7 +246,7 @@ impl<T: BinSerialize, const N: usize> BinaryArrayAlgorithm<T, N>
 			return reader.skip(width);
 		}
 		for _ in 0..N {
-			skip_value_checked::<T>(reader)?;
+			T::skip(reader)?;
 		}
 		Ok(())
 	}
@@ -268,6 +279,7 @@ impl<T: BinSerialize, const N: usize> BinaryArrayAlgorithm<T, N>
 		bytes: &[u8],
 		budget: &BinReader<'_>,
 		remaining_depth: u32,
+		par: bool,
 	) -> BinResult<[T::DeserTarget; N]>
 	where
 		T: FixedWidth,
@@ -278,7 +290,7 @@ impl<T: BinSerialize, const N: usize> BinaryArrayAlgorithm<T, N>
 		}
 		try_init_array(|i| {
 			let slot = &bytes[i * T::WIDTH..(i + 1) * T::WIDTH];
-			T::decode_region_in(slot, budget, remaining_depth)
+			T::decode_region_in(slot, budget, remaining_depth, par)
 		})
 	}
 }

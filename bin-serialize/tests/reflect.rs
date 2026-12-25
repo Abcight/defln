@@ -1,3 +1,5 @@
+use std::error::Error;
+
 use bin_serialize::{
 	BinError, BinFormat, BinReflect, BinReflectError, from_bytes, to_bytes,
 };
@@ -6,27 +8,81 @@ use bin_serialize::{
 struct ReflectSample {
 	id: u32,
 	name: String,
+	#[bin_serialize(skip)]
+	#[bin_reflect(skip)]
+	transient: Option<String>,
 }
+
+#[derive(Debug, Clone, PartialEq, BinFormat)]
+struct TupleSkipReflect(
+	u32,
+	#[bin_serialize(skip)]
+	#[bin_reflect(skip)]
+	String,
+	bool,
+);
+
+#[derive(Debug, Clone, PartialEq, BinFormat)]
+struct UnitReflected;
 
 #[test]
 fn bin_format_derives_serialize_and_reflect() {
 	let mut sample = ReflectSample {
 		id: 7,
 		name: String::from("alpha"),
+		transient: Some(String::from("runtime")),
 	};
 
 	assert_eq!(ReflectSample::field_count(), 2);
 	assert_eq!(ReflectSample::field_name(0), Some("id"));
 	assert_eq!(ReflectSample::field_type_name(1), Some("String"));
+	assert_eq!(ReflectSample::field_name(2), None);
+	assert_eq!(sample.active_variant(), None);
 
 	let mut field = Vec::new();
 	sample.get_field(0, &mut field).expect("get id field");
 	assert_eq!(from_bytes::<u32>(&field), Ok(7));
-
-	let replacement = to_bytes(&42u32);
-	sample.set_field(0, &replacement).expect("set id field");
+	sample.set_field(0, &to_bytes(&42u32)).expect("set id");
 	assert_eq!(sample.id, 42);
-	assert_eq!(from_bytes::<ReflectSample>(&to_bytes(&sample)), Ok(sample));
+	assert_eq!(
+		from_bytes::<ReflectSample>(&to_bytes(&sample)),
+		Ok(ReflectSample {
+			transient: None,
+			..sample
+		})
+	);
+
+	// Tuple struct with skipped middle field + unit struct + error paths.
+	assert_eq!(TupleSkipReflect::field_count(), 2);
+	assert_eq!(TupleSkipReflect::field_name(0), Some("0"));
+	assert_eq!(TupleSkipReflect::field_name(1), Some("2"));
+	let mut tuple = TupleSkipReflect(7, String::new(), true);
+	tuple.set_field(0, &to_bytes(&99u32)).unwrap();
+	assert_eq!(tuple.0, 99);
+	assert_eq!(
+		tuple.get_field(2, &mut field),
+		Err(BinReflectError::InvalidField { index: 2 })
+	);
+	assert!(matches!(
+		tuple.set_field(0, &[1, 2]),
+		Err(BinReflectError::Deserialize(BinError::UnexpectedEof { .. }))
+	));
+
+	assert_eq!(UnitReflected::field_count(), 0);
+	assert_eq!(
+		UnitReflected.get_field(0, &mut field),
+		Err(BinReflectError::InvalidField { index: 0 })
+	);
+	assert!(
+		BinReflectError::InvalidField { index: 3 }
+			.source()
+			.is_none()
+	);
+	assert!(
+		BinReflectError::from(BinError::InvalidUtf8)
+			.source()
+			.is_some()
+	);
 }
 
 #[derive(Debug, Clone, PartialEq, BinFormat)]

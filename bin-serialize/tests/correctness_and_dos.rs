@@ -655,17 +655,63 @@ fn spawn_deserialize_range_rejects_invalid_ranges() {
 }
 
 #[test]
-fn packed_bool_array_ignores_unused_padding_bits() {
+fn bit_packed_bitmaps_reject_nonzero_padding_bits() {
+	fn assert_dirty<T: BinSerialize>(bytes: &[u8]) {
+		assert!(matches!(
+			from_bytes::<T>(bytes),
+			Err(BinError::InvalidValue { .. })
+		));
+		assert!(matches!(
+			from_bytes_par::<T>(bytes),
+			Err(BinError::InvalidValue { .. })
+		));
+	}
 	let expected = [
 		false, true, false, true, false, true, false, true, true, true,
 	];
 	let clean = [0b1010_1010u8, 0b0000_0011u8];
 	let dirty = [0b1010_1010u8, 0b1111_1111u8];
 	assert_eq!(from_bytes::<[bool; 10]>(&clean), Ok(expected));
-	assert_eq!(from_bytes::<[bool; 10]>(&dirty), Ok(expected));
-	assert_eq!(
+	assert_dirty::<[bool; 10]>(&dirty);
+	assert!(matches!(
 		<[bool; 10] as FixedWidth>::decode_region(&dirty),
-		Ok(expected)
+		Err(BinError::InvalidValue { .. })
+	));
+	assert_dirty::<Vec<bool>>(&[3, 0b0000_1101]);
+	assert_dirty::<Vec<Option<u8>>>(&[3, 0b0000_1001, 42]);
+	assert_dirty::<Vec<Result<u8, u8>>>(&[3, 0b0000_1001, 1, 2, 3]);
+	assert!(matches!(
+		Vec::<Option<u8>>::serialized_len_at(&[3, 0b0000_1001, 42], 0),
+		Err(BinError::InvalidValue { .. })
+	));
+}
+
+#[test]
+fn empty_enum_compiles_for_serialize_and_reflect_and_validates_tags() {
+	#[derive(Debug, PartialEq, Eq, bin_serialize::BinFormat)]
+	enum Empty {}
+
+	assert_eq!(<Empty as bin_serialize::BinReflect>::field_count(), 0);
+	assert_eq!(to_bytes(&Vec::<Empty>::new()), vec![0]);
+	assert_eq!(from_bytes::<Vec<Empty>>(&[0]), Ok(Vec::new()));
+	assert_eq!(from_bytes_par::<Vec<Empty>>(&[0]), Ok(Vec::new()));
+	for (input, is_eof) in [(&[1][..], true), (&[1, 42][..], false)] {
+		let res = from_bytes::<Vec<Empty>>(input);
+		if is_eof {
+			assert!(matches!(
+				res,
+				Err(BinError::UnexpectedEof {
+					needed: 1,
+					remaining: 0
+				})
+			));
+		} else {
+			assert!(matches!(res, Err(BinError::InvalidEnumTag { tag: 42, .. })));
+		}
+	}
+	assert_eq!(
+		Vec::<Empty>::serialized_len_at(&[1, 0x40, 0x01], 0),
+		Err(BinError::NonCanonicalLength(1))
 	);
 }
 

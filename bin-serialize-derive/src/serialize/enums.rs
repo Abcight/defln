@@ -8,6 +8,14 @@ use crate::attrs::reject_enum_field_attrs;
 
 use super::{SerializeMethods, deserialize_field_expr, skip_field_stmt};
 
+fn match_ref(expr: TokenStream, arms: &[TokenStream]) -> TokenStream {
+	if arms.is_empty() {
+		quote! { match *(#expr) {} }
+	} else {
+		quote! { match #expr { #(#arms,)* } }
+	}
+}
+
 fn emit_tag_dispatch(crate_path: &Path, arms: &[TokenStream]) -> TokenStream {
 	quote! {
 		let tag = #crate_path::__private::read_varint_u32(reader)?;
@@ -160,8 +168,8 @@ pub(crate) fn expand_enum_serialize(
 	Ok(SerializeMethods {
 		sequence_algorithm,
 		wire_width: quote! { #crate_path::WireWidth::Variable },
-		serialize: quote! { match self { #(#serialize_arms,)* } },
-		serialized_len: quote! { match self { #(#len_arms,)* } },
+		serialize: match_ref(quote! { self }, &serialize_arms),
+		serialized_len: match_ref(quote! { self }, &len_arms),
 		skip: emit_tag_dispatch(crate_path, &skip_arms),
 		deserialize: emit_tag_dispatch(crate_path, &deserialize_arms),
 		deserialize_par: emit_tag_dispatch(crate_path, &deserialize_par_arms),
@@ -368,25 +376,35 @@ fn emit_enum_direct_serialize(
 			};
 		}
 	});
-	let scatter_arms = variants.iter().map(|v| {
-		let pat = &v.direct_pat;
-		let write_tag = if all_tags_1byte {
-			let tag_u8 = v.wire_tag as u8;
-			quote! { __bin_tag_writer.write_u8(#tag_u8); }
-		} else {
-			let tag_usize = v.wire_tag as usize;
-			quote! { __bin_tag_writer.write_quic_len(#tag_usize); }
-		};
-		let writes = v.fields.iter().map(|f| {
-			let (d, w, bind) = (&f.direct_ext, &f.writer, &f.bind);
-			quote! { #d::write_one(&mut #w, #bind); }
-		});
-		quote! { #pat => { #write_tag #(#writes)* } }
-	});
+	let scatter_arms: Vec<_> = variants
+		.iter()
+		.map(|v| {
+			let pat = &v.direct_pat;
+			let write_tag = if all_tags_1byte {
+				let tag_u8 = v.wire_tag as u8;
+				quote! { __bin_tag_writer.write_u8(#tag_u8); }
+			} else {
+				let tag_usize = v.wire_tag as usize;
+				quote! { __bin_tag_writer.write_quic_len(#tag_usize); }
+			};
+			let writes = v.fields.iter().map(|f| {
+				let (d, w, bind) = (&f.direct_ext, &f.writer, &f.bind);
+				quote! { #d::write_one(&mut #w, #bind); }
+			});
+			quote! { #pat => { #write_tag #(#writes)* } }
+		})
+		.collect();
 	let writer_finishes = all_fields.iter().map(|f| {
 		let w = &f.writer;
 		quote! { #crate_path::__private::Finish::finish(#w); }
 	});
+
+	let match_vidx_and_tag =
+		match_ref(quote! { __bin_item }, item_to_vidx_and_tag_arms);
+	let match_scatter = match_ref(
+		quote! { ::std::borrow::Borrow::<Self>::borrow(__bin_raw) },
+		&scatter_arms,
+	);
 
 	quote! {
 		if const { true #(#checks)* } {
@@ -395,7 +413,7 @@ fn emit_enum_direct_serialize(
 			let mut __bin_tag_len: usize = if #all_tags_1byte { __bin_count } else { 0 };
 			for __bin_raw in values {
 				let __bin_item: &Self = ::std::borrow::Borrow::borrow(__bin_raw);
-				let (__bin_idx, __bin_wire_tag) = match __bin_item { #(#item_to_vidx_and_tag_arms,)* };
+				let (__bin_idx, __bin_wire_tag): (usize, u32) = #match_vidx_and_tag;
 				__bin_counts[__bin_idx] += 1;
 				if !#all_tags_1byte {
 					__bin_tag_len += #crate_path::__private::serialized_varint_u64_len(u64::from(__bin_wire_tag));
@@ -413,7 +431,7 @@ fn emit_enum_direct_serialize(
 				let mut __bin_tag_writer = __bin_region.take_prefix(__bin_tag_len).into_writer();
 				#(#writer_inits)*
 				for __bin_raw in values {
-					match ::std::borrow::Borrow::borrow(__bin_raw) { #(#scatter_arms,)* }
+					#match_scatter
 				}
 				__bin_tag_writer.finish();
 				#(#writer_finishes)*
@@ -476,35 +494,6 @@ fn expand_enum_columnar(
 	let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
 	let variant_count = data.variants.len();
 
-	if variant_count == 0 {
-		let empty_err = quote! {
-			::std::result::Result::Err(#crate_path::BinError::InvalidEnumTag {
-				type_name: ::std::any::type_name::<Self>(),
-				tag: 0,
-			})
-		};
-		return quote! {
-			#[allow(unused_variables, unused_mut)]
-			impl #impl_generics #crate_path::__private::ColumnarSequence for #type_ident #ty_generics #where_clause {
-				fn serialize_column_items<__BinS: ::std::borrow::Borrow<Self>>(
-					values: &[__BinS], with_len: bool, buffer: &mut ::std::vec::Vec<u8>,
-				) {
-					if with_len { #crate_path::__private::write_len(buffer, values.len()); }
-				}
-				fn column_serialized_len<'__bin_a, __BinI>(_values: __BinI, _count: usize) -> usize
-				where Self: '__bin_a, __BinI: ::std::iter::Iterator<Item = &'__bin_a Self> + ::std::clone::Clone { 0 }
-				fn skip_column(_reader: &mut #crate_path::BinReader<'_>, count: usize) -> #crate_path::BinResult<()> {
-					if count == 0 { ::std::result::Result::Ok(()) } else { #empty_err }
-				}
-				fn deserialize_column_range(
-					_reader: &mut #crate_path::BinReader<'_>, count: usize, _range: ::std::ops::Range<usize>,
-				) -> #crate_path::BinResult<::std::vec::Vec<Self>> {
-					if count == 0 { ::std::result::Result::Ok(::std::vec::Vec::new()) } else { #empty_err }
-				}
-			}
-		};
-	}
-
 	let all_tags_1byte = variant_tags.iter().all(|&t| t <= 63);
 	let tags_are_identity =
 		variant_tags.iter().enumerate().all(|(i, &t)| i as u32 == t);
@@ -518,7 +507,9 @@ fn expand_enum_columnar(
 		})
 		.collect();
 
-	let map_tag_fn = if tags_are_identity {
+	let map_tag_fn = if variant_count == 0 {
+		quote! { |_| ::std::option::Option::None }
+	} else if tags_are_identity {
 		quote! {
 			|__bin_t: u32| ((__bin_t as usize) < #variant_count).then_some(__bin_t as usize)
 		}
@@ -641,6 +632,13 @@ fn expand_enum_columnar(
 		quote! { deserialize_column_par },
 	);
 
+	let match_raw_vidx_and_tag = match_ref(
+		quote! { ::std::borrow::Borrow::<Self>::borrow(__bin_raw) },
+		&item_to_vidx_and_tag_arms,
+	);
+	let match_item_vidx_and_tag =
+		match_ref(quote! { __bin_item }, &item_to_vidx_and_tag_arms);
+
 	quote! {
 		#[allow(unused_variables, unused_mut, unreachable_patterns, unreachable_code)]
 		impl #impl_generics #crate_path::__private::ColumnarSequence for #type_ident #ty_generics #where_clause {
@@ -671,9 +669,7 @@ fn expand_enum_columnar(
 				}
 				let mut __bin_counts = [0usize; #variant_count];
 				for __bin_raw in values {
-					let (__bin_idx, __bin_wire_tag) = match ::std::borrow::Borrow::borrow(__bin_raw) {
-						#(#item_to_vidx_and_tag_arms,)*
-					};
+					let (__bin_idx, __bin_wire_tag): (usize, u32) = #match_raw_vidx_and_tag;
 					__bin_counts[__bin_idx] += 1;
 					if #all_tags_1byte {
 						buffer.push(__bin_wire_tag as u8);
@@ -692,9 +688,7 @@ fn expand_enum_columnar(
 				let mut __bin_counts = [0usize; #variant_count];
 				let mut __bin_total: usize = if #all_tags_1byte { __bin_count } else { 0 };
 				for __bin_item in values.clone() {
-					let (__bin_idx, __bin_wire_tag) = match __bin_item {
-						#(#item_to_vidx_and_tag_arms,)*
-					};
+					let (__bin_idx, __bin_wire_tag): (usize, u32) = #match_item_vidx_and_tag;
 					__bin_counts[__bin_idx] += 1;
 					if !#all_tags_1byte {
 						__bin_total += #crate_path::__private::serialized_varint_u64_len(u64::from(__bin_wire_tag));

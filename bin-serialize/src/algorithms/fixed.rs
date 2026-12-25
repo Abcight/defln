@@ -127,11 +127,7 @@ impl<'a, T: FixedWidth> FixedCursor<'a, T> {
 		bytes: &[u8],
 		budget: &BinReader<'_>,
 	) -> BinResult<T::DeserTarget> {
-		if self.use_par {
-			budget.decode_region(bytes, self.remaining_depth, T::deserialize_par)
-		} else {
-			T::decode_region_in(bytes, budget, self.remaining_depth)
-		}
+		T::decode_region_in(bytes, budget, self.remaining_depth, self.use_par)
 	}
 }
 
@@ -178,11 +174,11 @@ impl<T: FixedWidth> ColumnCursor for FixedCursor<'_, T> {
 		let out = budget.alloc_vec_mut(count)?;
 		if self.use_par {
 			decode_slots::<T>(payload, count, out, |slot| {
-				budget.decode_region(slot, depth, T::deserialize_par)
+				T::decode_region_in(slot, budget, depth, true)
 			})
 		} else {
 			decode_slots::<T>(payload, count, out, |slot| {
-				T::decode_region_in(slot, budget, depth)
+				T::decode_region_in(slot, budget, depth, false)
 			})
 		}
 	}
@@ -548,11 +544,35 @@ fn unpack_bools_into(bytes: &[u8], out: &mut [bool]) {
 	}
 }
 
+#[cold]
+#[inline(never)]
+fn non_zero_bitmap_padding(type_name: &'static str) -> BinError {
+	BinError::InvalidValue {
+		type_name,
+		detail: "non-zero padding bits in bit-packed bitmap",
+	}
+}
+
+/// Validates that any unused high bits in the final byte of a bit-packed bitmap are zero.
+#[inline(always)]
+pub(super) fn validate_bitmap_padding(
+	bitmap: &[u8],
+	bit_count: usize,
+	type_name: &'static str,
+) -> BinResult<()> {
+	let rem = bit_count % 8;
+	if rem != 0 && (bitmap[bit_count / 8] >> rem) != 0 {
+		return Err(non_zero_bitmap_padding(type_name));
+	}
+	Ok(())
+}
+
 #[inline]
-fn decode_packed_bools<const N: usize>(bytes: &[u8]) -> [bool; N] {
+fn decode_packed_bools<const N: usize>(bytes: &[u8]) -> BinResult<[bool; N]> {
+	validate_bitmap_padding(bytes, N, std::any::type_name::<[bool; N]>())?;
 	let mut out = [false; N];
 	unpack_bools_into(bytes, &mut out);
-	out
+	Ok(out)
 }
 
 /// Bit-packed array algorithm for `[bool; N]`.
@@ -579,9 +599,7 @@ impl<const N: usize> BinaryArrayAlgorithm<bool, N> for PackedBoolArrayAlgorithm 
 
 	#[inline]
 	fn deserialize(reader: &mut BinReader<'_>) -> BinResult<[bool; N]> {
-		Ok(decode_packed_bools(
-			reader.read_exact(const { N.div_ceil(8) })?,
-		))
+		decode_packed_bools(reader.read_exact(const { N.div_ceil(8) })?)
 	}
 
 	#[inline]
@@ -601,6 +619,7 @@ impl<const N: usize> BinaryArrayAlgorithm<bool, N> for PackedBoolArrayAlgorithm 
 		bytes: &[u8],
 		_budget: &BinReader<'_>,
 		_remaining_depth: u32,
+		_par: bool,
 	) -> BinResult<[bool; N]> {
 		<Self as BinaryArrayAlgorithm<bool, N>>::decode_region(bytes)
 	}
@@ -608,7 +627,7 @@ impl<const N: usize> BinaryArrayAlgorithm<bool, N> for PackedBoolArrayAlgorithm 
 	#[inline]
 	fn decode_region(bytes: &[u8]) -> BinResult<[bool; N]> {
 		crate::api::check_region_len(bytes.len(), N.div_ceil(8))?;
-		Ok(decode_packed_bools(bytes))
+		decode_packed_bools(bytes)
 	}
 }
 
@@ -837,10 +856,9 @@ impl SequenceColumnExt<bool> for PackedBoolSequenceAlgorithm {
 		count: usize,
 		range: Range<usize>,
 	) -> BinResult<Self::Cursor<'a>> {
-		Ok(BitmapCursor::new(
-			reader.read_exact(count.div_ceil(8))?,
-			range,
-		))
+		let bitmap = reader.read_exact(count.div_ceil(8))?;
+		validate_bitmap_padding(bitmap, count, "[bool]")?;
+		Ok(BitmapCursor::new(bitmap, range))
 	}
 
 	fn serialize_column<'a, I>(values: I, count: usize, buffer: &mut Vec<u8>)

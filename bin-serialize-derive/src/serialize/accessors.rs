@@ -107,7 +107,7 @@ pub(super) fn expand_field_accessors_impl(
 		}
 		let current_active_pos = active_pos;
 		active_pos += 1;
-		if field_options[index].no_accessor {
+		if field_options[index].no_accessor.is_some() {
 			continue;
 		}
 		let vis = effective_accessor_vis(&input.vis, &field.vis);
@@ -253,11 +253,11 @@ pub(super) fn expand_field_accessors_impl(
 					options: #crate_path::DecodeOptions,
 				) -> #crate_path::BinResult<::std::vec::Vec<#ty>> {
 					let mut reader = #crate_path::BinReader::with_options(bytes, options);
-					let count = Self::__bin_prepare_column(&mut reader)?;
+					let mut guard = reader.enter_nested()?;
+					let count = Self::__bin_prepare_column(&mut guard)?;
 					if count == 0 {
 						return ::std::result::Result::Ok(::std::vec::Vec::new());
 					}
-					let mut guard = reader.enter_nested()?;
 					Self::__bin_seek_column::<#index>(&mut guard, count, #target_fixed)?;
 					<#target_seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::deserialize_column(
 						&mut guard,
@@ -298,47 +298,31 @@ pub(super) fn expand_field_accessors_impl(
 			crate_path,
 			active_fields.iter().map(|(_, ty)| *ty),
 		);
-		let fixed_field_skips = active_fields.iter().map(|(idx, ty)| {
-			let is_fixed = field_is_fixed(crate_path, ty);
-			quote! {
-				if (!target_fixed || #idx < __BIN_TARGET) && #is_fixed {
-					<#ty as #crate_path::BinSerialize>::skip(reader)?;
+		let emit_seek_body =
+			|emit_skip: &dyn Fn(&Type) -> proc_macro2::TokenStream| {
+				let fixed_skips = active_fields.iter().map(|(idx, ty)| {
+					let is_fixed = field_is_fixed(crate_path, ty);
+					let skip = emit_skip(ty);
+					quote! { if (!target_fixed || #idx < __BIN_TARGET) && #is_fixed { #skip } }
+				});
+				let var_skips = active_fields.iter().map(|(idx, ty)| {
+					let is_fixed = field_is_fixed(crate_path, ty);
+					let skip = emit_skip(ty);
+					quote! { if #idx < __BIN_TARGET && !#is_fixed { #skip } }
+				});
+				quote! {
+					#(#fixed_skips)*
+					if !target_fixed { #(#var_skips)* }
+					::std::result::Result::Ok(())
 				}
-			}
+			};
+		let seek_field_body = emit_seek_body(&|ty| {
+			quote! { <#ty as #crate_path::BinSerialize>::skip(reader)?; }
 		});
-		let var_field_skips = active_fields.iter().map(|(idx, ty)| {
-			let is_fixed = field_is_fixed(crate_path, ty);
-			quote! {
-				if #idx < __BIN_TARGET && !#is_fixed {
-					<#ty as #crate_path::BinSerialize>::skip(reader)?;
-				}
-			}
-		});
-		let fixed_col_skips = active_fields.iter().map(|(idx, ty)| {
-			let is_fixed = field_is_fixed(crate_path, ty);
+		let seek_col_body = emit_seek_body(&|ty| {
 			let seq_alg =
 				quote! { <#ty as #crate_path::BinSerialize>::SequenceAlgorithm };
-			quote! {
-				if (!target_fixed || #idx < __BIN_TARGET) && #is_fixed {
-					<#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::skip_column(
-						reader,
-						count,
-					)?;
-				}
-			}
-		});
-		let var_col_skips = active_fields.iter().map(|(idx, ty)| {
-			let is_fixed = field_is_fixed(crate_path, ty);
-			let seq_alg =
-				quote! { <#ty as #crate_path::BinSerialize>::SequenceAlgorithm };
-			quote! {
-				if #idx < __BIN_TARGET && !#is_fixed {
-					<#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::skip_column(
-						reader,
-						count,
-					)?;
-				}
-			}
+			quote! { <#seq_alg as #crate_path::__private::SequenceColumnExt<#ty>>::skip_column(reader, count)?; }
 		});
 		quote! {
 			#[inline(always)]
@@ -347,11 +331,7 @@ pub(super) fn expand_field_accessors_impl(
 				reader: &mut #crate_path::BinReader<'_>,
 				target_fixed: bool,
 			) -> #crate_path::BinResult<()> {
-				#(#fixed_field_skips)*
-				if !target_fixed {
-					#(#var_field_skips)*
-				}
-				::std::result::Result::Ok(())
+				#seek_field_body
 			}
 
 			#[inline]
@@ -380,11 +360,7 @@ pub(super) fn expand_field_accessors_impl(
 				count: usize,
 				target_fixed: bool,
 			) -> #crate_path::BinResult<()> {
-				#(#fixed_col_skips)*
-				if !target_fixed {
-					#(#var_col_skips)*
-				}
-				::std::result::Result::Ok(())
+				#seek_col_body
 			}
 		}
 	} else {

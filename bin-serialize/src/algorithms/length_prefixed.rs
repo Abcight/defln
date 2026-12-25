@@ -4,8 +4,8 @@ use std::ops::Range;
 
 use crate::api::{
 	BinSerialize, BinaryArrayAlgorithm, BinarySequenceAlgorithm, ColumnCursor,
-	ParColumnCursor, SequenceColumnExt, VecDequeCursor, collect_cursor,
-	decode_column_cursor_par, sealed,
+	ParColumnCursor, SequenceColumnExt, collect_cursor, decode_column_cursor_par,
+	sealed,
 };
 use crate::direct::{
 	DirectEncode, DirectLayout, LengthWriter, Lengths, OutputRegion, SliceWriter,
@@ -19,8 +19,8 @@ use crate::format::{
 use crate::reader::BinReader;
 
 use super::{
-	ScanningSequenceAlgorithm, open_inner_range, split_optional_cursor,
-	try_init_array,
+	ScanningSequenceAlgorithm, open_inner_range, par_deque, split_optional_cursor,
+	stream_column_par, try_init_array,
 };
 
 // ---------------------------------------------------------------------------
@@ -284,21 +284,14 @@ impl SequenceColumnExt<String> for StringCollectionAlgorithm {
 	type ParCursor<'a> = RawStringCursor<'a>;
 	type Direct = Lengths;
 	type ArraySequenceAlgorithm<const N: usize> = ScanningSequenceAlgorithm;
+	const HAS_PARALLEL_COLUMN_DECODE: bool = cfg!(feature = "parallel");
 
 	#[inline]
 	fn open_cursor<'a>(
 		reader: &mut BinReader<'a>,
 		count: usize,
 	) -> BinResult<Self::Cursor<'a>> {
-		let (lengths_bytes, payload_len) = scan_lengths(reader, count)?;
-		let payload = reader.read_exact(payload_len)?;
-		let rest = validate_utf8(payload)?;
-		reader.charge_memory_mut(payload_len)?;
-		Ok(StringCursor {
-			all_1byte: lengths_bytes.len() == count,
-			lengths: lengths_bytes,
-			rest,
-		})
+		Self::open_par_cursor(reader, count)?.into_cursor()
 	}
 
 	#[inline]
@@ -324,12 +317,12 @@ impl SequenceColumnExt<String> for StringCollectionAlgorithm {
 		let (selected_lens, all_1byte, payload_len, byte_range) =
 			scan_lengths_range(reader, count, range)?;
 		let payload = reader.read_exact(payload_len)?;
+		reader.charge_memory_mut(byte_range.len())?;
 		let rest = if byte_range.is_empty() {
 			""
 		} else {
 			validate_utf8(&payload[byte_range.clone()])?
 		};
-		reader.charge_memory_mut(byte_range.len())?;
 		Ok(StringCursor {
 			lengths: selected_lens,
 			all_1byte,
@@ -669,6 +662,8 @@ impl<T: BinSerialize> SequenceColumnExt<Vec<T>> for ColumnarVecAlgorithm {
 		VecCursor<'a, <T::SequenceAlgorithm as SequenceColumnExt<T>>::ParCursor<'a>>;
 	type Direct = VecDirect<T>;
 	type ArraySequenceAlgorithm<const N: usize> = ScanningSequenceAlgorithm;
+	const HAS_PARALLEL_COLUMN_DECODE: bool =
+		<T::SequenceAlgorithm as SequenceColumnExt<T>>::HAS_PARALLEL_COLUMN_DECODE;
 
 	#[inline]
 	fn open_cursor<'a>(
@@ -713,11 +708,13 @@ impl<T: BinSerialize> SequenceColumnExt<Vec<T>> for ColumnarVecAlgorithm {
 		reader: &mut BinReader<'_>,
 		count: usize,
 	) -> BinResult<Vec<Vec<T::DeserTarget>>> {
-		open_vec_cursor::<T, _>(reader, count, |r, n| {
-			T::SequenceAlgorithm::deserialize_column_par(r, n)
-				.map(|v| VecDequeCursor(v.into()))
-		})?
-		.take_items(count, reader)
+		if const { !T::SequenceAlgorithm::HAS_PARALLEL_COLUMN_DECODE }
+			|| !crate::api::can_parallelize_bytes(reader.remaining())
+		{
+			return stream_column_par::<Vec<T>, Self>(reader, count);
+		}
+		open_vec_cursor::<T, _>(reader, count, par_deque::<T>)?
+			.take_items(count, reader)
 	}
 
 	fn serialize_column<'a, I>(values: I, count: usize, buffer: &mut Vec<u8>)

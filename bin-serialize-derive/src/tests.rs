@@ -290,4 +290,23 @@ fn rejects_accessor_name_collisions_and_invalid_accessor_attributes() {
 		}
 	};
 	assert!(expand_bin_serialize(&raw_ok).is_ok());
+
+	assert_serialize_err(parse_quote! {
+		struct TupleAccessor(#[bin_serialize(accessor = "val")] u8);
+	});
+	assert_serialize_err(parse_quote! {
+		struct TupleNoAccessor(#[bin_serialize(no_accessor)] u8);
+	});
+	assert_serialize_err(parse_quote! {
+		struct SkipWithAccessor {
+			#[bin_serialize(skip, accessor = "val")]
+			x: u8,
+		}
+	});
+	assert_serialize_err(parse_quote! {
+		struct SkipWithNoAccessor {
+			#[bin_serialize(skip, no_accessor)]
+			x: u8,
+		}
+	});
 }
