@@ -419,24 +419,6 @@ impl<T: BinSerialize, const N: usize> BinSerialize for [T; N] {
 	}
 
 	#[inline]
-	fn serialized_len_at(bytes: &[u8], offset: usize) -> BinResult<usize> {
-		<T::ArrayAlgorithm<N> as BinaryArrayAlgorithm<T, N>>::serialized_len_at(
-			bytes, offset,
-		)
-	}
-
-	#[inline]
-	fn serialized_len_at_with(
-		bytes: &[u8],
-		offset: usize,
-		options: DecodeOptions,
-	) -> BinResult<usize> {
-		<T::ArrayAlgorithm<N> as BinaryArrayAlgorithm<T, N>>::serialized_len_at_with(
-			bytes, offset, options,
-		)
-	}
-
-	#[inline]
 	fn skip(reader: &mut BinReader<'_>) -> BinResult<()> {
 		<T::ArrayAlgorithm<N> as BinaryArrayAlgorithm<T, N>>::skip(reader)
 	}
@@ -734,7 +716,7 @@ fn serialize_iter_seq<'a, T: BinSerialize + 'a>(
 	buffer: &mut Vec<u8>,
 ) {
 	let len = iter.len();
-	if let Some(width) = T::WIRE_WIDTH.as_fixed() {
+	if let Some(width) = const { T::WIRE_WIDTH.as_fixed() } {
 		buffer.reserve(
 			serialized_len_prefix(len).saturating_add(len.saturating_mul(width)),
 		);
@@ -750,7 +732,7 @@ fn serialized_len_iter_seq<'a, T: BinSerialize + 'a>(
 ) -> usize {
 	let len = iter.len();
 	let prefix = serialized_len_prefix(len);
-	if let Some(width) = T::WIRE_WIDTH.as_fixed() {
+	if let Some(width) = const { T::WIRE_WIDTH.as_fixed() } {
 		return prefix + len * width;
 	}
 	prefix + iter.map(BinSerialize::serialized_len).sum::<usize>()
@@ -966,7 +948,7 @@ fn serialize_iter_map<'a, K: BinSerialize + 'a, V: BinSerialize + 'a>(
 	buffer: &mut Vec<u8>,
 ) {
 	let len = iter.len();
-	if let Some(entry_width) = const { pair_wire_width::<K, V>() }.as_fixed() {
+	if let Some(entry_width) = const { pair_wire_width::<K, V>().as_fixed() } {
 		buffer.reserve(
 			serialized_len_prefix(len)
 				.saturating_add(len.saturating_mul(entry_width)),
@@ -984,7 +966,7 @@ fn serialized_len_iter_map<'a, K: BinSerialize + 'a, V: BinSerialize + 'a>(
 ) -> usize {
 	let len = iter.len();
 	let prefix = serialized_len_prefix(len);
-	if let Some(entry_width) = const { pair_wire_width::<K, V>() }.as_fixed() {
+	if let Some(entry_width) = const { pair_wire_width::<K, V>().as_fixed() } {
 		return prefix + len * entry_width;
 	}
 	prefix
@@ -1063,7 +1045,7 @@ macro_rules! impl_double_bound_range {
 
 				#[inline]
 				fn serialized_len(&self) -> usize {
-					if let Some(width) = Self::WIRE_WIDTH.as_fixed() {
+					if let Some(width) = const { Self::WIRE_WIDTH.as_fixed() } {
 						return width;
 					}
 					let $s = self;
@@ -1072,7 +1054,7 @@ macro_rules! impl_double_bound_range {
 
 				#[inline]
 				fn skip(reader: &mut BinReader<'_>) -> BinResult<()> {
-					if let Some(width) = Self::WIRE_WIDTH.as_fixed() {
+					if let Some(width) = const { Self::WIRE_WIDTH.as_fixed() } {
 						return reader.skip(width);
 					}
 					T::skip(reader)?;
@@ -1374,7 +1356,7 @@ macro_rules! impl_tuple {
 			#[inline]
 			#[allow(non_snake_case)]
 			fn serialize(&self, buffer: &mut Vec<u8>) {
-				if let Some(width) = Self::WIRE_WIDTH.as_fixed() {
+				if let Some(width) = const { Self::WIRE_WIDTH.as_fixed() } {
 					buffer.reserve(width);
 				}
 				let ($($name,)+) = self;
@@ -1384,7 +1366,7 @@ macro_rules! impl_tuple {
 			#[inline]
 			#[allow(non_snake_case)]
 			fn serialized_len(&self) -> usize {
-				if let Some(width) = Self::WIRE_WIDTH.as_fixed() {
+				if let Some(width) = const { Self::WIRE_WIDTH.as_fixed() } {
 					return width;
 				}
 				let ($($name,)+) = self;
@@ -1393,7 +1375,7 @@ macro_rules! impl_tuple {
 
 			#[inline]
 			fn skip(reader: &mut BinReader<'_>) -> BinResult<()> {
-				if let Some(width) = Self::WIRE_WIDTH.as_fixed() {
+				if let Some(width) = const { Self::WIRE_WIDTH.as_fixed() } {
 					return reader.skip(width);
 				}
 				$($name::skip(reader)?;)+

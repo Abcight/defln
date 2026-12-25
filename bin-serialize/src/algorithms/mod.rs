@@ -174,7 +174,7 @@ impl<T: BinSerialize> SequenceColumnExt<T> for ScanningSequenceAlgorithm {
 impl<T: BinSerialize> BinarySequenceAlgorithm<T> for ScanningSequenceAlgorithm {
 	fn serialize(values: &[T], buffer: &mut Vec<u8>) {
 		let prefix = serialized_len_prefix(values.len());
-		let payload = match T::WIRE_WIDTH.as_fixed() {
+		let payload = match const { T::WIRE_WIDTH.as_fixed() } {
 			Some(width) => values.len().saturating_mul(width),
 			None => values
 				.len()
@@ -219,7 +219,7 @@ impl<T: BinSerialize, const N: usize> BinaryArrayAlgorithm<T, N>
 	#[inline]
 	fn serialize(values: &[T; N], buffer: &mut Vec<u8>) {
 		if let Some(width) =
-			<Self as BinaryArrayAlgorithm<T, N>>::WIRE_WIDTH.as_fixed()
+			const { <Self as BinaryArrayAlgorithm<T, N>>::WIRE_WIDTH.as_fixed() }
 		{
 			buffer.reserve(width);
 		}
@@ -231,7 +231,7 @@ impl<T: BinSerialize, const N: usize> BinaryArrayAlgorithm<T, N>
 	#[inline]
 	fn serialized_len(values: &[T; N]) -> usize {
 		if let Some(width) =
-			<Self as BinaryArrayAlgorithm<T, N>>::WIRE_WIDTH.as_fixed()
+			const { <Self as BinaryArrayAlgorithm<T, N>>::WIRE_WIDTH.as_fixed() }
 		{
 			return width;
 		}
@@ -241,7 +241,7 @@ impl<T: BinSerialize, const N: usize> BinaryArrayAlgorithm<T, N>
 	#[inline]
 	fn skip(reader: &mut BinReader<'_>) -> BinResult<()> {
 		if let Some(width) =
-			<Self as BinaryArrayAlgorithm<T, N>>::WIRE_WIDTH.as_fixed()
+			const { <Self as BinaryArrayAlgorithm<T, N>>::WIRE_WIDTH.as_fixed() }
 		{
 			return reader.skip(width);
 		}

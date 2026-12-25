@@ -72,7 +72,7 @@ fn fixed_struct_with_skip_round_trips_consistently() {
 	let bytes = to_bytes(&input);
 	assert_eq!(bytes.len(), 6);
 	assert_eq!(input.serialized_len(), 6);
-	assert_eq!(FixedWithSkip::serialized_len_at(&bytes, 0), Ok(6));
+	assert_eq!(FixedWithSkip::wire_len(&bytes), Ok(6));
 	assert_eq!(from_bytes::<FixedWithSkip>(&bytes), Ok(expected.clone()));
 	assert_eq!(
 		from_bytes_par::<FixedWithSkip>(&bytes),
@@ -213,10 +213,7 @@ fn enum_discriminants_increment_from_previous_explicit_value() {
 	for (value, expected_tag) in cases {
 		let bytes = to_bytes(&value);
 		assert_eq!(bytes[0], expected_tag as u8);
-		assert_eq!(
-			MixedDiscriminants::serialized_len_at(&bytes, 0),
-			Ok(bytes.len())
-		);
+		assert_eq!(MixedDiscriminants::wire_len(&bytes), Ok(bytes.len()));
 		assert_eq!(from_bytes::<MixedDiscriminants>(&bytes), Ok(value.clone()));
 		assert_eq!(from_bytes_par::<MixedDiscriminants>(&bytes), Ok(value));
 	}
@@ -396,10 +393,7 @@ fn derives_on_recursive_enum_and_generic_recursive_struct() {
 		RecursiveExpr::Neg(Box::new(RecursiveExpr::Lit(2))),
 	]);
 	let expr_bytes = to_bytes(&expr);
-	assert_eq!(
-		RecursiveExpr::serialized_len_at(&expr_bytes, 0),
-		Ok(expr_bytes.len())
-	);
+	assert_eq!(RecursiveExpr::wire_len(&expr_bytes), Ok(expr_bytes.len()));
 	assert_eq!(from_bytes::<RecursiveExpr>(&expr_bytes), Ok(expr.clone()));
 	assert_eq!(from_bytes_par::<RecursiveExpr>(&expr_bytes), Ok(expr));
 
@@ -533,7 +527,7 @@ fn huge_varint_lengths_do_not_oom_or_hang() {
 		assert!(from_bytes::<HashSet<u32>>(&malicious).is_err());
 		assert!(from_bytes::<BTreeSet<u32>>(&malicious).is_err());
 		assert!(from_bytes::<String>(&malicious).is_err());
-		assert!(Vec::<String>::serialized_len_at(&malicious, 0).is_err());
+		assert!(Vec::<String>::wire_len(&malicious).is_err());
 		assert!(deserialize_vec_element::<String>(&malicious, 0).is_err());
 	}
 
@@ -565,9 +559,9 @@ fn huge_varint_lengths_do_not_oom_or_hang() {
 		assert!(from_bytes::<HashMap<Tag, Tag>>(&malicious).is_err());
 		assert!(from_bytes::<BTreeMap<(), ()>>(&malicious).is_err());
 		assert!(from_bytes::<BTreeMap<Tag, Tag>>(&malicious).is_err());
-		assert!(Vec::<UnitFixed>::serialized_len_at(&malicious, 0).is_err());
-		assert!(Vec::<UnitVar>::serialized_len_at(&malicious, 0).is_err());
-		assert!(HashMap::<Tag, Tag>::serialized_len_at(&malicious, 0).is_err());
+		assert!(Vec::<UnitFixed>::wire_len(&malicious).is_err());
+		assert!(Vec::<UnitVar>::wire_len(&malicious).is_err());
+		assert!(HashMap::<Tag, Tag>::wire_len(&malicious).is_err());
 		assert!(deserialize_vec_element::<UnitVar>(&malicious, 0).is_err());
 		assert!(from_bytes::<Vec<IntermediateZeroWidth<u64>>>(&malicious).is_err());
 	}
@@ -592,38 +586,6 @@ fn huge_varint_lengths_do_not_oom_or_hang() {
 	assert_eq!(
 		from_bytes::<Vec<AllSkippedFixed>>(&to_bytes(&skipped_items)),
 		Ok(skipped_items)
-	);
-}
-
-#[test]
-fn serialized_len_at_rejects_out_of_bounds_offset_without_panicking() {
-	assert_eq!(
-		MixedDiscriminants::serialized_len_at(&[], 5),
-		Err(BinError::UnexpectedEof {
-			needed: 1,
-			remaining: 0,
-		})
-	);
-	assert_eq!(
-		UnitVar::serialized_len_at(&[], 5),
-		Err(BinError::UnexpectedEof {
-			needed: 0,
-			remaining: 0,
-		})
-	);
-	assert_eq!(
-		UnitFixed::serialized_len_at(&[], 5),
-		Err(BinError::UnexpectedEof {
-			needed: 0,
-			remaining: 0,
-		})
-	);
-	assert_eq!(
-		<[u8; 0] as BinSerialize>::serialized_len_at(&[], 5),
-		Err(BinError::UnexpectedEof {
-			needed: 0,
-			remaining: 0,
-		})
 	);
 }
 
@@ -679,7 +641,7 @@ fn bit_packed_bitmaps_reject_nonzero_padding_bits() {
 	assert_dirty::<Vec<Option<u8>>>(&[3, 0b0000_1001, 42]);
 	assert_dirty::<Vec<Result<u8, u8>>>(&[3, 0b0000_1001, 1, 2, 3]);
 	assert!(matches!(
-		Vec::<Option<u8>>::serialized_len_at(&[3, 0b0000_1001, 42], 0),
+		Vec::<Option<u8>>::wire_len(&[3, 0b0000_1001, 42]),
 		Err(BinError::InvalidValue { .. })
 	));
 }
@@ -708,7 +670,7 @@ fn empty_enum_compiles_for_serialize_and_reflect_and_validates_tags() {
 		}
 	}
 	assert_eq!(
-		Vec::<Empty>::serialized_len_at(&[1, 0x40, 0x01], 0),
+		Vec::<Empty>::wire_len(&[1, 0x40, 0x01]),
 		Err(BinError::NonCanonicalLength(1))
 	);
 }
@@ -898,7 +860,7 @@ fn deeply_nested_payloads_return_max_depth_exceeded_instead_of_stack_overflow() 
 		Err(BinError::MaxDepthExceeded)
 	);
 	assert_eq!(
-		RecursiveExpr::serialized_len_at(&deep_bytes, 0),
+		RecursiveExpr::wire_len(&deep_bytes),
 		Err(BinError::MaxDepthExceeded)
 	);
 
@@ -918,7 +880,7 @@ fn deeply_nested_payloads_return_max_depth_exceeded_instead_of_stack_overflow() 
 		Err(BinError::MaxDepthExceeded)
 	);
 	assert_eq!(
-		RecursiveExpr::serialized_len_at(&deep_all, 0),
+		RecursiveExpr::wire_len(&deep_all),
 		Err(BinError::MaxDepthExceeded)
 	);
 
@@ -932,7 +894,7 @@ fn deeply_nested_payloads_return_max_depth_exceeded_instead_of_stack_overflow() 
 		Err(BinError::MaxDepthExceeded)
 	);
 	assert_eq!(
-		RecursiveTree::<u8>::serialized_len_at(&deep_tree, 0),
+		RecursiveTree::<u8>::wire_len(&deep_tree),
 		Err(BinError::MaxDepthExceeded)
 	);
 	let mut deep_tree_vec = vec![1u8];

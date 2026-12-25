@@ -233,10 +233,7 @@ fn variable_structs_write_fixed_fields_before_the_variable_tail() {
 	};
 	let bytes = to_bytes(&message);
 	assert_eq!(bytes, [b'A', b'B', 4, 3, 2, 1, 6, 5, 2, b'o', b'k']);
-	assert_eq!(
-		FixedPrefixMessage::serialized_len_at(&bytes, 0),
-		Ok(bytes.len())
-	);
+	assert_eq!(FixedPrefixMessage::wire_len(&bytes), Ok(bytes.len()));
 	assert_eq!(
 		FixedPrefixMessage::deserialize_value(&bytes[..8]),
 		Ok(0x0102_0304)

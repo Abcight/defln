@@ -52,7 +52,7 @@ fn nested_empty_lengths_append_canonical_zeroes() {
 	let truncated = [0x80u8, 0x01];
 	assert_eq!(
 		from_bytes::<Vec<u8>>(&truncated).unwrap_err(),
-		Vec::<u8>::serialized_len_at(&truncated, 0).unwrap_err()
+		Vec::<u8>::wire_len(&truncated).unwrap_err()
 	);
 }
 
@@ -172,7 +172,7 @@ fn nested_result_projection_tracks_each_payload_bitmap() {
 		})
 		.collect();
 	let bytes = rows.to_bytes();
-	assert_eq!(Vec::<Row>::serialized_len_at(&bytes, 0), Ok(bytes.len()));
+	assert_eq!(Vec::<Row>::wire_len(&bytes), Ok(bytes.len()));
 	assert_eq!(Vec::<Row>::from_bytes(&bytes).unwrap(), rows);
 	assert_eq!(Vec::<Row>::from_bytes_par(&bytes).unwrap(), rows);
 	for (i, row) in rows.iter().enumerate() {
@@ -219,7 +219,7 @@ fn option_nested_vecs_in_derived_rows() {
 	{
 		let bytes = rows.to_bytes();
 		assert_eq!(rows.serialized_len(), bytes.len());
-		assert_eq!(Vec::<T>::serialized_len_at(&bytes, 0), Ok(bytes.len()));
+		assert_eq!(Vec::<T>::wire_len(&bytes), Ok(bytes.len()));
 		assert_eq!(Vec::<T>::from_bytes(&bytes).unwrap(), rows);
 		assert_eq!(Vec::<T>::from_bytes_par(&bytes).unwrap(), rows);
 		bytes
@@ -362,14 +362,8 @@ impl BinSerialize for ManualZeroByteVar {
 	fn serialized_len(&self) -> usize {
 		0
 	}
-	fn serialized_len_at(bytes: &[u8], offset: usize) -> BinResult<usize> {
-		if offset > bytes.len() {
-			return Err(BinError::UnexpectedEof {
-				needed: 0,
-				remaining: 0,
-			});
-		}
-		Ok(0)
+	fn skip(_reader: &mut BinReader<'_>) -> BinResult<()> {
+		Ok(())
 	}
 	fn deserialize(_reader: &mut BinReader<'_>) -> BinResult<Self> {
 		Ok(Self)
@@ -391,8 +385,8 @@ impl BinSerialize for ManualOneByteVar {
 	fn serialized_len(&self) -> usize {
 		1
 	}
-	fn serialized_len_at(bytes: &[u8], offset: usize) -> BinResult<usize> {
-		u8::serialized_len_at(bytes, offset)
+	fn skip(reader: &mut BinReader<'_>) -> BinResult<()> {
+		u8::skip(reader)
 	}
 	fn deserialize(reader: &mut BinReader<'_>) -> BinResult<Self> {
 		Ok(Self(u8::deserialize(reader)?))
@@ -408,7 +402,7 @@ fn packed_bool_column_1_2m_rows_and_suffix_independence() {
 	assert_eq!(bytes.len(), packed_len);
 	assert_eq!(rows.serialized_len(), packed_len);
 	assert_eq!(
-		<Vec<Flag> as BinSerialize>::serialized_len_at(&bytes, 0),
+		<Vec<Flag> as BinSerialize>::wire_len(&bytes),
 		Ok(packed_len)
 	);
 
@@ -485,7 +479,7 @@ fn zero_width_limits_symmetry_and_suffix_independence() {
 			Err(BinError::ZeroWidthLimitExceeded)
 		);
 		assert!(Vec::<ManualZeroByteVar>::from_bytes_prefix(input).is_err());
-		assert!(Vec::<ManualZeroByteVar>::serialized_len_at(input, 0).is_err());
+		assert!(Vec::<ManualZeroByteVar>::wire_len(input).is_err());
 	}
 
 	// Real >=1-byte unknown-width types are NOT falsely capped by MAX_ZERO_WIDTH_ELEMENTS.
@@ -510,7 +504,7 @@ fn nested_zero_width_vecs_decode_budget_enforcement() {
 	let mut rows = vec![vec![(); left], vec![(); right]];
 	let bytes = rows.to_bytes();
 	assert_eq!(rows.serialized_len(), bytes.len());
-	assert_eq!(Rows::serialized_len_at(&bytes, 0), Ok(bytes.len()));
+	assert_eq!(Rows::wire_len(&bytes), Ok(bytes.len()));
 	assert_eq!(Rows::from_bytes(&bytes).unwrap(), rows);
 	assert_eq!(
 		deserialize_vec_element::<Vec<()>>(&bytes, 1).unwrap().len(),
@@ -527,7 +521,7 @@ fn nested_zero_width_vecs_decode_budget_enforcement() {
 	}
 	assert_eq!(bytes, expected);
 	for err in [
-		Rows::serialized_len_at(&bytes, 0).unwrap_err(),
+		Rows::wire_len(&bytes).unwrap_err(),
 		Rows::from_bytes(&bytes).unwrap_err(),
 		Rows::from_bytes_par(&bytes).unwrap_err(),
 		deserialize_vec_element::<Vec<()>>(&bytes, 0).unwrap_err(),
@@ -589,7 +583,7 @@ fn zero_width_fields_projection_consistency() {
 	let bytes = rows.to_bytes();
 	assert_eq!(rows.serialized_len(), bytes.len());
 	assert_eq!(
-		<Vec<FlagAllZeroFields> as BinSerialize>::serialized_len_at(&bytes, 0),
+		<Vec<FlagAllZeroFields> as BinSerialize>::wire_len(&bytes),
 		Ok(bytes.len())
 	);
 	fn check_len<T>(result: BinResult<Vec<T>>, expected: usize) {
@@ -630,14 +624,11 @@ fn zero_width_fields_projection_consistency() {
 
 	assert_eq!(PureZeroStruct::WIRE_WIDTH, WireWidth::Zero);
 	let at_limit = ((MAX_ZERO_WIDTH_ELEMENTS as u32) | (2 << 30)).to_be_bytes();
-	assert_eq!(
-		Vec::<PureZeroStruct>::serialized_len_at(&at_limit, 0),
-		Ok(4)
-	);
+	assert_eq!(Vec::<PureZeroStruct>::wire_len(&at_limit), Ok(4));
 	let over_wire = ((n as u32) | (0b10 << 30)).to_be_bytes();
 	let expected = BinError::ZeroWidthLimitExceeded;
 	for error in [
-		Vec::<PureZeroStruct>::serialized_len_at(&over_wire, 0).unwrap_err(),
+		Vec::<PureZeroStruct>::wire_len(&over_wire).unwrap_err(),
 		from_bytes::<Vec<PureZeroStruct>>(&over_wire).unwrap_err(),
 		from_bytes_par::<Vec<PureZeroStruct>>(&over_wire).unwrap_err(),
 		deserialize_vec_element::<PureZeroStruct>(&over_wire, 0).unwrap_err(),
@@ -935,13 +926,13 @@ fn zero_width_is_explicit_and_uses_the_whole_row_budget() {
 		Err(BinError::ZeroWidthLimitExceeded)
 	);
 	assert_eq!(
-		Vec::<Cached>::serialized_len_at(&count, 0),
+		Vec::<Cached>::wire_len(&count),
 		Err(BinError::ZeroWidthLimitExceeded)
 	);
 	assert!(Mixed::deserialize_column_empty(&count).is_err());
 	assert!(from_bytes::<Vec<Mixed>>(&count).is_err());
 	assert_eq!(
-		LinkedList::<Cached>::serialized_len_at(&count, 0),
+		LinkedList::<Cached>::wire_len(&count),
 		Err(BinError::ZeroWidthLimitExceeded)
 	);
 	assert_eq!(
@@ -982,8 +973,8 @@ fn zero_width_is_explicit_and_uses_the_whole_row_budget() {
 	assert!(from_bytes::<Vec<[ManualZeroByteVar; 2]>>(&[1]).is_err());
 	assert_eq!(
 		(
-			<[ManualZeroByteVar; 2]>::serialized_len_at(&[], 0),
-			<(ManualZeroByteVar, u8)>::serialized_len_at(&[7], 0)
+			<[ManualZeroByteVar; 2]>::wire_len(&[]),
+			<(ManualZeroByteVar, u8)>::wire_len(&[7])
 		),
 		(Ok(0), Ok(1))
 	);

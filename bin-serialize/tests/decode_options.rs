@@ -109,10 +109,7 @@ fn trusted_options_keep_wire_validation_and_builders_compose() {
 		needed: 12,
 		remaining: 3,
 	};
-	assert_eq!(
-		BTreeMap::<u16, u32>::serialized_len_at(&bad_map, 0),
-		Err(eof.clone())
-	);
+	assert_eq!(BTreeMap::<u16, u32>::wire_len(&bad_map), Err(eof.clone()));
 	assert_eq!(
 		BTreeMap::<u16, u32>::from_bytes_with(&bad_map, DecodeOptions::Trusted),
 		Err(eof.clone())
@@ -447,7 +444,7 @@ fn large_zero_width_limits_remain_finite_and_shared() {
 		let mut bytes = Vec::new();
 		bin_serialize::__private::write_len(&mut bytes, limit + 1);
 		assert_eq!(
-			Vec::<()>::serialized_len_at_with(&bytes, 0, options),
+			Vec::<()>::wire_len_with(&bytes, options),
 			Err(BinError::ZeroWidthLimitExceeded)
 		);
 
@@ -473,11 +470,11 @@ fn zero_width_work_limit_is_configurable_and_bounds_nested_arrays() {
 		Err(BinError::ZeroWidthLimitExceeded)
 	);
 	assert_eq!(
-		Vec::<()>::serialized_len_at(&wire, 0),
+		Vec::<()>::wire_len(&wire),
 		Err(BinError::ZeroWidthLimitExceeded)
 	);
 	assert_eq!(
-		Vec::<()>::serialized_len_at_with(&wire, 0, DecodeOptions::Trusted),
+		Vec::<()>::wire_len_with(&wire, DecodeOptions::Trusted),
 		Ok(wire.len())
 	);
 	assert_eq!(
@@ -799,10 +796,7 @@ fn malformed_inputs_and_rejected_charges_preserve_reader_budget() {
 			Vec::<String>::from_bytes_par_with(&bytes, DecodeOptions::Trusted),
 			Err(error.clone())
 		);
-		assert_eq!(
-			Vec::<Vec<u8>>::serialized_len_at(&bytes, 0),
-			Err(error.clone())
-		);
+		assert_eq!(Vec::<Vec<u8>>::wire_len(&bytes), Err(error.clone()));
 		assert_eq!(deserialize_vec_element::<String>(&bytes, 0), Err(error));
 	}
 }

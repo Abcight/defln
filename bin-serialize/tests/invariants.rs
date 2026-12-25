@@ -276,13 +276,13 @@ where
 		from_bytes_prefix::<T>(&bytes).expect("from_bytes_prefix");
 	assert_eq!(&prefix_val, value);
 	assert_eq!(used, bytes.len());
-	assert_eq!(T::serialized_len_at(&bytes, 0), Ok(bytes.len()));
+	assert_eq!(T::wire_len(&bytes), Ok(bytes.len()));
 
-	// Non-zero offset with trailing garbage: prefix, len_at, and skip must agree.
+	// Framed slice with trailing garbage: prefix, wire_len, and skip must agree.
 	let mut framed = vec![0xA1, 0xB2, 0xC3];
 	framed.extend_from_slice(&bytes);
 	framed.extend_from_slice(&[0xD4, 0xE5]);
-	assert_eq!(T::serialized_len_at(&framed, 3), Ok(bytes.len()));
+	assert_eq!(T::wire_len(&framed[3..]), Ok(bytes.len()));
 	let (framed_val, framed_used) =
 		from_bytes_prefix::<T>(&framed[3..]).expect("framed prefix");
 	assert_eq!(&framed_val, value);
@@ -340,10 +340,7 @@ where
 				from_bytes_prefix::<T>(slice).is_err(),
 				"cut={cut} from_bytes_prefix"
 			);
-			assert!(
-				T::serialized_len_at(slice, 0).is_err(),
-				"cut={cut} serialized_len_at"
-			);
+			assert!(T::wire_len(slice).is_err(), "cut={cut} wire_len");
 			let mut r = BinReader::new(slice);
 			assert!(T::skip(&mut r).is_err(), "cut={cut} skip");
 		}
@@ -588,10 +585,7 @@ fn cross_operation_invariants_across_generated_schemas() {
 		from_bytes_par::<HashMap<u32, String>>(&hbytes),
 		Ok(hmap.clone())
 	);
-	assert_eq!(
-		<HashMap<u32, String>>::serialized_len_at(&hbytes, 0),
-		Ok(hbytes.len())
-	);
+	assert_eq!(<HashMap<u32, String>>::wire_len(&hbytes), Ok(hbytes.len()));
 
 	assert_value_invariants(&());
 	assert_value_invariants(&Box::new(()));
@@ -707,7 +701,7 @@ fn depth_boundaries_structural_skips_and_restoration_on_failure() {
 		Ok(tree.clone())
 	);
 	assert_eq!(
-		Tree::serialized_len_at_with(&tree_bytes, 0, ok_depth),
+		Tree::wire_len_with(&tree_bytes, ok_depth),
 		Ok(tree_bytes.len())
 	);
 	assert_eq!(
@@ -719,7 +713,7 @@ fn depth_boundaries_structural_skips_and_restoration_on_failure() {
 		Err(BinError::MaxDepthExceeded)
 	);
 	assert_eq!(
-		Tree::serialized_len_at_with(&tree_bytes, 0, low_depth),
+		Tree::wire_len_with(&tree_bytes, low_depth),
 		Err(BinError::MaxDepthExceeded)
 	);
 
@@ -741,7 +735,7 @@ fn depth_boundaries_structural_skips_and_restoration_on_failure() {
 		Err(BinError::MaxDepthExceeded)
 	);
 	assert_eq!(
-		Vec::<Vec<u8>>::serialized_len_at_with(&nonempty_nested, 0, depth_1),
+		Vec::<Vec<u8>>::wire_len_with(&nonempty_nested, depth_1),
 		Err(BinError::MaxDepthExceeded)
 	);
 	assert_eq!(
@@ -765,10 +759,7 @@ fn depth_boundaries_structural_skips_and_restoration_on_failure() {
 		<[Box<()>; 1]>::from_bytes_par_with(&arr_zero, depth_0),
 		Err(BinError::MaxDepthExceeded)
 	);
-	assert_eq!(
-		<[Box<()>; 1]>::serialized_len_at_with(&arr_zero, 0, depth_0),
-		Ok(0)
-	);
+	assert_eq!(<[Box<()>; 1]>::wire_len_with(&arr_zero, depth_0), Ok(0));
 
 	// Depth guard must restore remaining_depth when nested decode or skip fails.
 	let mut bad_utf8_vec = vec![String::from("ab")].to_bytes();

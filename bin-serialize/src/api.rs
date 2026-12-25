@@ -7,8 +7,8 @@ use std::sync::{Arc, mpsc};
 use crate::direct::DirectEncode;
 use crate::error::{BinError, BinReflectError, BinResult};
 use crate::format::{
-	WireWidth, bounded_capacity_for, ensure_collection_len, ensure_len_at,
-	ensure_min_wire_bytes, read_len, serialized_len_prefix, write_len,
+	WireWidth, bounded_capacity_for, ensure_collection_len, ensure_min_wire_bytes,
+	read_len, serialized_len_prefix, write_len,
 };
 use crate::reader::{BinReader, DecodeOptions, SafeCount};
 
@@ -80,7 +80,7 @@ pub trait BinSerialize {
 	/// Returns the exact number of bytes [`Self::serialize`] will write.
 	#[inline]
 	fn serialized_len(&self) -> usize {
-		if let Some(width) = Self::WIRE_WIDTH.as_fixed() {
+		if let Some(width) = const { Self::WIRE_WIDTH.as_fixed() } {
 			return width;
 		}
 		let mut buffer = Vec::new();
@@ -88,56 +88,22 @@ pub trait BinSerialize {
 		buffer.len()
 	}
 
-	/// Returns the serialized byte length of the value starting at `offset` in
-	/// `bytes` without fully materializing it where possible, using
-	/// [`DecodeOptions::DEFAULT`].
+	/// Advances `reader` past one serialized value without materializing it.
 	///
-	/// Validates structural framing (varint lengths, tags, and bit-packed tag
-	/// padding) while skipping leaf payloads (`bool`, `char`, `NonZero*`,
-	/// `Duration`, UTF-8 bytes in `String`) without validating leaf value
-	/// invariants.
-	#[inline]
-	fn serialized_len_at(bytes: &[u8], offset: usize) -> BinResult<usize> {
-		Self::serialized_len_at_with(bytes, offset, DecodeOptions::DEFAULT)
-	}
-
-	/// Returns the serialized byte length of the value starting at `offset` in
-	/// `bytes` using the supplied [`DecodeOptions`].
-	///
-	/// The default implementation delegates to [`Self::skip`]; manual
-	/// implementations must treat `skip` as canonical and avoid delegating
-	/// `skip` back to `serialized_len_at*`.
-	#[inline]
-	fn serialized_len_at_with(
-		bytes: &[u8],
-		offset: usize,
-		options: DecodeOptions,
-	) -> BinResult<usize> {
-		len_at_via_skip_with(bytes, offset, options, Self::skip)
-	}
-
-	/// Advances `reader` past one serialized value without materializing it
-	/// where possible.
-	///
-	/// This is the canonical traversal operation used by
-	/// [`Self::serialized_len_at`] and [`Self::serialized_len_at_with`].
-	/// Implementations must advance `reader` while preserving its recursion
-	/// depth and shared budget, and must not delegate back to
-	/// `serialized_len_at*`. Enforces decoder recursion depth where skipping
-	/// recurses into nested structure; fixed-width regions and leaf payloads
-	/// (`bool`, `char`, `NonZero*`, `Duration`, UTF-8 bytes in `String`) are
-	/// skipped structurally without validating leaf value invariants, while
-	/// structural tags (`Option`, `Result`, enums, varints, bit-packed tag
-	/// padding) are validated. Manual variable-width types placed inside
-	/// `#[bin_serialize(par)]` structs should implement a non-allocating `skip`
-	/// so parallel field-range pre-scans do not materialize transient values.
+	/// Fixed-width and zero-width types inherit an O(1) default implementation
+	/// evaluated at compile time. Manual variable-width implementations must
+	/// override `skip`; leaving it unimplemented is a compile time error.
 	#[inline]
 	fn skip(reader: &mut BinReader<'_>) -> BinResult<()> {
-		if let Some(width) = Self::WIRE_WIDTH.as_fixed() {
-			return reader.skip(width);
-		}
-		let _ = Self::deserialize(reader)?;
-		Ok(())
+		let width = const {
+			match Self::WIRE_WIDTH.as_fixed() {
+				Some(width) => width,
+				None => {
+					panic!("variable-width BinSerialize types must implement `skip`")
+				}
+			}
+		};
+		reader.skip(width)
 	}
 
 	/// Reads one value from `reader`, advancing its cursor.
@@ -149,6 +115,12 @@ pub trait BinSerialize {
 		Self::deserialize(reader)
 	}
 
+	decode_methods!(
+		wire_len,
+		wire_len_with,
+		usize,
+		"Measure the serialized byte length of one value at the start of `bytes`"
+	);
 	decode_methods!(
 		from_bytes,
 		from_bytes_with,
@@ -333,32 +305,12 @@ fn undeclared_zero_width<T: ?Sized>() -> BinError {
 	}
 }
 
-#[inline]
-pub(crate) fn len_at_via_skip_with(
-	bytes: &[u8],
-	offset: usize,
-	options: DecodeOptions,
-	skip: impl FnOnce(&mut BinReader<'_>) -> BinResult<()>,
-) -> BinResult<usize> {
-	let slice = bytes.get(offset..).unwrap_or(&[]);
-	let mut reader = BinReader::with_options(slice, options);
-	let before = reader.remaining();
-	skip(&mut reader)?;
-	if offset > bytes.len() {
-		return Err(BinError::UnexpectedEof {
-			needed: 0,
-			remaining: 0,
-		});
-	}
-	Ok(before - reader.remaining())
-}
-
 #[inline(always)]
 pub(crate) fn decode_fixed_or_var<T: BinSerialize>(
 	reader: &mut BinReader<'_>,
 	decode: impl FnOnce(&mut BinReader<'_>) -> BinResult<T::DeserTarget>,
 ) -> BinResult<T::DeserTarget> {
-	if let Some(width) = T::WIRE_WIDTH.as_fixed() {
+	if let Some(width) = const { T::WIRE_WIDTH.as_fixed() } {
 		let region = reader.read_exact(width)?;
 		reader.decode_region(region, reader.remaining_depth(), decode)
 	} else {
@@ -728,21 +680,6 @@ pub trait BinarySequenceAlgorithm<T: BinSerialize>: SequenceColumnExt<T> {
 	}
 
 	#[inline]
-	fn serialized_len_at(bytes: &[u8], offset: usize) -> BinResult<usize> {
-		Self::serialized_len_at_with(bytes, offset, DecodeOptions::DEFAULT)
-	}
-
-	/// Delegates to [`Self::skip`]; overrides of `skip` must not call back here.
-	#[inline]
-	fn serialized_len_at_with(
-		bytes: &[u8],
-		offset: usize,
-		options: DecodeOptions,
-	) -> BinResult<usize> {
-		len_at_via_skip_with(bytes, offset, options, Self::skip)
-	}
-
-	#[inline]
 	fn deserialize(reader: &mut BinReader<'_>) -> BinResult<Vec<T::DeserTarget>> {
 		let mut reader = reader.enter_nested()?;
 		let count = read_seq_count(&mut reader, const { T::WIRE_WIDTH.is_zero() })?;
@@ -757,23 +694,17 @@ pub trait BinarySequenceAlgorithm<T: BinSerialize>: SequenceColumnExt<T> {
 	}
 
 	#[inline]
-	fn deserialize_element(
-		bytes: &[u8],
-		offset: usize,
-		index: usize,
-	) -> BinResult<T::DeserTarget> {
-		Self::deserialize_element_with(bytes, offset, index, DecodeOptions::DEFAULT)
+	fn deserialize_element(bytes: &[u8], index: usize) -> BinResult<T::DeserTarget> {
+		Self::deserialize_element_with(bytes, index, DecodeOptions::DEFAULT)
 	}
 
 	#[inline]
 	fn deserialize_element_with(
 		bytes: &[u8],
-		offset: usize,
 		index: usize,
 		options: DecodeOptions,
 	) -> BinResult<T::DeserTarget> {
-		ensure_len_at(bytes, offset, 0)?;
-		let mut reader = BinReader::with_options(&bytes[offset..], options);
+		let mut reader = BinReader::with_options(bytes, options);
 		let mut reader = reader.enter_nested()?;
 		let count = read_seq_count(&mut reader, const { T::WIRE_WIDTH.is_zero() })?;
 		if index >= count {
@@ -994,34 +925,11 @@ pub trait BinaryArrayAlgorithm<T: BinSerialize, const N: usize> {
 	fn serialize(values: &[T; N], buffer: &mut Vec<u8>);
 	fn serialized_len(values: &[T; N]) -> usize;
 
-	#[inline]
-	fn serialized_len_at(bytes: &[u8], offset: usize) -> BinResult<usize> {
-		Self::serialized_len_at_with(bytes, offset, DecodeOptions::DEFAULT)
-	}
-
-	/// Returns the serialized byte length of `[T; N]` at `offset` using the
-	/// supplied [`DecodeOptions`].
-	///
-	/// The default implementation delegates to [`Self::skip`]; manual
-	/// implementations must treat `skip` as canonical and avoid delegating
-	/// `skip` back to `serialized_len_at*`.
-	#[inline]
-	fn serialized_len_at_with(
-		bytes: &[u8],
-		offset: usize,
-		options: DecodeOptions,
-	) -> BinResult<usize> {
-		len_at_via_skip_with(bytes, offset, options, Self::skip)
-	}
-
 	/// Advances `reader` past one serialized `[T; N]` while preserving reader
 	/// recursion depth and shared budget.
-	///
-	/// This is the canonical traversal operation used by
-	/// [`Self::serialized_len_at`] and [`Self::serialized_len_at_with`].
 	#[inline]
 	fn skip(reader: &mut BinReader<'_>) -> BinResult<()> {
-		if let Some(width) = Self::WIRE_WIDTH.as_fixed() {
+		if let Some(width) = const { Self::WIRE_WIDTH.as_fixed() } {
 			return reader.skip(width);
 		}
 		for _ in 0..N {
@@ -1161,12 +1069,36 @@ pub trait BinVersioned {
 /// Serializes `value` into a newly allocated byte vector.
 #[inline]
 pub fn to_bytes<T: BinSerialize + ?Sized>(value: &T) -> Vec<u8> {
-	let mut bytes = match T::WIRE_WIDTH.as_fixed() {
+	let mut bytes = match const { T::WIRE_WIDTH.as_fixed() } {
 		Some(width) => Vec::with_capacity(width),
 		None => Vec::new(),
 	};
 	value.serialize(&mut bytes);
 	bytes
+}
+
+/// Measures the serialized byte length of one `T` at the start of `bytes`
+/// without materializing it where possible, using [`DecodeOptions::DEFAULT`].
+///
+/// Validates structural framing (varint lengths, tags, and bit-packed tag
+/// padding) while skipping leaf payloads (`bool`, `char`, `NonZero*`,
+/// `Duration`, UTF-8 bytes in `String`) without validating leaf value
+/// invariants.
+#[inline]
+pub fn wire_len<T: BinSerialize + ?Sized>(bytes: &[u8]) -> BinResult<usize> {
+	wire_len_with::<T>(bytes, DecodeOptions::DEFAULT)
+}
+
+/// Measures the serialized byte length of one `T` at the start of `bytes`
+/// without materializing it where possible, using the supplied [`DecodeOptions`].
+#[inline]
+pub fn wire_len_with<T: BinSerialize + ?Sized>(
+	bytes: &[u8],
+	options: DecodeOptions,
+) -> BinResult<usize> {
+	let mut reader = BinReader::with_options(bytes, options);
+	T::skip(&mut reader)?;
+	Ok(bytes.len() - reader.remaining())
 }
 
 /// Decode a complete value with [`DecodeOptions::DEFAULT`].
@@ -1266,7 +1198,7 @@ where
 	T: BinSerialize,
 {
 	<T::SequenceAlgorithm as BinarySequenceAlgorithm<T>>::deserialize_element_with(
-		bytes, 0, index, options,
+		bytes, index, options,
 	)
 }
 

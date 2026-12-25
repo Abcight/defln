@@ -124,7 +124,7 @@ pub use api::{
 	BinarySequenceAlgorithm, FixedWidth, deserialize_vec_element,
 	deserialize_vec_element_with, fixed_width, from_bytes, from_bytes_par,
 	from_bytes_par_with, from_bytes_prefix, from_bytes_prefix_with, from_bytes_with,
-	to_bytes,
+	to_bytes, wire_len, wire_len_with,
 };
 pub use bin_serialize_derive::{BinFormat, BinReflect, BinSerialize, BinVersioned};
 pub use error::{BinError, BinReflectError, BinResult};

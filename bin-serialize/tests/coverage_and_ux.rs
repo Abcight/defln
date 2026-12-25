@@ -27,13 +27,13 @@ where
 	let bytes = value.to_bytes();
 	assert_eq!(to_bytes(value), bytes);
 	assert_eq!(value.serialized_len(), bytes.len());
-	assert_eq!(T::serialized_len_at(&bytes, 0), Ok(bytes.len()));
+	assert_eq!(T::wire_len(&bytes), Ok(bytes.len()));
 
-	// Check serialized_len_at at a non-zero offset with prefix and suffix padding.
+	// Check wire_len and from_bytes_prefix with prefix and suffix padding.
 	let mut padded = vec![0xAA, 0xBB, 0xCC];
 	padded.extend_from_slice(&bytes);
 	padded.extend_from_slice(&[0xDD, 0xEE]);
-	assert_eq!(T::serialized_len_at(&padded, 3), Ok(bytes.len()));
+	assert_eq!(T::wire_len(&padded[3..]), Ok(bytes.len()));
 
 	let decoded = T::from_bytes(&bytes).expect("roundtrip deserialize failed");
 	assert_eq!(&decoded, value);
@@ -68,7 +68,7 @@ where
 		tag: bytes[0].into(),
 	};
 	assert_eq!(T::from_bytes(bytes).unwrap_err(), expected);
-	assert_eq!(T::serialized_len_at(&bytes[..1], 0), Err(expected));
+	assert_eq!(T::wire_len(&bytes[..1]), Err(expected));
 }
 
 #[derive(Debug, Default, Clone)]
@@ -163,10 +163,7 @@ fn unit_and_phantom_data_coverage() {
 	let marker_bytes = marker.to_bytes();
 	assert!(marker_bytes.is_empty());
 	assert_eq!(marker.serialized_len(), 0);
-	assert_eq!(
-		PhantomData::<NotSerializable>::serialized_len_at(&[], 0),
-		Ok(0)
-	);
+	assert_eq!(PhantomData::<NotSerializable>::wire_len(&[]), Ok(0));
 	assert_eq!(
 		from_bytes::<PhantomData<NotSerializable>>(&marker_bytes),
 		Ok(PhantomData)
@@ -331,7 +328,7 @@ fn cow_borrowed_local_lifetimes_and_wire_equivalence() {
 	let bytes = cow_str.to_bytes();
 	assert_eq!(local_string.to_bytes(), bytes);
 	assert_eq!(cow_str.serialized_len(), bytes.len());
-	assert_eq!(Cow::<str>::serialized_len_at(&bytes, 0), Ok(bytes.len()));
+	assert_eq!(Cow::<str>::wire_len(&bytes), Ok(bytes.len()));
 	let decoded: Cow<'static, str> = from_bytes::<Cow<'_, str>>(&bytes).unwrap();
 	assert_eq!(decoded, Cow::Owned::<str>(local_string.clone()));
 
@@ -341,10 +338,7 @@ fn cow_borrowed_local_lifetimes_and_wire_equivalence() {
 	let encoded_u8 = cow_u8.to_bytes();
 	assert_eq!(local_bytes.to_bytes(), encoded_u8);
 	assert_eq!(cow_u8.serialized_len(), encoded_u8.len());
-	assert_eq!(
-		Cow::<[u8]>::serialized_len_at(&encoded_u8, 0),
-		Ok(encoded_u8.len())
-	);
+	assert_eq!(Cow::<[u8]>::wire_len(&encoded_u8), Ok(encoded_u8.len()));
 	let decoded_u8: Cow<'static, [u8]> =
 		from_bytes::<Cow<'_, [u8]>>(&encoded_u8).unwrap();
 	assert_eq!(decoded_u8.as_ref(), local_bytes.as_slice());
@@ -474,7 +468,7 @@ fn duration_and_networking_types() {
 		Ok(sock_v6)
 	);
 	assert_eq!(
-		FixedNetworkRecord::serialized_len_at(&rec_bytes[..67], 0),
+		FixedNetworkRecord::wire_len(&rec_bytes[..67]),
 		Err(BinError::UnexpectedEof {
 			needed: 68,
 			remaining: 67,
@@ -539,6 +533,12 @@ impl BinSerialize for ManualFrame {
 		self.magic.serialize(buffer);
 		self.tag.serialize(buffer);
 		self.payload.serialize(buffer);
+	}
+
+	fn skip(reader: &mut BinReader<'_>) -> BinResult<()> {
+		u16::skip(reader)?;
+		String::skip(reader)?;
+		Vec::<u8>::skip(reader)
 	}
 
 	fn deserialize(reader: &mut BinReader<'_>) -> BinResult<Self> {
@@ -786,7 +786,7 @@ fn element_projection_across_sequence_layouts() {
 	);
 	assert_eq!(
 		<ScanningSequenceAlgorithm as BinarySequenceAlgorithm<Option<u32>>>::deserialize_element(
-			&scan_bytes, 0, 2
+			&scan_bytes, 2
 		),
 		Ok(Some(99))
 	);
@@ -1384,7 +1384,7 @@ fn unit_enum_sequence_algorithm_all_widths_and_struct_column() {
 		Err(BinError::InvalidEnumTag { tag: 4, .. })
 	));
 	assert!(matches!(
-		Vec::<UnitFour>::serialized_len_at(&bad, 0),
+		Vec::<UnitFour>::wire_len(&bad),
 		Err(BinError::InvalidEnumTag { tag: 4, .. })
 	));
 
@@ -1555,7 +1555,7 @@ fn custom_errors_propagate_through_derives_and_reflection() {
 			1
 		}
 
-		fn serialized_len_at(_bytes: &[u8], _offset: usize) -> BinResult<usize> {
+		fn skip(_reader: &mut BinReader<'_>) -> BinResult<()> {
 			Err(BinError::LengthOverflow(u64::MAX))
 		}
 
@@ -1580,7 +1580,7 @@ fn custom_errors_propagate_through_derives_and_reflection() {
 		Err(BinError::LengthOverflow(u64::MAX))
 	);
 	assert_eq!(
-		FailingHost::serialized_len_at(&host_bytes, 0),
+		FailingHost::wire_len(&host_bytes),
 		Err(BinError::LengthOverflow(u64::MAX))
 	);
 	assert_eq!(

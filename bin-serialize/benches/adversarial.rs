@@ -727,10 +727,8 @@ mod malformed_rejection {
 			&mut bytes,
 			bin_serialize::MAX_ZERO_WIDTH_ELEMENTS + 1,
 		);
-		assert!(Vec::<()>::serialized_len_at(&bytes, 0).is_err());
-		bencher.bench_local(|| {
-			black_box(Vec::<()>::serialized_len_at(black_box(&bytes), 0))
-		});
+		assert!(Vec::<()>::wire_len(&bytes).is_err());
+		bencher.bench_local(|| black_box(Vec::<()>::wire_len(black_box(&bytes))));
 	}
 
 	/// Tiny 16-byte buffer claiming maximum possible Vec<u64> length.

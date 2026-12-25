@@ -50,7 +50,7 @@ struct ParHeavyBundle {
 }
 
 /// Adversarial `#[bin_serialize(par)]` workload: 4 heavy `HashMap` fields where
-/// `deserialize_par` must sequentially scan every entry via `serialized_len_at`
+/// `deserialize_par` must sequentially scan every entry via `skip`
 /// BEFORE spawning any parallel work!
 #[derive(
 	Debug,
@@ -314,7 +314,7 @@ mod par_best_case {
 mod par_adversarial {
 	use super::*;
 
-	/// 4 heavy HashMap fields: sequential `serialized_len_at` pre-scan eats
+	/// 4 heavy HashMap fields: sequential `skip` pre-scan eats
 	/// into parallel speedup.
 	#[divan::bench]
 	fn prescan_maps_bin_serialize_par(bencher: Bencher) {

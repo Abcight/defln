@@ -200,7 +200,7 @@ mod selective_late_variable_field {
 
 	/// Variable-width field declared AFTER `Vec<SparseRecord>` + `HashMap`:
 	/// `bin-serialize` must scan all preceding variable fields via
-	/// `serialized_len_at` in O(N) AND heap-allocate the `String`.
+	/// `skip` in O(N) AND heap-allocate the `String`.
 	#[divan::bench]
 	fn bin_serialize_accessor_tail_tag(bencher: Bencher) {
 		let bytes = to_bytes(&late_tail_message());
