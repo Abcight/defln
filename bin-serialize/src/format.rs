@@ -127,21 +127,15 @@ pub(crate) fn ensure_min_wire_bytes(
 	}
 }
 
-/// Validates a collection element count against remaining input bytes and the
-/// zero-wire-width work limit without adding per-element work.
-///
-/// For variable-width items each value must consume at least 1 byte (enforced
-/// by progress checks). Zero-byte items must explicitly declare
-/// [`WireWidth::Zero`].
 #[inline]
-pub(crate) fn ensure_collection_len(
-	reader: &mut BinReader<'_>,
-	len: usize,
-	wire_width: WireWidth,
-) -> BinResult<()> {
-	match wire_width {
-		WireWidth::Zero => reader.charge_zero_width_mut(len),
-		_ => ensure_min_wire_bytes(reader.rest(), len, wire_width),
+pub(crate) fn reserve_with_hint(
+	buffer: &mut Vec<u8>,
+	prefix: usize,
+	min_payload: usize,
+	hint: impl FnOnce() -> usize,
+) {
+	if buffer.capacity() - buffer.len() < prefix.saturating_add(min_payload) {
+		buffer.reserve(prefix.saturating_add(hint()));
 	}
 }
 
@@ -235,22 +229,36 @@ pub(crate) fn read_varint_u64_slice(bytes: &mut &[u8]) -> BinResult<u64> {
 
 #[inline(always)]
 pub fn read_len(reader: &mut BinReader<'_>) -> BinResult<usize> {
-	let value = read_varint_u64_slice(reader.rest_mut())?;
-	usize::try_from(value).map_err(|_| length_overflow(value))
+	read_varint_slice(reader.rest_mut())
 }
 
 #[inline]
 pub fn read_varint_u32(reader: &mut BinReader<'_>) -> BinResult<u32> {
-	read_varint_u32_slice(reader.rest_mut())
+	read_varint_slice(reader.rest_mut())
+}
+
+// Read a single varint from a borrowed slice, committing the suffix only on success.
+#[inline(always)]
+pub(crate) fn read_varint_slice<T: TryFrom<u64>>(bytes: &mut &[u8]) -> BinResult<T> {
+	let mut cur = *bytes;
+	let value = read_varint_u64_slice(&mut cur)?;
+	let out = T::try_from(value).map_err(|_| length_overflow(value))?;
+	*bytes = cur;
+	Ok(out)
 }
 
 #[inline(always)]
-pub(crate) fn read_varint_u32_slice(bytes: &mut &[u8]) -> BinResult<u32> {
-	let mut cur = *bytes;
-	let value = read_varint_u64_slice(&mut cur)?;
-	let tag = u32::try_from(value).map_err(|_| length_overflow(value))?;
-	*bytes = cur;
-	Ok(tag)
+pub(crate) fn read_table_varint<T: From<u8> + TryFrom<u64>>(
+	bytes: &mut &[u8],
+	all_1byte: bool,
+) -> BinResult<T> {
+	if all_1byte {
+		let first = bytes
+			.split_off_first()
+			.ok_or_else(|| unexpected_eof(1, 0))?;
+		return Ok(T::from(*first));
+	}
+	read_varint_slice(bytes)
 }
 
 #[cold]
@@ -285,22 +293,6 @@ fn read_varint_u64_multibyte_slice<'a>(
 	}
 	*bytes = rest;
 	Ok(value)
-}
-
-// Read a single length from a borrowed table. Commit the suffix only on success.
-#[inline(always)]
-pub(crate) fn read_table_len(bytes: &mut &[u8]) -> BinResult<usize> {
-	let mut cur = *bytes;
-	let value = read_varint_u64_slice(&mut cur)?;
-	let len = usize::try_from(value).map_err(|_| length_overflow(value))?;
-	*bytes = cur;
-	Ok(len)
-}
-
-#[inline]
-pub(crate) fn skip_bytes(reader: &mut BinReader<'_>) -> BinResult<()> {
-	let len = read_len(reader)?;
-	reader.skip(len)
 }
 
 #[inline]
@@ -358,7 +350,7 @@ mod tests {
 				assert_eq!(read_len(&mut reader), Ok(len));
 				assert!(reader.is_empty());
 				let mut table = len_buf.as_slice();
-				assert_eq!(read_table_len(&mut table), Ok(len));
+				assert_eq!(read_varint_slice::<usize>(&mut table), Ok(len));
 				assert!(table.is_empty());
 			}
 		}
@@ -382,7 +374,7 @@ mod tests {
 			);
 			let mut table = raw;
 			assert_eq!(
-				read_table_len(&mut table),
+				read_varint_slice::<usize>(&mut table),
 				Err(BinError::NonCanonicalLength(val))
 			);
 			assert_eq!(table.len(), raw.len());
@@ -404,7 +396,7 @@ mod tests {
 			);
 			let mut table = raw;
 			assert_eq!(
-				read_table_len(&mut table),
+				read_varint_slice::<usize>(&mut table),
 				Err(BinError::UnexpectedEof { needed, remaining })
 			);
 		}

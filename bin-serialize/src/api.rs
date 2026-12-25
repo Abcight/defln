@@ -7,8 +7,8 @@ use std::sync::{Arc, mpsc};
 use crate::direct::DirectEncode;
 use crate::error::{BinError, BinReflectError, BinResult};
 use crate::format::{
-	WireWidth, bounded_capacity_for, ensure_collection_len, ensure_min_wire_bytes,
-	read_len, serialized_len_prefix, write_len,
+	WireWidth, bounded_capacity_for, ensure_min_wire_bytes, read_len,
+	serialized_len_prefix, write_len,
 };
 use crate::reader::{BinReader, DecodeOptions, SafeCount};
 
@@ -246,8 +246,8 @@ impl<'a> BinReader<'a> {
 	}
 
 	pub(crate) fn read_count<T>(&mut self, width: WireWidth) -> BinResult<SafeCount> {
-		let len = read_len(self)?;
-		ensure_collection_len(self, len, width)?;
+		let len = read_seq_count(self, width.is_zero())?;
+		ensure_min_wire_bytes(self.rest(), len, width)?;
 		Ok(SafeCount::new(
 			len,
 			bounded_capacity_for::<T>(len, width, self.remaining()),
@@ -614,7 +614,7 @@ pub trait SequenceColumnExt<T: BinSerialize>: sealed::Sealed {
 }
 
 #[inline]
-fn read_seq_count(
+pub(crate) fn read_seq_count(
 	reader: &mut BinReader<'_>,
 	is_zero_width: bool,
 ) -> BinResult<usize> {

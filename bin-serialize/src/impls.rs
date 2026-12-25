@@ -25,12 +25,12 @@ use crate::api::{
 	BinSerialize, BinaryArrayAlgorithm, BinarySequenceAlgorithm, ColumnCursor,
 	ColumnarSequence, FixedWidth, ParColumnCursor, SequenceColumnExt,
 	check_region_len, decode_fixed_or_var, deserialize_column_scanning, fixed_width,
-	skip_collection, skip_value_checked,
+	read_seq_count, skip_collection, skip_value_checked,
 };
 use crate::direct::{DirectEncode, Finish, append_reserved_vec};
 use crate::error::{BinError, BinResult};
 use crate::format::{
-	WireWidth, read_len, serialized_len_prefix, skip_bytes, write_len,
+	WireWidth, read_len, reserve_with_hint, serialized_len_prefix, write_len,
 };
 use crate::reader::{BinReader, DecodeOptions};
 
@@ -281,7 +281,8 @@ impl BinSerialize for str {
 
 	#[inline]
 	fn skip(reader: &mut BinReader<'_>) -> BinResult<()> {
-		skip_bytes(reader)
+		let len = read_len(reader)?;
+		reader.skip(len)
 	}
 
 	#[inline]
@@ -896,8 +897,8 @@ impl_seq_collection!(
 	where [T: BinSerialize]
 	deserialize = |r, par| {
 		let mut r = r.enter_nested()?;
-		let count = r.read_count::<T::DeserTarget>(T::WIRE_WIDTH)?;
-		deserialize_column_scanning::<T>(&mut r, count.len(), par).map(VecDeque::from)
+		let count = read_seq_count(&mut r, const { T::WIRE_WIDTH.is_zero() })?;
+		deserialize_column_scanning::<T>(&mut r, count, par).map(VecDeque::from)
 	}
 );
 
@@ -1187,7 +1188,7 @@ impl_fixed_via!(
 );
 
 macro_rules! impl_v4_v6_enum {
-	($($ty:ident => ($v4:ty, $v4_len:expr, $v6:ty, $v6_len:expr)),* $(,)?) => {
+	($($ty:ident => ($v4:ty, $v6:ty)),* $(,)?) => {
 		$(
 			impl BinSerialize for $ty {
 				type DeserTarget = Self;
@@ -1211,14 +1212,17 @@ macro_rules! impl_v4_v6_enum {
 
 				#[inline]
 				fn serialized_len(&self) -> usize {
-					1 + match self { Self::V4(_) => $v4_len, Self::V6(_) => $v6_len }
+					1 + match self {
+						Self::V4(_) => const { fixed_width::<$v4>() },
+						Self::V6(_) => const { fixed_width::<$v6>() },
+					}
 				}
 
 				#[inline]
 				fn skip(reader: &mut BinReader<'_>) -> BinResult<()> {
 					match reader.read_u8()? {
-						0 => reader.skip($v4_len),
-						1 => reader.skip($v6_len),
+						0 => reader.skip(const { fixed_width::<$v4>() }),
+						1 => reader.skip(const { fixed_width::<$v6>() }),
 						value => Err(invalid_tag::<Self>(value)),
 					}
 				}
@@ -1237,8 +1241,8 @@ macro_rules! impl_v4_v6_enum {
 }
 
 impl_v4_v6_enum!(
-	IpAddr => (Ipv4Addr, 4, Ipv6Addr, 16),
-	SocketAddr => (SocketAddrV4, 6, SocketAddrV6, 26),
+	IpAddr => (Ipv4Addr, Ipv6Addr),
+	SocketAddr => (SocketAddrV4, SocketAddrV6),
 );
 
 // ---------------------------------------------------------------------------
@@ -1392,18 +1396,16 @@ macro_rules! impl_tuple {
 					return;
 				}
 				let prefix = if with_len { serialized_len_prefix(count) } else { 0 };
-				let min_needed = prefix.saturating_add(
-					<Self as ColumnarSequence>::min_column_bytes(count).unwrap_or(usize::MAX),
-				);
-				if buffer.capacity() - buffer.len() < min_needed {
-					let hint = 0usize $(.saturating_add(
+				let min_payload =
+					<Self as ColumnarSequence>::min_column_bytes(count).unwrap_or(usize::MAX);
+				reserve_with_hint(buffer, prefix, min_payload, || {
+					0usize $(.saturating_add(
 						<$name::SequenceAlgorithm as SequenceColumnExt<$name>>::column_size_hint(
 							values.iter().map(|item| &item.borrow().$idx),
 							count,
 						)
-					))+;
-					buffer.reserve(prefix.saturating_add(hint));
-				}
+					))+
+				});
 				if with_len {
 					write_len(buffer, count);
 				}

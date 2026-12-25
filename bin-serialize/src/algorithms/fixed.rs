@@ -38,25 +38,6 @@ fn write_fixed_region<T: FixedWidth>(value: &T, slot: &mut [u8]) {
 	}
 }
 
-#[inline]
-fn write_fixed_regions<'a, T: FixedWidth + 'a>(
-	writer: &mut SliceWriter<'_>,
-	values: impl Iterator<Item = &'a T>,
-	count: usize,
-) {
-	let width = const { fixed_width::<T>() };
-	if width == 0 {
-		for value in values {
-			write_fixed_region(value, &mut []);
-		}
-	} else {
-		let dst = writer.next_slice_mut(count * width);
-		for (value, slot) in values.zip(dst.chunks_exact_mut(width)) {
-			write_fixed_region(value, slot);
-		}
-	}
-}
-
 #[doc(hidden)]
 #[derive(Default)]
 pub struct FixedDirect;
@@ -87,7 +68,14 @@ impl<T: FixedWidth> DirectEncode<T> for FixedDirect {
 	) where
 		T: 'a,
 	{
-		write_fixed_regions(writer, values, tile_len);
+		let width = const { fixed_width::<T>() };
+		if width == 0 {
+			return;
+		}
+		let dst = writer.next_slice_mut(tile_len * width);
+		for (value, slot) in values.zip(dst.chunks_exact_mut(width)) {
+			write_fixed_region(value, slot);
+		}
 	}
 
 	#[inline(always)]

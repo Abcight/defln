@@ -13,8 +13,8 @@ use crate::direct::{
 };
 use crate::error::{BinError, BinResult};
 use crate::format::{
-	ensure_len_at, read_varint_u32_slice, serialized_len_prefix,
-	serialized_varint_u64_len, write_len,
+	ensure_len_at, read_table_varint, read_varint_slice, reserve_with_hint,
+	serialized_len_prefix, serialized_varint_u64_len, write_len,
 };
 use crate::reader::BinReader;
 
@@ -23,8 +23,8 @@ use super::fixed::{
 	write_bitmask_iter,
 };
 use super::{
-	ScanningSequenceAlgorithm, open_inner_range, par_deque, split_optional_cursor,
-	stream_column_par,
+	ScanningSequenceAlgorithm, deserialize_nested_par, open_inner_range, par_deque,
+	split_optional_cursor,
 };
 
 // A clear bit selects None or Ok, a set bit selects Some or Err.
@@ -366,13 +366,9 @@ impl<T: BinSerialize> SequenceColumnExt<Option<T>> for ColumnarOptionAlgorithm {
 		reader: &mut BinReader<'_>,
 		count: usize,
 	) -> BinResult<Vec<Option<T::DeserTarget>>> {
-		if const { !T::SequenceAlgorithm::HAS_PARALLEL_COLUMN_DECODE }
-			|| !crate::api::can_parallelize_bytes(reader.remaining())
-		{
-			return stream_column_par::<Option<T>, Self>(reader, count);
-		}
-		open_option_cursor::<T, _>(reader, count, par_deque::<T>)?
-			.take_items(count, reader)
+		deserialize_nested_par::<Option<T>, Self, _>(reader, count, |r, n| {
+			open_option_cursor::<T, _>(r, n, par_deque::<T>)
+		})
 	}
 
 	fn serialize_column<'a, I>(values: I, count: usize, buffer: &mut Vec<u8>)
@@ -472,15 +468,17 @@ impl<T: BinSerialize> BinarySequenceAlgorithm<Option<T>> for ColumnarOptionAlgor
 			);
 			return;
 		}
-		let prefix = serialized_len_prefix(count);
-		let min_needed = prefix.saturating_add(count.div_ceil(8));
-		if buffer.capacity() - buffer.len() < min_needed {
-			let hint = <Self as SequenceColumnExt<Option<T>>>::column_size_hint(
-				values.iter(),
-				count,
-			);
-			buffer.reserve(prefix.saturating_add(hint));
-		}
+		reserve_with_hint(
+			buffer,
+			serialized_len_prefix(count),
+			count.div_ceil(8),
+			|| {
+				<Self as SequenceColumnExt<Option<T>>>::column_size_hint(
+					values.iter(),
+					count,
+				)
+			},
+		);
 		write_len(buffer, count);
 		<Self as SequenceColumnExt<Option<T>>>::serialize_column(
 			values.iter(),
@@ -689,20 +687,9 @@ impl<T: BinSerialize, E: BinSerialize> SequenceColumnExt<Result<T, E>>
 		reader: &mut BinReader<'_>,
 		count: usize,
 	) -> BinResult<Vec<Result<T::DeserTarget, E::DeserTarget>>> {
-		if const {
-			!T::SequenceAlgorithm::HAS_PARALLEL_COLUMN_DECODE
-				&& !E::SequenceAlgorithm::HAS_PARALLEL_COLUMN_DECODE
-		} || !crate::api::can_parallelize_bytes(reader.remaining())
-		{
-			return stream_column_par::<Result<T, E>, Self>(reader, count);
-		}
-		open_result_cursor::<T, E, _, _>(
-			reader,
-			count,
-			par_deque::<T>,
-			par_deque::<E>,
-		)?
-		.take_items(count, reader)
+		deserialize_nested_par::<Result<T, E>, Self, _>(reader, count, |r, n| {
+			open_result_cursor::<T, E, _, _>(r, n, par_deque::<T>, par_deque::<E>)
+		})
 	}
 
 	fn serialize_column<'a, I>(values: I, count: usize, buffer: &mut Vec<u8>)
@@ -804,22 +791,6 @@ impl<T: BinSerialize, E: BinSerialize> BinarySequenceAlgorithm<Result<T, E>>
 // Shared runtime enum tag-column helpers & UnitEnumSequenceAlgorithm
 // ---------------------------------------------------------------------------
 
-#[inline(always)]
-fn read_tag_from_slice(bytes: &mut &[u8], all_1byte: bool) -> BinResult<u32> {
-	if all_1byte {
-		let Some((&b, tail)) = bytes.split_first() else {
-			return Err(BinError::UnexpectedEof {
-				needed: 1,
-				remaining: 0,
-			});
-		};
-		*bytes = tail;
-		Ok(u32::from(b))
-	} else {
-		read_varint_u32_slice(bytes)
-	}
-}
-
 /// Iterator over a validated enum tag column (`1`-byte fast path or QUIC varints).
 #[doc(hidden)]
 pub struct EnumTagIter<'a, const ALL_1BYTE: bool> {
@@ -842,7 +813,7 @@ impl<'a, const ALL_1BYTE: bool> EnumTagIter<'a, ALL_1BYTE> {
 			return Ok(None);
 		}
 		self.remaining -= 1;
-		read_tag_from_slice(&mut self.bytes, ALL_1BYTE).map(Some)
+		read_table_varint(&mut self.bytes, ALL_1BYTE).map(Some)
 	}
 }
 
@@ -855,7 +826,7 @@ fn diagnose_invalid_1byte_tag(
 	map_tag: impl Fn(u32) -> Option<usize>,
 ) -> BinError {
 	for _ in 0..count {
-		match read_varint_u32_slice(&mut slice) {
+		match read_varint_slice::<u32>(&mut slice) {
 			Ok(tag) => {
 				if map_tag(tag).is_none() {
 					return BinError::InvalidEnumTag { type_name, tag };
@@ -899,7 +870,7 @@ pub fn read_enum_tags_and_tally<'a, const V: usize, const ALL_1BYTE: bool>(
 	}
 	let mut tags = bytes;
 	for _ in 0..count {
-		let tag = read_varint_u32_slice(&mut tags)?;
+		let tag: u32 = read_varint_slice(&mut tags)?;
 		let Some(idx) = map_tag(tag) else {
 			return Err(BinError::InvalidEnumTag { type_name, tag });
 		};
@@ -951,7 +922,7 @@ fn validate_unit_enum_tags<T: UnitEnumColumn>(
 	}
 	let mut tags = slice;
 	for _ in 0..count {
-		let tag = read_varint_u32_slice(&mut tags)?;
+		let tag: u32 = read_varint_slice(&mut tags)?;
 		if T::from_wire_tag(tag).is_none() {
 			return Err(invalid_unit_enum_tag::<T>(tag));
 		}
@@ -1054,7 +1025,7 @@ impl<T: UnitEnumColumn> ColumnCursor for UnitEnumCursor<'_, T> {
 
 	#[inline(always)]
 	fn next_item(&mut self, _budget: &mut BinReader<'_>) -> BinResult<T> {
-		let tag = read_tag_from_slice(&mut self.tags, self.all_1byte)?;
+		let tag: u32 = read_table_varint(&mut self.tags, self.all_1byte)?;
 		T::from_wire_tag(tag).ok_or_else(|| invalid_unit_enum_tag::<T>(tag))
 	}
 
@@ -1113,7 +1084,7 @@ impl<T: UnitEnumColumn> ParColumnCursor for UnitEnumCursor<'_, T> {
 		} else {
 			let mut rest = self.tags;
 			for _ in 0..mid {
-				let _ = read_varint_u32_slice(&mut rest)?;
+				let _ = read_varint_slice::<u32>(&mut rest)?;
 			}
 			let split_pos = self.tags.len() - rest.len();
 			(&self.tags[..split_pos], &self.tags[split_pos..])

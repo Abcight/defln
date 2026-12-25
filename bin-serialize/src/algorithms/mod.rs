@@ -77,13 +77,24 @@ pub(super) fn par_deque<T: BinSerialize>(
 }
 
 #[inline]
-pub(super) fn stream_column_par<T: BinSerialize, A: SequenceColumnExt<T>>(
-	reader: &mut BinReader<'_>,
+pub(super) fn deserialize_nested_par<'a, T, A, C>(
+	reader: &mut BinReader<'a>,
 	count: usize,
-) -> BinResult<Vec<T::DeserTarget>> {
-	A::open_par_cursor(reader, count)?
-		.into_cursor()?
-		.take_items(count, reader)
+	open_par: impl FnOnce(&mut BinReader<'a>, usize) -> BinResult<C>,
+) -> BinResult<Vec<T::DeserTarget>>
+where
+	T: BinSerialize,
+	A: SequenceColumnExt<T>,
+	C: ColumnCursor<Item = T::DeserTarget>,
+{
+	if const { !A::HAS_PARALLEL_COLUMN_DECODE }
+		|| !crate::api::can_parallelize_bytes(reader.remaining())
+	{
+		return A::open_par_cursor(reader, count)?
+			.into_cursor()?
+			.take_items(count, reader);
+	}
+	open_par(reader, count)?.take_items(count, reader)
 }
 
 #[inline]

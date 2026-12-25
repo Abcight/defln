@@ -13,13 +13,14 @@ use crate::direct::{
 };
 use crate::error::{BinError, BinResult};
 use crate::format::{
-	WireWidth, ensure_len_at, read_table_len, serialized_len_prefix, write_len,
+	WireWidth, ensure_len_at, read_table_varint, read_varint_slice,
+	reserve_with_hint, serialized_len_prefix, write_len,
 };
 use crate::reader::BinReader;
 
 use super::{
-	ScanningSequenceAlgorithm, open_inner_range, par_deque, split_optional_cursor,
-	stream_column_par, try_init_array,
+	ScanningSequenceAlgorithm, deserialize_nested_par, open_inner_range, par_deque,
+	split_optional_cursor, try_init_array,
 };
 
 // ---------------------------------------------------------------------------
@@ -63,7 +64,7 @@ fn scan_lengths_range<'a>(
 	let mut total = 0usize;
 	let mut scan = |n| {
 		for _ in 0..n {
-			let len = read_table_len(&mut table)?;
+			let len: usize = read_varint_slice(&mut table)?;
 			total = total
 				.checked_add(len)
 				.ok_or(BinError::LengthOverflow(len as u64))?;
@@ -103,7 +104,7 @@ fn split_quic_lengths(
 	let mut rest = lengths;
 	let mut sum = 0;
 	for _ in 0..mid {
-		sum += read_table_len(&mut rest)?;
+		sum += read_varint_slice::<usize>(&mut rest)?;
 	}
 	Ok((&lengths[..lengths.len() - rest.len()], rest, sum))
 }
@@ -120,20 +121,6 @@ pub struct StringCollectionAlgorithm;
 
 impl sealed::Sealed for StringCollectionAlgorithm {}
 
-// The table has already been scanned and validated. Advancing through
-// lengths requires neither a depth limit nor a separate storage counter.
-#[inline(always)]
-fn next_length(lengths: &mut &[u8], all_1byte: bool) -> BinResult<usize> {
-	if all_1byte {
-		let first = lengths.split_off_first().ok_or(BinError::UnexpectedEof {
-			needed: 1,
-			remaining: 0,
-		})?;
-		return Ok(usize::from(*first));
-	}
-	read_table_len(lengths)
-}
-
 /// Validated string column cursor — UTF-8 is validated on construction so
 /// reading from unvalidated bytes is unrepresentable.
 #[doc(hidden)]
@@ -148,8 +135,16 @@ impl ColumnCursor for StringCursor<'_> {
 
 	#[inline(always)]
 	fn next_item(&mut self, _budget: &mut BinReader<'_>) -> BinResult<String> {
-		let len = next_length(&mut self.lengths, self.all_1byte)?;
-		take_utf8_str(&mut self.rest, len)
+		let len: usize = read_table_varint(&mut self.lengths, self.all_1byte)?;
+		if len == 0 {
+			return Ok(String::new());
+		}
+		let (slice, tail) = self
+			.rest
+			.split_at_checked(len)
+			.ok_or(BinError::InvalidUtf8)?;
+		self.rest = tail;
+		BinReader::copy_str(slice)
 	}
 }
 
@@ -391,16 +386,6 @@ impl<const N: usize> BinaryArrayAlgorithm<String, N> for StringCollectionAlgorit
 	}
 }
 
-#[inline(always)]
-fn take_utf8_str(rest: &mut &str, len: usize) -> BinResult<String> {
-	if len == 0 {
-		return Ok(String::new());
-	}
-	let (slice, tail) = rest.split_at_checked(len).ok_or(BinError::InvalidUtf8)?;
-	*rest = tail;
-	BinReader::copy_str(slice)
-}
-
 #[inline]
 pub(crate) fn validate_utf8(bytes: &[u8]) -> BinResult<&str> {
 	#[cfg(feature = "simd-utf8")]
@@ -529,7 +514,7 @@ impl<C: ColumnCursor> ColumnCursor for VecCursor<'_, C> {
 
 	#[inline]
 	fn next_item(&mut self, budget: &mut BinReader<'_>) -> BinResult<Vec<C::Item>> {
-		let len = next_length(&mut self.lengths, self.all_1byte)?;
+		let len: usize = read_table_varint(&mut self.lengths, self.all_1byte)?;
 		if len == 0 {
 			return Ok(Vec::new());
 		}
@@ -686,13 +671,9 @@ impl<T: BinSerialize> SequenceColumnExt<Vec<T>> for ColumnarVecAlgorithm {
 		reader: &mut BinReader<'_>,
 		count: usize,
 	) -> BinResult<Vec<Vec<T::DeserTarget>>> {
-		if const { !T::SequenceAlgorithm::HAS_PARALLEL_COLUMN_DECODE }
-			|| !crate::api::can_parallelize_bytes(reader.remaining())
-		{
-			return stream_column_par::<Vec<T>, Self>(reader, count);
-		}
-		open_vec_cursor::<T, _>(reader, count, par_deque::<T>)?
-			.take_items(count, reader)
+		deserialize_nested_par::<Vec<T>, Self, _>(reader, count, |r, n| {
+			open_vec_cursor::<T, _>(r, n, par_deque::<T>)
+		})
 	}
 
 	fn serialize_column<'a, I>(values: I, count: usize, buffer: &mut Vec<u8>)
@@ -800,19 +781,17 @@ impl<T: BinSerialize> BinarySequenceAlgorithm<Vec<T>> for ColumnarVecAlgorithm {
 			buffer.resize(buffer.len() + values.len(), 0);
 			return;
 		}
-		let prefix = serialized_len_prefix(values.len());
-		let min_needed = prefix.saturating_add(values.len());
-		if buffer.capacity() - buffer.len() < min_needed {
-			let hint = <Self as SequenceColumnExt<Vec<T>>>::column_size_hint(
+		let count = values.len();
+		reserve_with_hint(buffer, serialized_len_prefix(count), count, || {
+			<Self as SequenceColumnExt<Vec<T>>>::column_size_hint(
 				values.iter(),
-				values.len(),
-			);
-			buffer.reserve(prefix.saturating_add(hint));
-		}
-		write_len(buffer, values.len());
+				count,
+			)
+		});
+		write_len(buffer, count);
 		<Self as SequenceColumnExt<Vec<T>>>::serialize_column(
 			values.iter(),
-			values.len(),
+			count,
 			buffer,
 		);
 	}
