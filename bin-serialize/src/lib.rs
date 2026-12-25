@@ -37,9 +37,9 @@
 //!
 //! - **Fixed-width types ([`FixedWidth`])**: little-endian primitives, `usize` /
 //!   `isize` (8-byte LE), `NonZero*`, `bool` (1 byte), `char` (4-byte LE),
-//!   `Duration` (12 bytes), IP/Socket addresses, `[bool; N]` (bit-packed),
-//!   `[T; N]`, tuples `(A, B, ...)`, and `Range*<T>` where inner types are
-//!   `FixedWidth`, plus `#[bin_serialize(fixed)]` structs.
+//!   `Duration` (12 bytes), `Ipv4Addr`/`Ipv6Addr`, `SocketAddrV4`/`SocketAddrV6`,
+//!   `[bool; N]` (bit-packed), `[T; N]`, tuples `(A, B, ...)`, and `Range*<T>`
+//!   where inner types are `FixedWidth`, plus `#[bin_serialize(fixed)]` structs.
 //! - **Extended canonical QUIC varints**: `0..=63` (1 B), `64..=16_383` (2 B),
 //!   `16_384..=1_073_741_823` (4 B), `1_073_741_824..=0x3eff_ffff_ffff_ffff`
 //!   (8 B), and `0x3f00_0000_0000_0000..=u64::MAX` (`0xff` + 8-byte BE `u64`).
