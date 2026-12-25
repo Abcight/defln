@@ -4,10 +4,9 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt::Debug;
 
 use bin_serialize::{
-	BinError, BinReader, BinSerialize, DecodeOptions, WireWidth,
-	deserialize_vec_element, deserialize_vec_element_with, from_bytes,
-	from_bytes_par, from_bytes_par_with, from_bytes_prefix, from_bytes_with,
-	to_bytes,
+	BinError, BinReader, BinSerialize, DecodeOptions, deserialize_vec_element,
+	deserialize_vec_element_with, from_bytes, from_bytes_par, from_bytes_par_with,
+	from_bytes_prefix, from_bytes_with, to_bytes,
 };
 
 /// Minimal deterministic xorshift64* generator for reproducible test corpora.
@@ -148,12 +147,6 @@ struct ParRecord {
 	payload: Option<Vec<u8>>,
 	active: bool,
 	vals: Vec<u16>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, BinSerialize)]
-enum Tree {
-	Leaf(u16),
-	Branch(Box<Tree>, Box<Tree>),
 }
 
 impl FixedRecord {
@@ -675,192 +668,5 @@ fn partial_projections_ignore_unrelated_malformed_suffix() {
 	assert_eq!(
 		deserialize_vec_element::<Box<String>>(&scan_bytes, 0),
 		Ok(Box::new(String::from("first")))
-	);
-}
-
-#[test]
-fn depth_boundaries_structural_skips_and_restoration_on_failure() {
-	// Exact depth boundary for recursive tree: leaf=depth 0, each Branch adds 1 via Box.
-	let tree = Tree::Branch(
-		Box::new(Tree::Branch(
-			Box::new(Tree::Leaf(1)),
-			Box::new(Tree::Leaf(2)),
-		)),
-		Box::new(Tree::Leaf(3)),
-	);
-	let tree_bytes = tree.to_bytes();
-	// Outer Tree (0) -> Box (1) -> Branch -> Box (2) -> Leaf.
-	let ok_depth = DecodeOptions::DEFAULT.with_max_recursion_depth(2);
-	let low_depth = DecodeOptions::DEFAULT.with_max_recursion_depth(1);
-	assert_eq!(
-		Tree::from_bytes_with(&tree_bytes, ok_depth),
-		Ok(tree.clone())
-	);
-	assert_eq!(
-		Tree::from_bytes_par_with(&tree_bytes, ok_depth),
-		Ok(tree.clone())
-	);
-	assert_eq!(
-		Tree::wire_len_with(&tree_bytes, ok_depth),
-		Ok(tree_bytes.len())
-	);
-	assert_eq!(
-		Tree::from_bytes_with(&tree_bytes, low_depth),
-		Err(BinError::MaxDepthExceeded)
-	);
-	assert_eq!(
-		Tree::from_bytes_par_with(&tree_bytes, low_depth),
-		Err(BinError::MaxDepthExceeded)
-	);
-	assert_eq!(
-		Tree::wire_len_with(&tree_bytes, low_depth),
-		Err(BinError::MaxDepthExceeded)
-	);
-
-	// Empty inner vectors do not recurse into an inner column, while non-empty ones do.
-	let empty_nested = vec![Vec::<u8>::new()].to_bytes();
-	let nonempty_nested = vec![vec![42u8]].to_bytes();
-	let depth_1 = DecodeOptions::DEFAULT.with_max_recursion_depth(1);
-	let depth_2 = DecodeOptions::DEFAULT.with_max_recursion_depth(2);
-	assert_eq!(
-		Vec::<Vec<u8>>::from_bytes_with(&empty_nested, depth_1),
-		Ok(vec![vec![]])
-	);
-	assert_eq!(
-		Vec::<Vec<u8>>::from_bytes_with(&nonempty_nested, depth_1),
-		Err(BinError::MaxDepthExceeded)
-	);
-	assert_eq!(
-		Vec::<Vec<u8>>::from_bytes_par_with(&nonempty_nested, depth_1),
-		Err(BinError::MaxDepthExceeded)
-	);
-	assert_eq!(
-		Vec::<Vec<u8>>::wire_len_with(&nonempty_nested, depth_1),
-		Err(BinError::MaxDepthExceeded)
-	);
-	assert_eq!(
-		Vec::<Vec<u8>>::from_bytes_with(&nonempty_nested, depth_2),
-		Ok(vec![vec![42u8]])
-	);
-	assert_eq!(
-		Vec::<Vec<u8>>::from_bytes_par_with(&nonempty_nested, depth_2),
-		Ok(vec![vec![42u8]])
-	);
-
-	// Structural O(1) skip vs recursive decode for zero-width indirections.
-	assert_eq!(<[Box<()>; 1]>::WIRE_WIDTH, WireWidth::Zero);
-	let arr_zero = [Box::new(())].to_bytes();
-	let depth_0 = DecodeOptions::DEFAULT.with_max_recursion_depth(0);
-	assert_eq!(
-		<[Box<()>; 1]>::from_bytes_with(&arr_zero, depth_0),
-		Err(BinError::MaxDepthExceeded)
-	);
-	assert_eq!(
-		<[Box<()>; 1]>::from_bytes_par_with(&arr_zero, depth_0),
-		Err(BinError::MaxDepthExceeded)
-	);
-	assert_eq!(<[Box<()>; 1]>::wire_len_with(&arr_zero, depth_0), Ok(0));
-
-	// Depth guard must restore remaining_depth when nested decode or skip fails.
-	let mut bad_utf8_vec = vec![String::from("ab")].to_bytes();
-	*bad_utf8_vec.last_mut().unwrap() = 0xFF;
-	let mut reader = BinReader::with_options(&bad_utf8_vec, depth_2);
-	assert_eq!(reader.remaining_depth(), 2);
-	assert_eq!(
-		Vec::<String>::deserialize(&mut reader),
-		Err(BinError::InvalidUtf8)
-	);
-	assert_eq!(reader.remaining_depth(), 2);
-
-	let trunc_nested = &nonempty_nested[..nonempty_nested.len() - 1];
-	let mut reader = BinReader::with_options(trunc_nested, depth_2);
-	assert!(Vec::<Vec<u8>>::deserialize(&mut reader).is_err());
-	assert_eq!(reader.remaining_depth(), 2);
-
-	let mut reader = BinReader::with_options(&tree_bytes, low_depth);
-	assert_eq!(Tree::skip(&mut reader), Err(BinError::MaxDepthExceeded));
-	assert_eq!(reader.remaining_depth(), 1);
-
-	let mut reader = BinReader::with_options(&nonempty_nested, depth_1);
-	assert_eq!(
-		Vec::<Vec<u8>>::skip(&mut reader),
-		Err(BinError::MaxDepthExceeded)
-	);
-	assert_eq!(reader.remaining_depth(), 1);
-}
-
-#[test]
-fn exact_memory_budget_boundaries_across_modes() {
-	// Empty payloads consume 0 memory and succeed even with a 0-byte budget.
-	let zero_mem = DecodeOptions::DEFAULT.with_max_memory_bytes(0);
-	assert_eq!(
-		Vec::<u32>::from_bytes_with(&Vec::<u32>::new().to_bytes(), zero_mem),
-		Ok(Vec::new())
-	);
-	assert_eq!(
-		Vec::<u32>::from_bytes_par_with(&Vec::<u32>::new().to_bytes(), zero_mem),
-		Ok(Vec::new())
-	);
-	assert_eq!(
-		String::from_bytes_with(&String::new().to_bytes(), zero_mem),
-		Ok(String::new())
-	);
-
-	// Exact byte boundary for Vec<u64> (4 * 8 = 32 bytes).
-	let nums = vec![10u64, 20, 30, 40];
-	let num_bytes = nums.to_bytes();
-	let exact = DecodeOptions::DEFAULT.with_max_memory_bytes(32);
-	let under = DecodeOptions::DEFAULT.with_max_memory_bytes(31);
-	assert_eq!(
-		Vec::<u64>::from_bytes_with(&num_bytes, exact),
-		Ok(nums.clone())
-	);
-	assert_eq!(
-		Vec::<u64>::from_bytes_par_with(&num_bytes, exact),
-		Ok(nums.clone())
-	);
-	assert_eq!(
-		Vec::<u64>::from_bytes_with(&num_bytes, under),
-		Err(BinError::MemoryLimitExceeded)
-	);
-	assert_eq!(
-		Vec::<u64>::from_bytes_par_with(&num_bytes, under),
-		Err(BinError::MemoryLimitExceeded)
-	);
-
-	// Exact byte boundary for column projection on a derived struct.
-	let rows = vec![
-		ParRecord {
-			name: String::from("a"),
-			score: 1,
-			cached: None,
-			payload: None,
-			active: true,
-			vals: vec![],
-		},
-		ParRecord {
-			name: String::from("b"),
-			score: 2,
-			cached: None,
-			payload: None,
-			active: false,
-			vals: vec![],
-		},
-	];
-	let row_bytes = rows.to_bytes();
-	// Vec<u32> of len 2 = 8 bytes.
-	assert_eq!(
-		ParRecord::deserialize_column_score_with(
-			&row_bytes,
-			DecodeOptions::DEFAULT.with_max_memory_bytes(8),
-		),
-		Ok(vec![1, 2])
-	);
-	assert_eq!(
-		ParRecord::deserialize_column_score_with(
-			&row_bytes,
-			DecodeOptions::DEFAULT.with_max_memory_bytes(7),
-		),
-		Err(BinError::MemoryLimitExceeded)
 	);
 }

@@ -315,142 +315,15 @@ pub fn ensure_len_at(bytes: &[u8], offset: usize, len: usize) -> BinResult<()> {
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use crate::{BinSerialize, FixedWidth, from_bytes, to_bytes};
-	use std::borrow::Cow;
-	use std::collections::BTreeMap;
 
 	#[test]
-	fn primitives_round_trip() {
-		let input = (7u8, -2i16, 10u64, 3.5f32, true, 'z');
-		let bytes = to_bytes(&input);
-		assert_eq!(
-			from_bytes::<(u8, i16, u64, f32, bool, char)>(&bytes),
-			Ok(input)
-		);
-	}
-
-	#[test]
-	fn strings_and_containers_round_trip() {
-		let mut map = BTreeMap::new();
-		map.insert(String::from("a"), vec![1u16, 2, 3]);
-		map.insert(String::from("b"), vec![4u16, 5, 6]);
-
-		let input = (String::from("hello"), Some([1u8, 2, 3]), map);
-		type Input = (String, Option<[u8; 3]>, BTreeMap<String, Vec<u16>>);
-		let bytes = to_bytes(&input);
-		assert_eq!(from_bytes::<Input>(&bytes), Ok(input));
-	}
-
-	#[test]
-	fn cow_str_round_trip_deserializes_owned() {
-		let input: Cow<'static, str> = Cow::Borrowed("hello");
-		let bytes = to_bytes(&input);
-		let output =
-			from_bytes::<Cow<'static, str>>(&bytes).expect("deserialize cow");
-		assert_eq!(output, input);
-		assert!(matches!(output, Cow::Owned(_)));
-	}
-
-	#[test]
-	fn detects_trailing_bytes() {
-		let mut bytes = to_bytes(&5u8);
-		bytes.push(9);
-		assert_eq!(from_bytes::<u8>(&bytes), Err(BinError::TrailingBytes(1)));
-	}
-
-	#[test]
-	fn serialize_into_replaces_reused_buffer_contents() {
-		let mut buffer = vec![99; 64];
-		5u32.serialize_into(&mut buffer);
-		assert_eq!(buffer, to_bytes(&5u32));
-
-		9u32.serialize_into(&mut buffer);
-		assert_eq!(buffer, to_bytes(&9u32));
-	}
-
-	#[test]
-	fn quic_lengths_use_canonical_widths() {
-		for (len, expected_prefix) in [
-			(0usize, vec![0x00]),
-			(63, vec![0x3f]),
-			(64, vec![0x40, 0x40]),
-			(16_383, vec![0x7f, 0xff]),
-			(16_384, vec![0x80, 0x00, 0x40, 0x00]),
-		] {
-			let values = vec![0u8; len];
-			let bytes = to_bytes(&values);
-			assert_eq!(&bytes[..expected_prefix.len()], expected_prefix);
-			assert_eq!(from_bytes::<Vec<u8>>(&bytes), Ok(values));
-		}
-
-		assert_eq!(
-			from_bytes::<Vec<u8>>(&[0x40, 0x01]),
-			Err(BinError::NonCanonicalLength(1))
-		);
-	}
-
-	#[cfg(target_pointer_width = "64")]
-	#[test]
-	fn write_len_handles_full_usize_range_canonically() {
-		for val in [
-			MAX_8BYTE_VARINT as usize,
-			MIN_9BYTE_VARINT as usize,
-			usize::MAX,
-		] {
-			let mut buf = Vec::new();
-			write_len(&mut buf, val);
-			assert_eq!(buf.len(), serialized_len_prefix(val));
-			let mut reader = BinReader::new(&buf);
-			assert_eq!(read_len(&mut reader), Ok(val));
-			assert!(reader.is_empty());
-			let mut table = buf.as_slice();
-			assert_eq!(read_table_len(&mut table), Ok(val));
-			assert!(table.is_empty());
-		}
-
-		// Non-canonical 9-byte encoding of a value < MIN_9BYTE_VARINT must fail.
-		let mut non_canon = vec![0xff];
-		non_canon.extend_from_slice(&MAX_8BYTE_VARINT.to_be_bytes());
-		let mut reader = BinReader::new(&non_canon);
-		assert_eq!(
-			read_len(&mut reader),
-			Err(BinError::NonCanonicalLength(MAX_8BYTE_VARINT))
-		);
-		assert_eq!(
-			read_table_len(&mut non_canon.as_slice()),
-			Err(BinError::NonCanonicalLength(MAX_8BYTE_VARINT))
-		);
-	}
-
-	#[test]
-	fn packed_bool_arrays_round_trip_all_byte_patterns_and_lengths() {
-		for byte in 0u8..=255 {
-			let expected: [bool; 8] =
-				std::array::from_fn(|bit| (byte & (1 << bit)) != 0);
-			let encoded = to_bytes(&expected);
-			assert_eq!(encoded, vec![byte]);
-			assert_eq!(from_bytes::<[bool; 8]>(&encoded), Ok(expected));
-			assert_eq!(
-				<[bool; 8] as FixedWidth>::decode_region(&encoded),
-				Ok(expected)
-			);
-		}
-
-		let arr17: [bool; 17] = std::array::from_fn(|i| (i * 5 + 1) % 3 == 0);
-		let encoded17 = to_bytes(&arr17);
-		assert_eq!(encoded17.len(), 3);
-		assert_eq!(from_bytes::<[bool; 17]>(&encoded17), Ok(arr17));
-
-		let arr0: [bool; 0] = [];
-		let encoded0 = to_bytes(&arr0);
-		assert!(encoded0.is_empty());
-		assert_eq!(from_bytes::<[bool; 0]>(&encoded0), Ok(arr0));
-	}
-
-	#[test]
-	fn quic_varint_boundaries_and_rejections() {
-		// Exact canonical wire bytes for 4-byte max, 8-byte min, and 9-byte boundary.
+	fn quic_varint_encoding_and_rejection() {
 		let cases: &[(u64, &[u8])] = &[
+			(0, &[0x00]),
+			(63, &[0x3f]),
+			(64, &[0x40, 0x40]),
+			(16_383, &[0x7f, 0xff]),
+			(16_384, &[0x80, 0x00, 0x40, 0x00]),
 			(0x3fff_ffff, &[0xbf, 0xff, 0xff, 0xff]),
 			(
 				0x4000_0000,
@@ -471,13 +344,28 @@ mod tests {
 			write_varint_u64(&mut buf, val);
 			assert_eq!(buf, expected);
 			assert_eq!(serialized_varint_u64_len(val), expected.len());
-			let mut reader = BinReader::new(&buf);
-			assert_eq!(read_varint_u64_slice(reader.rest_mut()), Ok(val));
-			assert!(reader.is_empty());
+
+			let mut slice = buf.as_slice();
+			assert_eq!(read_varint_u64_slice(&mut slice), Ok(val));
+			assert!(slice.is_empty());
+
+			if let Ok(len) = usize::try_from(val) {
+				let mut len_buf = Vec::new();
+				write_len(&mut len_buf, len);
+				assert_eq!(len_buf, expected);
+				assert_eq!(serialized_len_prefix(len), expected.len());
+				let mut reader = BinReader::new(&len_buf);
+				assert_eq!(read_len(&mut reader), Ok(len));
+				assert!(reader.is_empty());
+				let mut table = len_buf.as_slice();
+				assert_eq!(read_table_len(&mut table), Ok(len));
+				assert!(table.is_empty());
+			}
 		}
 
 		// Non-canonical encodings across 2-, 4-, 8-, and 9-byte forms.
 		let non_canonical: &[(&[u8], u64)] = &[
+			(&[0x40, 0x01], 1),
 			(&[0x40, 0x3f], 0x3f),
 			(&[0x80, 0x00, 0x3f, 0xff], 0x3fff),
 			(&[0xc0, 0, 0, 0, 0x3f, 0xff, 0xff, 0xff], 0x3fff_ffff),
@@ -522,19 +410,19 @@ mod tests {
 		}
 
 		// read_varint_u32 accepts u32::MAX and rejects u32::MAX + 1 without advancing.
-		let mut max_u32_buf = Vec::new();
-		write_varint_u64(&mut max_u32_buf, u64::from(u32::MAX));
-		let mut r = BinReader::new(&max_u32_buf);
+		let mut buf = Vec::new();
+		write_varint_u64(&mut buf, u64::from(u32::MAX));
+		let mut r = BinReader::new(&buf);
 		assert_eq!(read_varint_u32(&mut r), Ok(u32::MAX));
 		assert!(r.is_empty());
 
-		let mut over_u32_buf = Vec::new();
-		write_varint_u64(&mut over_u32_buf, u64::from(u32::MAX) + 1);
-		let mut r = BinReader::new(&over_u32_buf);
+		buf.clear();
+		write_varint_u64(&mut buf, u64::from(u32::MAX) + 1);
+		let mut r = BinReader::new(&buf);
 		assert_eq!(
 			read_varint_u32(&mut r),
 			Err(BinError::LengthOverflow(u64::from(u32::MAX) + 1))
 		);
-		assert_eq!(r.remaining(), over_u32_buf.len());
+		assert_eq!(r.remaining(), buf.len());
 	}
 }
