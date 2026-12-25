@@ -1,7 +1,7 @@
 use std::num::NonZeroUsize;
 
 use crate::error::{BinError, BinResult};
-use crate::reader::BinReader;
+use crate::reader::{BinReader, unexpected_eof};
 
 /// Compile-time classification of a type's serialized wire byte width.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -147,12 +147,6 @@ pub(crate) fn ensure_collection_len(
 
 #[cold]
 #[inline(never)]
-fn unexpected_eof_at(needed: usize, remaining: usize) -> BinError {
-	BinError::UnexpectedEof { needed, remaining }
-}
-
-#[cold]
-#[inline(never)]
 fn non_canonical_length(value: u64) -> BinError {
 	BinError::NonCanonicalLength(value)
 }
@@ -219,7 +213,7 @@ pub const fn serialized_varint_u64_len(value: u64) -> usize {
 #[inline(always)]
 pub(crate) fn read_varint_u64_slice(bytes: &mut &[u8]) -> BinResult<u64> {
 	let Some((&first, tail)) = bytes.split_first() else {
-		return Err(unexpected_eof_at(1, 0));
+		return Err(unexpected_eof(1, 0));
 	};
 	if first < 0x40 {
 		*bytes = tail;
@@ -227,7 +221,7 @@ pub(crate) fn read_varint_u64_slice(bytes: &mut &[u8]) -> BinResult<u64> {
 	}
 	if first < 0x80 {
 		let Some((&second, rest)) = tail.split_first() else {
-			return Err(unexpected_eof_at(1, 0));
+			return Err(unexpected_eof(1, 0));
 		};
 		let value = (u64::from(first & 0x3f) << 8) | u64::from(second);
 		if value < 0x40 {
@@ -240,13 +234,8 @@ pub(crate) fn read_varint_u64_slice(bytes: &mut &[u8]) -> BinResult<u64> {
 }
 
 #[inline(always)]
-pub fn read_varint_u64(reader: &mut BinReader<'_>) -> BinResult<u64> {
-	read_varint_u64_slice(reader.rest_mut())
-}
-
-#[inline(always)]
 pub fn read_len(reader: &mut BinReader<'_>) -> BinResult<usize> {
-	let value = read_varint_u64(reader)?;
+	let value = read_varint_u64_slice(reader.rest_mut())?;
 	usize::try_from(value).map_err(|_| length_overflow(value))
 }
 
@@ -272,7 +261,7 @@ fn read_varint_u64_multibyte_slice<'a>(
 ) -> BinResult<u64> {
 	if first == 0xff {
 		let Some((chunk, rest)) = tail.split_first_chunk::<8>() else {
-			return Err(unexpected_eof_at(8, tail.len()));
+			return Err(unexpected_eof(8, tail.len()));
 		};
 		let value = u64::from_be_bytes(*chunk);
 		if value < MIN_9BYTE_VARINT {
@@ -282,16 +271,18 @@ fn read_varint_u64_multibyte_slice<'a>(
 		return Ok(value);
 	}
 	let tag = first >> 6;
-	let prefix_len = 1usize << tag;
-	let needed = prefix_len - 1;
+	let needed = (1usize << tag) - 1;
 	let Some((head, rest)) = tail.split_at_checked(needed) else {
-		return Err(unexpected_eof_at(needed, tail.len()));
+		return Err(unexpected_eof(needed, tail.len()));
 	};
 	let mut value = u64::from(first & 0x3f);
 	for &byte in head {
 		value = (value << 8) | u64::from(byte);
 	}
-	let value = validate_varint_u64(value, tag)?;
+	let minimum = if tag == 2 { 0x4000 } else { 0x4000_0000 };
+	if value < minimum {
+		return Err(non_canonical_length(value));
+	}
 	*bytes = rest;
 	Ok(value)
 }
@@ -307,20 +298,6 @@ pub(crate) fn read_table_len(bytes: &mut &[u8]) -> BinResult<usize> {
 }
 
 #[inline]
-fn validate_varint_u64(value: u64, tag: u8) -> BinResult<u64> {
-	let minimum = match tag {
-		0 => 0,
-		1 => 0x40,
-		2 => 0x4000,
-		_ => 0x4000_0000,
-	};
-	if value < minimum {
-		return Err(non_canonical_length(value));
-	}
-	Ok(value)
-}
-
-#[inline]
 pub(crate) fn skip_bytes(reader: &mut BinReader<'_>) -> BinResult<()> {
 	let len = read_len(reader)?;
 	reader.skip(len)
@@ -330,7 +307,7 @@ pub(crate) fn skip_bytes(reader: &mut BinReader<'_>) -> BinResult<()> {
 pub fn ensure_len_at(bytes: &[u8], offset: usize, len: usize) -> BinResult<()> {
 	let remaining = bytes.len().saturating_sub(offset);
 	if offset > bytes.len() || remaining < len {
-		return Err(unexpected_eof_at(len, remaining));
+		return Err(unexpected_eof(len, remaining));
 	}
 	Ok(())
 }
@@ -495,7 +472,7 @@ mod tests {
 			assert_eq!(buf, expected);
 			assert_eq!(serialized_varint_u64_len(val), expected.len());
 			let mut reader = BinReader::new(&buf);
-			assert_eq!(read_varint_u64(&mut reader), Ok(val));
+			assert_eq!(read_varint_u64_slice(reader.rest_mut()), Ok(val));
 			assert!(reader.is_empty());
 		}
 

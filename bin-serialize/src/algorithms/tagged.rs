@@ -6,7 +6,6 @@ use std::ops::Range;
 use crate::api::{
 	BinSerialize, BinarySequenceAlgorithm, ColumnCursor, ParColumnCursor,
 	SequenceColumnExt, UnitEnumColumn, collect_cursor, sealed,
-	split_par_cursor_range,
 };
 use crate::direct::{
 	BitWriter, DirectEncode, DirectLayout, Fallback, OptionWriter, OutputRegion,
@@ -1172,8 +1171,14 @@ impl<T: UnitEnumColumn> SequenceColumnExt<T> for UnitEnumSequenceAlgorithm {
 		count: usize,
 		range: Range<usize>,
 	) -> BinResult<Self::Cursor<'a>> {
-		let cursor = Self::open_cursor(reader, count)?;
-		split_par_cursor_range(cursor, reader, count, range)
+		let mut cursor = Self::open_cursor(reader, count)?;
+		if range.start > 0 {
+			cursor = cursor.split_at(range.start, reader)?.1;
+		}
+		if range.end < count {
+			cursor = cursor.split_at(range.len(), reader)?.0;
+		}
+		Ok(cursor)
 	}
 
 	#[inline]

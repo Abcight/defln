@@ -396,22 +396,6 @@ pub(crate) fn collect_cursor<C: ColumnCursor>(
 	budget.collect_rows(count, |_, reader| cursor.next_item(reader))
 }
 
-#[inline]
-pub(crate) fn split_par_cursor_range<P: ParColumnCursor>(
-	mut par: P,
-	budget: &BinReader<'_>,
-	count: usize,
-	range: Range<usize>,
-) -> BinResult<P::Cursor> {
-	if range.start > 0 {
-		par = par.split_at(range.start, budget)?.1;
-	}
-	if range.end < count {
-		par = par.split_at(range.len(), budget)?.0;
-	}
-	par.into_cursor()
-}
-
 /// Splittable column handle used for parallel row-chunk decoding and range
 /// slicing. Cannot yield items until explicitly converted into a validated
 /// [`ColumnCursor`] via [`Self::into_cursor`].

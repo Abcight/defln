@@ -710,31 +710,37 @@ impl_smart_pointer!(Rc, 2 * size_of::<usize>());
 // Standard library collections (VecDeque, LinkedList, HashSet/BTreeSet, Maps)
 // ---------------------------------------------------------------------------
 
-fn serialize_iter_seq<'a, T: BinSerialize + 'a>(
-	iter: impl ExactSizeIterator<Item = &'a T>,
+#[inline]
+fn serialize_iter<I: ExactSizeIterator>(
+	iter: I,
+	width: WireWidth,
 	buffer: &mut Vec<u8>,
+	mut write_item: impl FnMut(I::Item, &mut Vec<u8>),
 ) {
 	let len = iter.len();
-	if let Some(width) = const { T::WIRE_WIDTH.as_fixed() } {
+	if let Some(width) = width.as_fixed() {
 		buffer.reserve(
 			serialized_len_prefix(len).saturating_add(len.saturating_mul(width)),
 		);
 	}
 	write_len(buffer, len);
 	for item in iter {
-		item.serialize(buffer);
+		write_item(item, buffer);
 	}
 }
 
-fn serialized_len_iter_seq<'a, T: BinSerialize + 'a>(
-	iter: impl ExactSizeIterator<Item = &'a T>,
+#[inline]
+fn serialized_len_iter<I: ExactSizeIterator>(
+	iter: I,
+	width: WireWidth,
+	item_len: impl FnMut(I::Item) -> usize,
 ) -> usize {
 	let len = iter.len();
 	let prefix = serialized_len_prefix(len);
-	if let Some(width) = const { T::WIRE_WIDTH.as_fixed() } {
+	if let Some(width) = width.as_fixed() {
 		return prefix + len * width;
 	}
-	prefix + iter.map(BinSerialize::serialized_len).sum::<usize>()
+	prefix + iter.map(item_len).sum::<usize>()
 }
 
 #[inline]
@@ -877,8 +883,8 @@ macro_rules! impl_seq_collection {
 		impl_std_collection!(
 			impl[$($gen)*] $ty => $target
 			where [$($bound)*]
-			serialize = |s, buf| serialize_iter_seq(s.iter(), buf),
-			serialized_len = |s| serialized_len_iter_seq(s.iter()),
+			serialize = |s, buf| serialize_iter(s.iter(), T::WIRE_WIDTH, buf, T::serialize),
+			serialized_len = |s| serialized_len_iter(s.iter(), T::WIRE_WIDTH, T::serialized_len),
 			skip = |r| skip_collection(r, T::WIRE_WIDTH, skip_value_checked::<T>),
 			deserialize = |$reader, $par| $deser
 		);
@@ -942,38 +948,6 @@ const fn pair_wire_width<K: BinSerialize, V: BinSerialize>() -> WireWidth {
 	K::WIRE_WIDTH.checked_add(V::WIRE_WIDTH)
 }
 
-fn serialize_iter_map<'a, K: BinSerialize + 'a, V: BinSerialize + 'a>(
-	iter: impl ExactSizeIterator<Item = (&'a K, &'a V)>,
-	buffer: &mut Vec<u8>,
-) {
-	let len = iter.len();
-	if let Some(entry_width) = const { pair_wire_width::<K, V>().as_fixed() } {
-		buffer.reserve(
-			serialized_len_prefix(len)
-				.saturating_add(len.saturating_mul(entry_width)),
-		);
-	}
-	write_len(buffer, len);
-	for (key, value) in iter {
-		key.serialize(buffer);
-		value.serialize(buffer);
-	}
-}
-
-fn serialized_len_iter_map<'a, K: BinSerialize + 'a, V: BinSerialize + 'a>(
-	iter: impl ExactSizeIterator<Item = (&'a K, &'a V)>,
-) -> usize {
-	let len = iter.len();
-	let prefix = serialized_len_prefix(len);
-	if let Some(entry_width) = const { pair_wire_width::<K, V>().as_fixed() } {
-		return prefix + len * entry_width;
-	}
-	prefix
-		+ iter
-			.map(|(k, v)| k.serialized_len() + v.serialized_len())
-			.sum::<usize>()
-}
-
 macro_rules! impl_map_collection {
 	(
 		impl[$($gen:tt)*] $ty:ty => $target:ty
@@ -983,8 +957,20 @@ macro_rules! impl_map_collection {
 		impl_std_collection!(
 			impl[$($gen)*] $ty => $target
 			where [$($bound)*]
-			serialize = |s, buf| serialize_iter_map(s.iter(), buf),
-			serialized_len = |s| serialized_len_iter_map(s.iter()),
+			serialize = |s, buf| serialize_iter(
+				s.iter(),
+				const { pair_wire_width::<K, V>() },
+				buf,
+				|(k, v), b| {
+					k.serialize(b);
+					v.serialize(b);
+				},
+			),
+			serialized_len = |s| serialized_len_iter(
+				s.iter(),
+				const { pair_wire_width::<K, V>() },
+				|(k, v)| k.serialized_len() + v.serialized_len(),
+			),
 			skip = |r| skip_collection(r, const { pair_wire_width::<K, V>() }, |r| {
 				skip_value_checked::<K>(r)?;
 				skip_value_checked::<V>(r)
@@ -1175,108 +1161,29 @@ impl_single_bound_range!(
 	RangeToInclusive { end },
 );
 
-/// Implements `BinSerialize` + `FixedWidth` for a fixed-width composite struct
-/// whose wire layout is a sequence of `FixedWidth` fields.
-macro_rules! impl_fixed_composite {
-	(
-		$ty:ty, width = $width:expr;
-		fields = [$(($f:ident: $fty:ty, $start:expr, $end:expr, |$s:ident| $get:expr)),+ $(,)?];
-		build = |$($arg:ident),+| $build:expr
-	) => {
-		impl BinSerialize for $ty {
-			type DeserTarget = Self;
-			type ArrayAlgorithm<const N: usize> = StandardArrayAlgorithm;
-			type SequenceAlgorithm = FixedSequenceAlgorithm;
-			const WIRE_WIDTH: WireWidth = WireWidth::fixed($width);
-
-			#[inline]
-			fn serialize(&self, buffer: &mut Vec<u8>) {
-				buffer.reserve($width);
-				$({ let $s = self; ($get).serialize(buffer); })+
-			}
-
-			#[inline]
-			fn deserialize(reader: &mut BinReader<'_>) -> BinResult<Self> {
-				Self::decode_region(reader.read_exact($width)?)
-			}
-		}
-
-		impl FixedWidth for $ty {
-			#[inline]
-			fn encode_region(&self, destination: &mut [u8]) -> BinResult<()> {
-				check_region_len(destination.len(), $width)?;
-				$({
-					let $s = self;
-					($get).encode_region(&mut destination[$start..$end])?;
-				})+
-				Ok(())
-			}
-
-			#[inline]
-			fn decode_region_in(
-				bytes: &[u8],
-				_budget: &BinReader<'_>,
-				_remaining_depth: u32,
-				_par: bool,
-			) -> BinResult<Self> {
-				Self::decode_region(bytes)
-			}
-
-			#[inline]
-			fn decode_region(bytes: &[u8]) -> BinResult<Self> {
-				check_region_len(bytes.len(), $width)?;
-				$(let $f = <$fty as FixedWidth>::decode_region(&bytes[$start..$end])?;)+
-				let ($($arg,)+) = ($($f,)+);
-				$build
-			}
-		}
-	};
-}
-
-impl_fixed_composite!(
-	Duration, width = 12;
-	fields = [
-		(secs: u64, 0, 8, |s| s.as_secs()),
-		(nanos: u32, 8, 12, |s| s.subsec_nanos()),
-	];
-	build = |secs, nanos| {
-		if nanos >= 1_000_000_000 {
-			return Err(BinError::InvalidValue {
-				type_name: std::any::type_name::<Self>(),
-				detail: "subsec_nanos must be < 1_000_000_000",
-			});
-		}
-		Ok(Duration::new(secs, nanos))
-	}
-);
-
 impl_fixed_via!(
+	Duration => ((u64, u32), StandardArrayAlgorithm, FixedSequenceAlgorithm,
+		|s| (s.as_secs(), s.subsec_nanos()),
+		|v| {
+			let (secs, nanos) = v;
+			if nanos >= 1_000_000_000 {
+				return Err(BinError::InvalidValue {
+					type_name: std::any::type_name::<Self>(),
+					detail: "subsec_nanos must be < 1_000_000_000",
+				});
+			}
+			Ok(Duration::new(secs, nanos))
+		}),
 	Ipv4Addr => ([u8; 4], StandardArrayAlgorithm, FixedSequenceAlgorithm,
 		|s| s.octets(), |v| Ok(Ipv4Addr::from(v))),
 	Ipv6Addr => ([u8; 16], StandardArrayAlgorithm, FixedSequenceAlgorithm,
 		|s| s.octets(), |v| Ok(Ipv6Addr::from(v))),
-);
-
-impl_fixed_composite!(
-	SocketAddrV4, width = 6;
-	fields = [
-		(ip: Ipv4Addr, 0, 4, |s| *s.ip()),
-		(port: u16, 4, 6, |s| s.port()),
-	];
-	build = |ip, port| Ok(SocketAddrV4::new(ip, port))
-);
-
-impl_fixed_composite!(
-	SocketAddrV6, width = 26;
-	fields = [
-		(ip: Ipv6Addr, 0, 16, |s| *s.ip()),
-		(port: u16, 16, 18, |s| s.port()),
-		(flowinfo: u32, 18, 22, |s| s.flowinfo()),
-		(scope_id: u32, 22, 26, |s| s.scope_id()),
-	];
-	build = |ip, port, flowinfo, scope_id| {
-		Ok(SocketAddrV6::new(ip, port, flowinfo, scope_id))
-	}
+	SocketAddrV4 => ((Ipv4Addr, u16), StandardArrayAlgorithm, FixedSequenceAlgorithm,
+		|s| (*s.ip(), s.port()),
+		|v| Ok(SocketAddrV4::new(v.0, v.1))),
+	SocketAddrV6 => ((Ipv6Addr, u16, u32, u32), StandardArrayAlgorithm, FixedSequenceAlgorithm,
+		|s| (*s.ip(), s.port(), s.flowinfo(), s.scope_id()),
+		|v| Ok(SocketAddrV6::new(v.0, v.1, v.2, v.3))),
 );
 
 macro_rules! impl_v4_v6_enum {

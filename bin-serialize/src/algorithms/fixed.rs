@@ -612,11 +612,6 @@ impl<const N: usize> BinaryArrayAlgorithm<bool, N> for PackedBoolArrayAlgorithm 
 	}
 
 	#[inline]
-	fn skip(reader: &mut BinReader<'_>) -> BinResult<()> {
-		reader.skip(const { N.div_ceil(8) })
-	}
-
-	#[inline]
 	fn deserialize(reader: &mut BinReader<'_>) -> BinResult<[bool; N]> {
 		decode_packed_bools(reader.read_exact(const { N.div_ceil(8) })?)
 	}

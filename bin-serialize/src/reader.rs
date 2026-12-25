@@ -132,10 +132,13 @@ impl LimitCounter {
 
 	#[inline]
 	fn charge(&self, amount: usize, quota: Quota) -> BinResult<()> {
-		if amount == 0 || self.is_unlimited() {
+		if amount == 0 {
 			return Ok(());
 		}
 		let mut current = self.0.load(Ordering::Relaxed);
+		if current == usize::MAX {
+			return Ok(());
+		}
 		loop {
 			let Some(next) = current.checked_sub(amount) else {
 				return Err(quota.error());
@@ -241,7 +244,7 @@ impl Budget<'_> {
 
 #[cold]
 #[inline(never)]
-fn unexpected_eof(needed: usize, remaining: usize) -> BinError {
+pub(crate) fn unexpected_eof(needed: usize, remaining: usize) -> BinError {
 	BinError::UnexpectedEof { needed, remaining }
 }
 

@@ -82,23 +82,6 @@ fn scan_lengths_range<'a>(
 	))
 }
 
-fn write_quic_lengths<I>(lens: I, count: usize, buffer: &mut Vec<u8>) -> usize
-where
-	I: Iterator<Item = usize> + Clone,
-{
-	let lengths = Lengths::measure_iter(lens.clone());
-	if lengths.all_1byte() {
-		buffer.reserve(count);
-		buffer.extend(lens.map(|len| len as u8));
-	} else {
-		buffer.reserve(lengths.prefix_bytes(count));
-		for len in lens {
-			write_len(buffer, len);
-		}
-	}
-	lengths.total
-}
-
 /// Splits an encoded QUIC length table at entry `mid`, returning `(left, right, left_sum)`.
 #[inline]
 fn split_quic_lengths(
@@ -317,11 +300,7 @@ impl SequenceColumnExt<String> for StringCollectionAlgorithm {
 			scan_lengths_range(reader, count, range)?;
 		let payload = reader.read_exact(payload_len)?;
 		reader.charge_memory_mut(byte_range.len())?;
-		let rest = if byte_range.is_empty() {
-			""
-		} else {
-			validate_utf8(&payload[byte_range.clone()])?
-		};
+		let rest = validate_utf8(&payload[byte_range])?;
 		Ok(StringCursor {
 			lengths: selected_lens,
 			all_1byte,
@@ -731,12 +710,20 @@ impl<T: BinSerialize> SequenceColumnExt<Vec<T>> for ColumnarVecAlgorithm {
 		if count == 0 {
 			return;
 		}
-		let total_elems =
-			write_quic_lengths(values.clone().map(Vec::len), count, buffer);
-		if total_elems > 0 {
+		let lengths = Lengths::measure_iter(values.clone().map(Vec::len));
+		if lengths.all_1byte() {
+			buffer.reserve(count);
+			buffer.extend(values.clone().map(|v| v.len() as u8));
+		} else {
+			buffer.reserve(lengths.prefix_bytes(count));
+			for v in values.clone() {
+				write_len(buffer, v.len());
+			}
+		}
+		if lengths.total > 0 {
 			T::SequenceAlgorithm::serialize_flattened_slices(
 				values.map(Vec::as_slice),
-				total_elems,
+				lengths.total,
 				buffer,
 			);
 		}

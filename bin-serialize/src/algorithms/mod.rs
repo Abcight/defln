@@ -239,19 +239,6 @@ impl<T: BinSerialize, const N: usize> BinaryArrayAlgorithm<T, N>
 	}
 
 	#[inline]
-	fn skip(reader: &mut BinReader<'_>) -> BinResult<()> {
-		if let Some(width) =
-			const { <Self as BinaryArrayAlgorithm<T, N>>::WIRE_WIDTH.as_fixed() }
-		{
-			return reader.skip(width);
-		}
-		for _ in 0..N {
-			T::skip(reader)?;
-		}
-		Ok(())
-	}
-
-	#[inline]
 	fn deserialize(reader: &mut BinReader<'_>) -> BinResult<[T::DeserTarget; N]> {
 		deserialize_array_with::<T, N>(reader, T::deserialize)
 	}
@@ -432,15 +419,5 @@ impl<T: ColumnarSequence> BinarySequenceAlgorithm<T> for ColumnarSequenceAlgorit
 	#[inline]
 	fn serialize(values: &[T], buffer: &mut Vec<u8>) {
 		T::serialize_column_items(values, true, buffer);
-	}
-
-	#[inline]
-	fn serialized_len(values: &[T]) -> usize {
-		let col_len = if values.is_empty() {
-			0
-		} else {
-			T::column_serialized_len(values.iter(), values.len())
-		};
-		serialized_len_prefix(values.len()) + col_len
 	}
 }
