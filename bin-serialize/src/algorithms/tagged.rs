@@ -147,11 +147,9 @@ impl<T: BinSerialize> DirectEncode<Option<T>> for OptionDirect<T> {
 	) where
 		Option<T>: 'a,
 	{
-		type Inner<T> =
-			<<T as BinSerialize>::SequenceAlgorithm as SequenceColumnExt<T>>::Direct;
 		writer.bitmap.write_bits_with(tile_len, || {
 			if let Some(Some(inner)) = values.next() {
-				Inner::<T>::write_one(&mut writer.inner, inner);
+				DirectOf::<T>::write_one(&mut writer.inner, inner);
 				true
 			} else {
 				false
@@ -161,11 +159,9 @@ impl<T: BinSerialize> DirectEncode<Option<T>> for OptionDirect<T> {
 
 	#[inline(always)]
 	fn write_one(writer: &mut Self::Writer<'_>, value: &Option<T>) {
-		type Inner<T> =
-			<<T as BinSerialize>::SequenceAlgorithm as SequenceColumnExt<T>>::Direct;
 		if let Some(inner) = value {
 			writer.bitmap.write_bit(true);
-			Inner::<T>::write_one(&mut writer.inner, inner);
+			DirectOf::<T>::write_one(&mut writer.inner, inner);
 		} else {
 			writer.bitmap.write_bit(false);
 		}

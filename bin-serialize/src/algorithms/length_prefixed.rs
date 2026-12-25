@@ -442,10 +442,7 @@ impl<T: BinSerialize> DirectEncode<Vec<T>> for VecDirect<T> {
 	#[inline(always)]
 	fn measure(&mut self, value: &Vec<T>) {
 		self.lengths.add(value.len());
-		if const {
-			<T::SequenceAlgorithm as SequenceColumnExt<T>>::Direct::LAYOUT
-				.needs_measure()
-		} {
+		if const { DirectOf::<T>::LAYOUT.needs_measure() } {
 			for item in value {
 				self.inner.measure(item);
 			}

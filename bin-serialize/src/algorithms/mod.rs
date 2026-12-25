@@ -17,7 +17,7 @@ use crate::api::{
 };
 use crate::direct::Fallback;
 use crate::error::{BinError, BinResult};
-use crate::format::{WireWidth, serialized_len_prefix, write_len};
+use crate::format::{WireWidth, ensure_len_at, serialized_len_prefix, write_len};
 use crate::reader::BinReader;
 
 pub use fixed::{
@@ -316,19 +316,14 @@ impl sealed::Sealed for ColumnarSequenceAlgorithm {}
 #[inline(always)]
 fn ensure_columnar_min_bytes<T: ColumnarSequence>(
 	count: usize,
-	remaining: usize,
+	rest: &[u8],
 ) -> BinResult<()> {
 	if count == 0 || const { T::WIRE_WIDTH.is_zero() } {
 		return Ok(());
 	}
-	match T::min_column_bytes(count) {
-		None => Err(BinError::LengthOverflow(count as u64)),
-		Some(0) => Ok(()),
-		Some(needed) if needed > remaining => {
-			Err(BinError::UnexpectedEof { needed, remaining })
-		}
-		Some(_) => Ok(()),
-	}
+	let needed =
+		T::min_column_bytes(count).ok_or(BinError::LengthOverflow(count as u64))?;
+	ensure_len_at(rest, 0, needed)
 }
 
 impl<T: ColumnarSequence> SequenceColumnExt<T> for ColumnarSequenceAlgorithm {
@@ -363,7 +358,7 @@ impl<T: ColumnarSequence> SequenceColumnExt<T> for ColumnarSequenceAlgorithm {
 		count: usize,
 		range: Range<usize>,
 	) -> BinResult<Self::Cursor<'a>> {
-		ensure_columnar_min_bytes::<T>(count, reader.remaining())?;
+		ensure_columnar_min_bytes::<T>(count, reader.rest())?;
 		let rows = if range == (0..count) {
 			T::deserialize_column(reader, count)?
 		} else {
@@ -398,7 +393,7 @@ impl<T: ColumnarSequence> SequenceColumnExt<T> for ColumnarSequenceAlgorithm {
 
 	#[inline]
 	fn skip_column(reader: &mut BinReader<'_>, count: usize) -> BinResult<()> {
-		ensure_columnar_min_bytes::<T>(count, reader.remaining())?;
+		ensure_columnar_min_bytes::<T>(count, reader.rest())?;
 		if count == 0 {
 			return Ok(());
 		}
@@ -410,7 +405,7 @@ impl<T: ColumnarSequence> SequenceColumnExt<T> for ColumnarSequenceAlgorithm {
 		reader: &mut BinReader<'_>,
 		count: usize,
 	) -> BinResult<Vec<T::DeserTarget>> {
-		ensure_columnar_min_bytes::<T>(count, reader.remaining())?;
+		ensure_columnar_min_bytes::<T>(count, reader.rest())?;
 		if count == 0 {
 			return Ok(Vec::new());
 		}
@@ -422,7 +417,7 @@ impl<T: ColumnarSequence> SequenceColumnExt<T> for ColumnarSequenceAlgorithm {
 		reader: &mut BinReader<'_>,
 		count: usize,
 	) -> BinResult<Vec<T::DeserTarget>> {
-		ensure_columnar_min_bytes::<T>(count, reader.remaining())?;
+		ensure_columnar_min_bytes::<T>(count, reader.rest())?;
 		if count == 0 {
 			return Ok(Vec::new());
 		}
