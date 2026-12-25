@@ -1,6 +1,6 @@
 use bin_serialize::{
 	BinError, BinSerialize, BinVersioned, FixedWidth, WireWidth,
-	deserialize_vec_element, fixed_width, from_bytes, from_bytes_par, to_bytes,
+	deserialize_vec_element, from_bytes, from_bytes_par, to_bytes,
 };
 
 #[derive(Debug, PartialEq, BinSerialize)]
@@ -85,9 +85,7 @@ struct PackedFlags {
 #[test]
 fn derives_fixed_strategies_and_direct_field_accessors() {
 	assert_eq!(FixedMessage::WIRE_WIDTH, WireWidth::fixed(7));
-	assert_eq!(fixed_width::<FixedMessage>(), 7);
 	assert_eq!(FixedArrayMessage::WIRE_WIDTH, WireWidth::fixed(6));
-	assert_eq!(fixed_width::<FixedArrayMessage>(), 6);
 
 	let messages = vec![
 		FixedMessage {
@@ -108,7 +106,7 @@ fn derives_fixed_strategies_and_direct_field_accessors() {
 		Ok(&messages[1])
 	);
 
-	let second_offset = 1 + fixed_width::<FixedMessage>();
+	let second_offset = 1 + FixedMessage::WIRE_WIDTH.as_fixed().unwrap();
 	assert_eq!(
 		FixedMessage::deserialize_visible(&bytes[second_offset..]),
 		Ok(true)
@@ -202,7 +200,6 @@ fn nested_fixed_fields_replace_reused_buffer_contents() {
 #[test]
 fn packs_boolean_arrays_and_propagates_their_fixed_size() {
 	assert_eq!(PackedFlags::WIRE_WIDTH, WireWidth::fixed(2));
-	assert_eq!(fixed_width::<PackedFlags>(), 2);
 
 	let flags = PackedFlags {
 		flags: [
@@ -257,7 +254,8 @@ fn fixed_types_use_exact_regions() {
 		tile: 7,
 	};
 	let bytes = to_bytes(&message);
-	let mut destination = vec![0; fixed_width::<FixedMessage>()];
+	let width = FixedMessage::WIRE_WIDTH.as_fixed().unwrap();
+	let mut destination = vec![0; width];
 	message
 		.encode_region(&mut destination)
 		.expect("encode fixed region");
@@ -269,7 +267,7 @@ fn fixed_types_use_exact_regions() {
 	assert_eq!(
 		FixedMessage::decode_region(&trailing),
 		Err(BinError::InvalidRegionLength {
-			expected: fixed_width::<FixedMessage>(),
+			expected: width,
 			actual: trailing.len(),
 		})
 	);

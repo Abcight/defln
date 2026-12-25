@@ -5,7 +5,7 @@ use crate::attrs::{SerializeTypeOptions, serialize_field_options};
 use crate::bounds::{add_accessor_bounds, fixed_accessor_method_where};
 
 use super::columnar_struct::{fields_zero_width, min_column_bytes_expr};
-use super::field_is_fixed;
+use super::{field_is_fixed, fixed_width_expr};
 
 fn vis_path_segments(path: &syn::Path) -> Vec<String> {
 	path.segments
@@ -152,7 +152,7 @@ pub(super) fn expand_field_accessors_impl(
 		let ty = &field.ty;
 
 		if options.fixed {
-			let target_size = quote! { #crate_path::fixed_width::<#ty>() };
+			let target_size = fixed_width_expr(crate_path, quote! { #ty });
 			let (offset_expr, method_where) = if use_fixed_offset_table {
 				(
 					quote! { Self::__BIN_FIXED_OFFSETS[#current_active_pos] },
@@ -166,7 +166,7 @@ pub(super) fn expand_field_accessors_impl(
 					.collect();
 				let preceding_sizes: Vec<_> = preceding_types
 					.iter()
-					.map(|t| quote! { #crate_path::fixed_width::<#t>() })
+					.map(|t| fixed_width_expr(crate_path, quote! { #t }))
 					.collect();
 				let mut bound_types = preceding_types;
 				bound_types.push(ty);
@@ -275,10 +275,11 @@ pub(super) fn expand_field_accessors_impl(
 	let helpers = if use_fixed_offset_table {
 		let active_count = active_fields.len();
 		let offset_steps = active_fields.iter().enumerate().map(|(pos, (_, ty))| {
+			let width = fixed_width_expr(crate_path, quote! { #ty });
 			quote! {
 				__bin_offsets[#pos] = __bin_pos;
 				__bin_pos = __bin_pos
-					.checked_add(#crate_path::fixed_width::<#ty>())
+					.checked_add(#width)
 					.expect("fixed binary offset overflows usize");
 			}
 		});

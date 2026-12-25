@@ -56,8 +56,8 @@ pub trait BinSerialize {
 	/// [`WireWidth::Zero`], [`WireWidth::Fixed`], or [`WireWidth::Variable`].
 	///
 	/// This is the single source of truth for zero-width budgeting, fixed-field
-	/// partitioning, constant-time scalar skipping, and [`fixed_width`]. Types
-	/// implementing [`FixedWidth`] must set this to `WireWidth::fixed(n)`.
+	/// partitioning, and constant-time scalar skipping. Types implementing
+	/// [`FixedWidth`] must set this to `WireWidth::fixed(n)`.
 	const WIRE_WIDTH: WireWidth;
 
 	/// Appends the serialized representation of `self` to `buffer`.
@@ -141,33 +141,8 @@ pub trait BinSerialize {
 	);
 }
 
-/// Returns the exact serialized byte width of a [`FixedWidth`] type.
-///
-/// Derived from [`BinSerialize::WIRE_WIDTH`] so there is a single source of
-/// truth. Evaluating this in a `const` context fails at compile time if a
-/// `FixedWidth` implementation sets `WIRE_WIDTH` to [`WireWidth::Variable`]:
-///
-/// ```compile_fail
-/// use bin_serialize::{
-///     BinReader, BinResult, BinSerialize, FixedWidth, ScanningSequenceAlgorithm,
-///     StandardArrayAlgorithm, WireWidth, fixed_width,
-/// };
-///
-/// struct Bad;
-/// impl BinSerialize for Bad {
-///     type DeserTarget = Self;
-///     type ArrayAlgorithm<const N: usize> = StandardArrayAlgorithm;
-///     type SequenceAlgorithm = ScanningSequenceAlgorithm;
-///     const WIRE_WIDTH: WireWidth = WireWidth::Variable;
-///     fn serialize(&self, _: &mut Vec<u8>) {}
-///     fn deserialize(_: &mut BinReader<'_>) -> BinResult<Self> { Ok(Self) }
-/// }
-/// impl FixedWidth for Bad {}
-///
-/// const _: usize = fixed_width::<Bad>();
-/// ```
 #[inline(always)]
-pub const fn fixed_width<T: FixedWidth + ?Sized>() -> usize {
+pub(crate) const fn fixed_width<T: FixedWidth + ?Sized>() -> usize {
 	match T::WIRE_WIDTH.as_fixed() {
 		Some(width) => width,
 		None => panic!(
@@ -180,32 +155,34 @@ pub const fn fixed_width<T: FixedWidth + ?Sized>() -> usize {
 /// constant byte width (including zero-width types like `()`).
 ///
 /// Implementations declare their exact byte width once via
-/// [`BinSerialize::WIRE_WIDTH`] (accessed as `usize` via [`fixed_width`]).
+/// [`BinSerialize::WIRE_WIDTH`]. Using a [`FixedWidth`] implementation whose
+/// `WIRE_WIDTH` is [`WireWidth::Variable`] fails at compile time.
+///
 /// `#[bin_serialize(fixed)]` enforces `FixedWidth` on every active field at
 /// type-check time and implements `FixedWidth` for the struct.
 pub trait FixedWidth: BinSerialize {
-	/// Encodes `self` directly into an exact-sized `destination` slice of
-	/// length `fixed_width::<Self>()`.
+	/// Encodes `self` directly into an exact-sized `destination` slice matching
+	/// [`BinSerialize::WIRE_WIDTH`].
 	///
 	/// The bytes must match ordinary serialization. If an implementation returns
 	/// an error for an exact-sized slot, bulk encoders retry with
-	/// [`BinSerialize::serialize`]. That method must write exactly
-	/// `fixed_width::<Self>()` bytes.
+	/// [`BinSerialize::serialize`]. That method must write exactly the declared
+	/// fixed byte width.
 	fn encode_region(&self, destination: &mut [u8]) -> BinResult<()> {
 		encode_fixed_region(destination, const { fixed_width::<Self>() }, |buf| {
 			self.serialize(buf)
 		})
 	}
 
-	/// Decodes one value from an exact-sized `bytes` slice of length
-	/// `fixed_width::<Self>()` using [`DecodeOptions::DEFAULT`].
+	/// Decodes one value from an exact-sized `bytes` slice matching
+	/// [`BinSerialize::WIRE_WIDTH`] using [`DecodeOptions::DEFAULT`].
 	#[inline]
 	fn decode_region(bytes: &[u8]) -> BinResult<Self::DeserTarget> {
 		Self::decode_region_with(bytes, DecodeOptions::DEFAULT)
 	}
 
-	/// Decodes one value from an exact-sized `bytes` slice of length
-	/// `fixed_width::<Self>()` using the supplied [`DecodeOptions`].
+	/// Decodes one value from an exact-sized `bytes` slice matching
+	/// [`BinSerialize::WIRE_WIDTH`] using the supplied [`DecodeOptions`].
 	#[inline]
 	fn decode_region_with(
 		bytes: &[u8],

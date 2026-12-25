@@ -4,8 +4,8 @@ use syn::{Fields, Path, Type};
 use super::columnar_struct::{expand_reordered_struct_columnar, fields_zero_width};
 use super::{
 	SerializeMethods, StructField, StructKind, construct_self,
-	deserialize_field_expr, emit_wire_order, field_is_fixed, parse_struct_fields,
-	skip_field_stmt,
+	deserialize_field_expr, emit_wire_order, field_is_fixed, fixed_width_expr,
+	parse_struct_fields, skip_field_stmt,
 };
 
 pub(crate) fn expand_fixed_struct(
@@ -23,12 +23,13 @@ pub(crate) fn expand_fixed_struct(
 	let active_types: Vec<&Type> = active.iter().map(|f| f.ty).collect();
 	let fixed_sizes: Vec<proc_macro2::TokenStream> = active_types
 		.iter()
-		.map(|ty| quote! { #crate_path::fixed_width::<#ty>() })
+		.map(|ty| fixed_width_expr(crate_path, quote! { #ty }))
 		.collect();
 	let fixed_total = quote! {
 		0usize #(.checked_add(#fixed_sizes).expect("fixed binary size overflows usize"))*
 	};
-	let fixed_total_const = quote! { const { #crate_path::fixed_width::<Self>() } };
+	let self_width = fixed_width_expr(crate_path, quote! { Self });
+	let fixed_total_const = quote! { const { #self_width } };
 
 	let serialize_fields = active.iter().map(|field| {
 		let access = field.access(quote! { self });
@@ -122,7 +123,8 @@ fn expand_fixed_region_methods(
 			continue;
 		}
 		let ty = field.ty;
-		let size = quote! { const { #crate_path::fixed_width::<#ty>() } };
+		let width = fixed_width_expr(crate_path, quote! { #ty });
+		let size = quote! { const { #width } };
 		let access = field.access(quote! { value });
 		let slot = format_ident!("__bin_field_{}", field.index);
 
@@ -409,9 +411,10 @@ fn expand_parallel_struct_deserialize(
 			let mut #end = 0usize;
 		});
 		if fixed_total.is_some() {
+			let width = fixed_width_expr(crate_path, quote! { #ty });
 			scan_fixed_fields.push(quote! {
 				#start = __bin_offset;
-				__bin_offset += const { #crate_path::fixed_width::<#ty>() };
+				__bin_offset += const { #width };
 				#end = __bin_offset;
 			});
 		} else {

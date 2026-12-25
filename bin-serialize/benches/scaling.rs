@@ -4,7 +4,7 @@
 
 mod common;
 
-use bin_serialize::{BinSerialize, FixedWidth, fixed_width, from_bytes, to_bytes};
+use bin_serialize::{BinSerialize, FixedWidth, from_bytes, to_bytes};
 use common::*;
 use divan::counter::{BytesCount, ItemsCount};
 use divan::{Bencher, black_box};
@@ -90,7 +90,7 @@ mod single_small_packet {
 	#[divan::bench]
 	fn encode_bin_serialize_stack_region(bencher: Bencher) {
 		let msg = fixed_messages(1).pop().expect("fixed message");
-		let mut stack = [0u8; fixed_width::<FixedMessage>()];
+		let mut stack = [0u8; FixedMessage::WIRE_WIDTH.as_fixed().unwrap()];
 		bencher.bench_local(|| {
 			black_box(&msg)
 				.encode_region(&mut stack)

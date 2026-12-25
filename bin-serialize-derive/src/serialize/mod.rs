@@ -118,6 +118,17 @@ pub(crate) fn field_is_fixed(
 	}
 }
 
+pub(crate) fn fixed_width_expr(
+	crate_path: &Path,
+	ty: proc_macro2::TokenStream,
+) -> proc_macro2::TokenStream {
+	quote! {
+		<#ty as #crate_path::BinSerialize>::WIRE_WIDTH
+			.as_fixed()
+			.expect("FixedWidth types must set BinSerialize::WIRE_WIDTH to WireWidth::fixed(...)")
+	}
+}
+
 /// Emits per-field steps in canonical reordered wire order:
 /// all fixed-width fields first, then all variable-width fields.
 pub(crate) fn emit_wire_order<T>(
