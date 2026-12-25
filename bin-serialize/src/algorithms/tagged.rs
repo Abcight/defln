@@ -42,7 +42,7 @@ fn read_tags<'a, Clear: BinSerialize, Set: BinSerialize>(
 	let clear = count - set;
 	let needed = Clear::SequenceAlgorithm::min_column_bytes(clear)
 		.zip(Set::SequenceAlgorithm::min_column_bytes(set))
-		.and_then(|(a, b)| a.checked_add(b))
+		.and_then(|(clear_bytes, set_bytes)| clear_bytes.checked_add(set_bytes))
 		.ok_or(BinError::LengthOverflow(count as u64))?;
 	ensure_len_at(reader.rest(), 0, needed)?;
 	Ok((bitmap, clear, set))
@@ -254,19 +254,19 @@ impl<'a, P: ParColumnCursor> ParColumnCursor for OptionCursor<'a, P> {
 
 	#[inline]
 	fn split_at(self, mid: usize, budget: &BinReader<'_>) -> BinResult<(Self, Self)> {
-		let (left_bm, right_bm) = self.bitmap.split_at(mid, budget)?;
-		let left_some = left_bm.count_ones();
+		let (left_bitmap, right_bitmap) = self.bitmap.split_at(mid, budget)?;
+		let left_some = left_bitmap.count_ones();
 		let right_some = self.some_total - left_some;
 		let (left_inner, right_inner) =
 			split_optional_cursor(self.inner, left_some, right_some, budget)?;
 		Ok((
 			Self {
-				bitmap: left_bm,
+				bitmap: left_bitmap,
 				inner: left_inner,
 				some_total: left_some,
 			},
 			Self {
-				bitmap: right_bm,
+				bitmap: right_bitmap,
 				inner: right_inner,
 				some_total: right_some,
 			},
@@ -367,9 +367,13 @@ impl<T: BinSerialize> SequenceColumnExt<Option<T>> for ColumnarOptionAlgorithm {
 		reader: &mut BinReader<'_>,
 		count: usize,
 	) -> BinResult<Vec<Option<T::DeserTarget>>> {
-		deserialize_nested_par::<Option<T>, Self, _>(reader, count, |r, n| {
-			open_option_cursor::<T, _>(r, n, par_deque::<T>)
-		})
+		deserialize_nested_par::<Option<T>, Self, _>(
+			reader,
+			count,
+			|sub, elem_count| {
+				open_option_cursor::<T, _>(sub, elem_count, par_deque::<T>)
+			},
+		)
 	}
 
 	fn serialize_column<'a, I>(values: I, count: usize, buffer: &mut Vec<u8>)
@@ -541,27 +545,27 @@ impl<'a, OkP: ParColumnCursor, ErrP: ParColumnCursor> ParColumnCursor
 
 	#[inline]
 	fn split_at(self, mid: usize, budget: &BinReader<'_>) -> BinResult<(Self, Self)> {
-		let (left_bm, right_bm) = self.bitmap.split_at(mid, budget)?;
-		let left_err = left_bm.count_ones();
+		let (left_bitmap, right_bitmap) = self.bitmap.split_at(mid, budget)?;
+		let left_err = left_bitmap.count_ones();
 		let left_ok = mid - left_err;
 		let right_err = self.err_total - left_err;
 		let right_ok = self.ok_total - left_ok;
-		let (left_ok_c, right_ok_c) =
+		let (left_ok_cursor, right_ok_cursor) =
 			split_optional_cursor(self.ok, left_ok, right_ok, budget)?;
-		let (left_err_c, right_err_c) =
+		let (left_err_cursor, right_err_cursor) =
 			split_optional_cursor(self.err, left_err, right_err, budget)?;
 		Ok((
 			Self {
-				bitmap: left_bm,
-				ok: left_ok_c,
-				err: left_err_c,
+				bitmap: left_bitmap,
+				ok: left_ok_cursor,
+				err: left_err_cursor,
 				ok_total: left_ok,
 				err_total: left_err,
 			},
 			Self {
-				bitmap: right_bm,
-				ok: right_ok_c,
-				err: right_err_c,
+				bitmap: right_bitmap,
+				ok: right_ok_cursor,
+				err: right_err_cursor,
 				ok_total: right_ok,
 				err_total: right_err,
 			},
@@ -688,9 +692,18 @@ impl<T: BinSerialize, E: BinSerialize> SequenceColumnExt<Result<T, E>>
 		reader: &mut BinReader<'_>,
 		count: usize,
 	) -> BinResult<Vec<Result<T::DeserTarget, E::DeserTarget>>> {
-		deserialize_nested_par::<Result<T, E>, Self, _>(reader, count, |r, n| {
-			open_result_cursor::<T, E, _, _>(r, n, par_deque::<T>, par_deque::<E>)
-		})
+		deserialize_nested_par::<Result<T, E>, Self, _>(
+			reader,
+			count,
+			|sub, elem_count| {
+				open_result_cursor::<T, E, _, _>(
+					sub,
+					elem_count,
+					par_deque::<T>,
+					par_deque::<E>,
+				)
+			},
+		)
 	}
 
 	fn serialize_column<'a, I>(values: I, count: usize, buffer: &mut Vec<u8>)
@@ -707,14 +720,14 @@ impl<T: BinSerialize, E: BinSerialize> SequenceColumnExt<Result<T, E>>
 		let ok_count = count - err_count;
 		if ok_count > 0 {
 			T::SequenceAlgorithm::serialize_column(
-				values.clone().filter_map(|r| r.as_ref().ok()),
+				values.clone().filter_map(|result| result.as_ref().ok()),
 				ok_count,
 				buffer,
 			);
 		}
 		if err_count > 0 {
 			E::SequenceAlgorithm::serialize_column(
-				values.filter_map(|r| r.as_ref().err()),
+				values.filter_map(|result| result.as_ref().err()),
 				err_count,
 				buffer,
 			);
@@ -729,11 +742,11 @@ impl<T: BinSerialize, E: BinSerialize> SequenceColumnExt<Result<T, E>>
 		if count == 0 {
 			return 0;
 		}
-		let err_count = values.clone().filter(|r| r.is_err()).count();
+		let err_count = values.clone().filter(|result| result.is_err()).count();
 		let ok_count = count - err_count;
 		let ok_len = if ok_count > 0 {
 			T::SequenceAlgorithm::column_serialized_len(
-				values.clone().filter_map(|r| r.as_ref().ok()),
+				values.clone().filter_map(|result| result.as_ref().ok()),
 				ok_count,
 			)
 		} else {
@@ -741,7 +754,7 @@ impl<T: BinSerialize, E: BinSerialize> SequenceColumnExt<Result<T, E>>
 		};
 		let err_len = if err_count > 0 {
 			E::SequenceAlgorithm::column_serialized_len(
-				values.filter_map(|r| r.as_ref().err()),
+				values.filter_map(|result| result.as_ref().err()),
 				err_count,
 			)
 		} else {
@@ -853,16 +866,16 @@ pub fn read_enum_tags_and_tally<'a, const V: usize, const ALL_1BYTE: bool>(
 	ensure_len_at(bytes, 0, count)?;
 	let mut counts = [0usize; V];
 	if ALL_1BYTE {
-		for &b in &bytes[..count] {
-			if b >= 0x40 {
+		for &byte in &bytes[..count] {
+			if byte >= 0x40 {
 				return Err(diagnose_invalid_1byte_tag(
 					bytes, count, type_name, map_tag,
 				));
 			}
-			let Some(idx) = map_tag(u32::from(b)) else {
+			let Some(idx) = map_tag(u32::from(byte)) else {
 				return Err(BinError::InvalidEnumTag {
 					type_name,
-					tag: u32::from(b),
+					tag: u32::from(byte),
 				});
 			};
 			counts[idx] += 1;
@@ -905,11 +918,11 @@ fn validate_unit_enum_tags<T: UnitEnumColumn>(
 	if T::ALL_TAGS_1BYTE {
 		let bytes = &slice[..count];
 		let invalid = if T::DENSE_TAGS {
-			bytes.iter().fold(0u8, |acc, &b| acc.max(b)) > T::MAX_TAG as u8
+			bytes.iter().fold(0u8, |acc, &byte| acc.max(byte)) > T::MAX_TAG as u8
 		} else {
-			bytes
-				.iter()
-				.any(|&b| b >= 0x40 || T::from_wire_tag(u32::from(b)).is_none())
+			bytes.iter().any(|&byte| {
+				byte >= 0x40 || T::from_wire_tag(u32::from(byte)).is_none()
+			})
 		};
 		if invalid {
 			return Err(diagnose_invalid_1byte_tag(
@@ -997,8 +1010,8 @@ impl<T: UnitEnumColumn> DirectEncode<T> for UnitEnumDirect<T> {
 				*slot = value.to_wire_tag() as u8;
 			}
 		} else {
-			for v in values {
-				writer.write_quic_len(v.to_wire_tag() as usize);
+			for value in values {
+				writer.write_quic_len(value.to_wire_tag() as usize);
 			}
 		}
 	}
@@ -1049,8 +1062,8 @@ impl<T: UnitEnumColumn> ColumnCursor for UnitEnumCursor<'_, T> {
 				let max_tag = T::MAX_TAG as u8;
 				// Every byte is validated `<= max_tag`; clamping lets LLVM prove
 				// `None` unreachable and auto-vectorize `extend()`.
-				out.extend(bytes.iter().map(|&b| {
-					match T::from_wire_tag(u32::from(b.min(max_tag))) {
+				out.extend(bytes.iter().map(|&byte| {
+					match T::from_wire_tag(u32::from(byte.min(max_tag))) {
 						Some(val) => val,
 						None => unreachable!(),
 					}
@@ -1172,7 +1185,9 @@ impl<T: UnitEnumColumn> SequenceColumnExt<T> for UnitEnumSequenceAlgorithm {
 			count
 		} else {
 			values
-				.map(|v| serialized_varint_u64_len(u64::from(v.to_wire_tag())))
+				.map(|value| {
+					serialized_varint_u64_len(u64::from(value.to_wire_tag()))
+				})
 				.sum()
 		}
 	}

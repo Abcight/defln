@@ -52,7 +52,9 @@ fn scan_lengths_range<'a>(
 	// the sum separately because lengths describe data outside the table.
 	if candidate.iter().copied().max().unwrap_or(0) < 0x40 && count <= usize::MAX / 64
 	{
-		let sum = |s: &[u8]| -> usize { s.iter().map(|&b| usize::from(b)).sum() };
+		let sum = |slice: &[u8]| -> usize {
+			slice.iter().map(|&byte| usize::from(byte)).sum()
+		};
 		let start = sum(&candidate[..range.start]);
 		let span = sum(&candidate[range.clone()]);
 		let total = start + span + sum(&candidate[range.end..]);
@@ -62,8 +64,8 @@ fn scan_lengths_range<'a>(
 	// The parser consumes a bounded suffix, so only the payload sum can overflow.
 	let mut table = bytes;
 	let mut total = 0usize;
-	let mut scan = |n| {
-		for _ in 0..n {
+	let mut scan = |item_count| {
+		for _ in 0..item_count {
 			let len: usize = read_varint_slice(&mut table)?;
 			total = total
 				.checked_add(len)
@@ -97,7 +99,7 @@ fn split_quic_lengths(
 				remaining: lengths.len(),
 			});
 		};
-		let sum: usize = left.iter().map(|&b| usize::from(b)).sum();
+		let sum: usize = left.iter().map(|&byte| usize::from(byte)).sum();
 		return Ok((left, right, sum));
 	}
 	// A prefix of the already validated length table cannot exceed its total.
@@ -337,7 +339,10 @@ impl SequenceColumnExt<String> for StringCollectionAlgorithm {
 			count,
 			wire_bytes,
 			|cursor, mid| cursor.split_at(mid, reader),
-			|raw, n| raw.into_cursor()?.take_items(n, &mut reader.child(&[])),
+			|raw, chunk_len| {
+				raw.into_cursor()?
+					.take_items(chunk_len, &mut reader.child(&[]))
+			},
 		)
 	}
 
@@ -671,8 +676,8 @@ impl<T: BinSerialize> SequenceColumnExt<Vec<T>> for ColumnarVecAlgorithm {
 		reader: &mut BinReader<'_>,
 		count: usize,
 	) -> BinResult<Vec<Vec<T::DeserTarget>>> {
-		deserialize_nested_par::<Vec<T>, Self, _>(reader, count, |r, n| {
-			open_vec_cursor::<T, _>(r, n, par_deque::<T>)
+		deserialize_nested_par::<Vec<T>, Self, _>(reader, count, |sub, elem_count| {
+			open_vec_cursor::<T, _>(sub, elem_count, par_deque::<T>)
 		})
 	}
 
@@ -694,11 +699,11 @@ impl<T: BinSerialize> SequenceColumnExt<Vec<T>> for ColumnarVecAlgorithm {
 		let lengths = Lengths::measure_iter(values.clone().map(Vec::len));
 		if lengths.all_1byte() {
 			buffer.reserve(count);
-			buffer.extend(values.clone().map(|v| v.len() as u8));
+			buffer.extend(values.clone().map(|vec| vec.len() as u8));
 		} else {
 			buffer.reserve(lengths.prefix_bytes(count));
-			for v in values.clone() {
-				write_len(buffer, v.len());
+			for vec in values.clone() {
+				write_len(buffer, vec.len());
 			}
 		}
 		if lengths.total > 0 {
@@ -743,10 +748,10 @@ impl<T: BinSerialize> SequenceColumnExt<Vec<T>> for ColumnarVecAlgorithm {
 	{
 		let mut prefixes_len = 0usize;
 		let mut total_elems = 0usize;
-		for v in values.clone() {
+		for vec in values.clone() {
 			prefixes_len =
-				prefixes_len.saturating_add(serialized_len_prefix(v.len()));
-			total_elems = total_elems.saturating_add(v.len());
+				prefixes_len.saturating_add(serialized_len_prefix(vec.len()));
+			total_elems = total_elems.saturating_add(vec.len());
 		}
 		if total_elems == 0 {
 			return prefixes_len;

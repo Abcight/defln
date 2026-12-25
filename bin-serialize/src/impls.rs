@@ -215,32 +215,32 @@ macro_rules! impl_fixed_via {
 
 impl_fixed_via!(
 	usize => (u64, StandardArrayAlgorithm, FixedSequenceAlgorithm,
-		|s| *s as u64,
-		|v| usize::try_from(v).map_err(|_| BinError::LengthOverflow(v))),
+		|value| *value as u64,
+		|wire| usize::try_from(wire).map_err(|_| BinError::LengthOverflow(wire))),
 	isize => (i64, StandardArrayAlgorithm, FixedSequenceAlgorithm,
-		|s| *s as i64,
-		|v| isize::try_from(v).map_err(|_| BinError::InvalidValue {
+		|value| *value as i64,
+		|wire| isize::try_from(wire).map_err(|_| BinError::InvalidValue {
 			type_name: std::any::type_name::<Self>(),
 			detail: "value out of range for isize",
 		})),
 	bool => (u8, PackedBoolArrayAlgorithm, PackedBoolSequenceAlgorithm,
-		|s| u8::from(*s),
-		|v| match v {
+		|value| u8::from(*value),
+		|wire| match wire {
 			0 => Ok(false),
 			1 => Ok(true),
 			other => Err(BinError::InvalidBool(other)),
 		}),
 	char => (u32, StandardArrayAlgorithm, FixedSequenceAlgorithm,
-		|s| *s as u32,
-		|v| char::from_u32(v).ok_or(BinError::InvalidChar(v))),
+		|value| *value as u32,
+		|wire| char::from_u32(wire).ok_or(BinError::InvalidChar(wire))),
 );
 
 macro_rules! impl_nonzero {
 	($($nz:ident => $inner:ty),* $(,)?) => {
 		impl_fixed_via!($(
 			$nz => ($inner, StandardArrayAlgorithm, FixedSequenceAlgorithm,
-				|s| s.get(),
-				|v| $nz::new(v).ok_or(BinError::InvalidValue {
+				|value| value.get(),
+				|wire| $nz::new(wire).ok_or(BinError::InvalidValue {
 					type_name: std::any::type_name::<Self>(),
 					detail: "value must be non-zero",
 				}))
@@ -356,22 +356,22 @@ macro_rules! impl_delegate_bin_serialize {
 impl_delegate_bin_serialize!(
 	impl[] String => (Self, str, StringCollectionAlgorithm, StringCollectionAlgorithm)
 	where []
-	as_inner = |s| s.as_str(),
-	wrap = |v| v
+	as_inner = |value| value.as_str(),
+	wrap = |inner| inner
 );
 
 impl_delegate_bin_serialize!(
 	impl['a] Cow<'a, str> => (Cow<'static, str>, str, StandardArrayAlgorithm, ScanningSequenceAlgorithm)
 	where []
-	as_inner = |s| s.as_ref(),
-	wrap = |v| Cow::Owned(v)
+	as_inner = |value| value.as_ref(),
+	wrap = |inner| Cow::Owned(inner)
 );
 
 impl_delegate_bin_serialize!(
 	impl['a, T] Cow<'a, [T]> => (Cow<'static, [T::DeserTarget]>, [T], StandardArrayAlgorithm, ScanningSequenceAlgorithm)
 	where [T: BinSerialize + Clone, T::DeserTarget: Clone + 'static]
-	as_inner = |s| s.as_ref(),
-	wrap = |v| Cow::Owned(v)
+	as_inner = |value| value.as_ref(),
+	wrap = |inner| Cow::Owned(inner)
 );
 
 impl<T: BinSerialize> BinSerialize for [T] {
@@ -481,8 +481,8 @@ impl<T: FixedWidth, const N: usize> FixedWidth for [T; N] {
 impl_delegate_bin_serialize!(
 	impl[T] Vec<T> => (Vec<T::DeserTarget>, [T], StandardArrayAlgorithm, ColumnarVecAlgorithm)
 	where [T: BinSerialize]
-	as_inner = |s| s.as_slice(),
-	wrap = |v| v
+	as_inner = |value| value.as_slice(),
+	wrap = |inner| inner
 );
 
 // ---------------------------------------------------------------------------
@@ -656,13 +656,13 @@ macro_rules! impl_smart_pointer {
 		impl_delegate_bin_serialize!(
 			impl[T] $ptr<[T]> => ($ptr<[T::DeserTarget]>, [T], StandardArrayAlgorithm, ScanningSequenceAlgorithm)
 			where [T: BinSerialize]
-			as_inner = |s| s.as_ref(),
-			wrap = |v, context| {
+			as_inner = |value| value.as_ref(),
+			wrap = |items, context| {
 				if $overhead != 0 {
-					context.charge_array::<T::DeserTarget>(v.len())?;
+					context.charge_array::<T::DeserTarget>(items.len())?;
 					context.charge_memory($overhead)?;
 				}
-				$ptr::from(v)
+				$ptr::from(items)
 			}
 		);
 
@@ -754,7 +754,7 @@ fn hash_table_bytes<E>(len: usize) -> BinResult<usize> {
 		4
 	} else {
 		len.checked_mul(8)
-			.and_then(|v| v.checked_div(7))
+			.and_then(|scaled| scaled.checked_div(7))
 			.and_then(usize::checked_next_power_of_two)
 			.ok_or(BinError::MemoryLimitExceeded)?
 	};
@@ -776,7 +776,7 @@ fn btree_bytes<E>(len: usize) -> BinResult<usize> {
 	const CAP: usize = 11;
 	let leaf_node = CAP
 		.checked_mul(size_of::<E>())
-		.and_then(|b| b.checked_add(2 * size_of::<usize>()))
+		.and_then(|bytes| bytes.checked_add(2 * size_of::<usize>()))
 		.ok_or(BinError::MemoryLimitExceeded)?;
 	let nodes = len.div_ceil(CAP);
 	let leaf_bytes = nodes
@@ -818,8 +818,8 @@ fn deserialize_collection<T, C>(
 	reader.charge_memory_mut(bytes_for(len)?)?;
 	let mut reserved = count.initial_capacity().max(1);
 	try_reserve(&mut items, reserved)?;
-	for i in 0..len {
-		if i == reserved {
+	for index in 0..len {
+		if index == reserved {
 			let next = reserved.saturating_mul(2).min(len);
 			try_reserve(&mut items, next - reserved)?;
 			reserved = next;
@@ -883,9 +883,15 @@ macro_rules! impl_seq_collection {
 		impl_std_collection!(
 			impl[$($gen)*] $ty => $target
 			where [$($bound)*]
-			serialize = |s, buf| serialize_iter(s.iter(), T::WIRE_WIDTH, buf, T::serialize),
-			serialized_len = |s| serialized_len_iter(s.iter(), T::WIRE_WIDTH, T::serialized_len),
-			skip = |r| skip_collection(r, T::WIRE_WIDTH, skip_value_checked::<T>),
+			serialize = |collection, buf| {
+				serialize_iter(collection.iter(), T::WIRE_WIDTH, buf, T::serialize)
+			},
+			serialized_len = |collection| {
+				serialized_len_iter(collection.iter(), T::WIRE_WIDTH, T::serialized_len)
+			},
+			skip = |reader| {
+				skip_collection(reader, T::WIRE_WIDTH, skip_value_checked::<T>)
+			},
 			deserialize = |$reader, $par| $deser
 		);
 	};
@@ -894,23 +900,23 @@ macro_rules! impl_seq_collection {
 impl_seq_collection!(
 	impl[T] VecDeque<T> => VecDeque<T::DeserTarget>
 	where [T: BinSerialize]
-	deserialize = |r, par| {
-		let mut r = r.enter_nested()?;
-		let count = read_seq_count(&mut r, const { T::WIRE_WIDTH.is_zero() })?;
-		deserialize_column_scanning::<T>(&mut r, count, par).map(VecDeque::from)
+	deserialize = |reader, par| {
+		let mut reader = reader.enter_nested()?;
+		let count = read_seq_count(&mut reader, const { T::WIRE_WIDTH.is_zero() })?;
+		deserialize_column_scanning::<T>(&mut reader, count, par).map(VecDeque::from)
 	}
 );
 
 impl_seq_collection!(
 	impl[T] LinkedList<T> => LinkedList<T::DeserTarget>
 	where [T: BinSerialize]
-	deserialize = |r, par| deserialize_collection(
-		r,
+	deserialize = |reader, par| deserialize_collection(
+		reader,
 		T::WIRE_WIDTH,
 		linked_list_bytes::<T::DeserTarget>,
 		LinkedList::new(),
 		|_, _| Ok(()),
-		|r| r.read_element::<T>(par),
+		|sub| sub.read_element::<T>(par),
 		LinkedList::push_back,
 	)
 );
@@ -918,28 +924,28 @@ impl_seq_collection!(
 impl_seq_collection!(
 	impl[T, S] HashSet<T, S> => HashSet<T::DeserTarget, S>
 	where [T: BinSerialize + Eq + Hash, T::DeserTarget: Eq + Hash, S: BuildHasher + Default]
-	deserialize = |r, par| deserialize_collection(
-		r,
+	deserialize = |reader, par| deserialize_collection(
+		reader,
 		T::WIRE_WIDTH,
 		hash_table_bytes::<T::DeserTarget>,
 		HashSet::with_hasher(S::default()),
-		|s, add| s.try_reserve(add).map_err(|_| BinError::AllocationFailed),
-		|r| r.read_element::<T>(par),
-		|s, v| { s.insert(v); },
+		|set, add| set.try_reserve(add).map_err(|_| BinError::AllocationFailed),
+		|sub| sub.read_element::<T>(par),
+		|set, value| { set.insert(value); },
 	)
 );
 
 impl_seq_collection!(
 	impl[T] BTreeSet<T> => BTreeSet<T::DeserTarget>
 	where [T: BinSerialize + Ord, T::DeserTarget: Ord]
-	deserialize = |r, par| deserialize_collection(
-		r,
+	deserialize = |reader, par| deserialize_collection(
+		reader,
 		T::WIRE_WIDTH,
 		btree_bytes::<T::DeserTarget>,
 		BTreeSet::new(),
 		|_, _| Ok(()),
-		|r| r.read_element::<T>(par),
-		|s, v| { s.insert(v); },
+		|sub| sub.read_element::<T>(par),
+		|set, value| { set.insert(value); },
 	)
 );
 
@@ -957,24 +963,28 @@ macro_rules! impl_map_collection {
 		impl_std_collection!(
 			impl[$($gen)*] $ty => $target
 			where [$($bound)*]
-			serialize = |s, buf| serialize_iter(
-				s.iter(),
+			serialize = |map, buf| serialize_iter(
+				map.iter(),
 				const { pair_wire_width::<K, V>() },
 				buf,
-				|(k, v), b| {
-					k.serialize(b);
-					v.serialize(b);
+				|(key, value), out| {
+					key.serialize(out);
+					value.serialize(out);
 				},
 			),
-			serialized_len = |s| serialized_len_iter(
-				s.iter(),
+			serialized_len = |map| serialized_len_iter(
+				map.iter(),
 				const { pair_wire_width::<K, V>() },
-				|(k, v)| k.serialized_len() + v.serialized_len(),
+				|(key, value)| key.serialized_len() + value.serialized_len(),
 			),
-			skip = |r| skip_collection(r, const { pair_wire_width::<K, V>() }, |r| {
-				skip_value_checked::<K>(r)?;
-				skip_value_checked::<V>(r)
-			}),
+			skip = |reader| skip_collection(
+				reader,
+				const { pair_wire_width::<K, V>() },
+				|sub| {
+					skip_value_checked::<K>(sub)?;
+					skip_value_checked::<V>(sub)
+				},
+			),
 			deserialize = |$reader, $par| $deser
 		);
 	};
@@ -983,28 +993,28 @@ macro_rules! impl_map_collection {
 impl_map_collection!(
 	impl[K, V, S] HashMap<K, V, S> => HashMap<K::DeserTarget, V::DeserTarget, S>
 	where [K: BinSerialize + Eq + Hash, V: BinSerialize, K::DeserTarget: Eq + Hash, S: BuildHasher + Default]
-	deserialize = |r, par| deserialize_collection(
-		r,
+	deserialize = |reader, par| deserialize_collection(
+		reader,
 		const { pair_wire_width::<K, V>() },
 		hash_table_bytes::<(K::DeserTarget, V::DeserTarget)>,
 		HashMap::with_hasher(S::default()),
-		|m, add| m.try_reserve(add).map_err(|_| BinError::AllocationFailed),
-		|r| Ok((r.read_element::<K>(par)?, r.read_element::<V>(par)?)),
-		|m, (k, v)| { m.insert(k, v); },
+		|map, add| map.try_reserve(add).map_err(|_| BinError::AllocationFailed),
+		|sub| Ok((sub.read_element::<K>(par)?, sub.read_element::<V>(par)?)),
+		|map, (key, value)| { map.insert(key, value); },
 	)
 );
 
 impl_map_collection!(
 	impl[K, V] BTreeMap<K, V> => BTreeMap<K::DeserTarget, V::DeserTarget>
 	where [K: BinSerialize + Ord, V: BinSerialize, K::DeserTarget: Ord]
-	deserialize = |r, par| deserialize_collection(
-		r,
+	deserialize = |reader, par| deserialize_collection(
+		reader,
 		const { pair_wire_width::<K, V>() },
 		btree_bytes::<(K::DeserTarget, V::DeserTarget)>,
 		BTreeMap::new(),
 		|_, _| Ok(()),
-		|r| Ok((r.read_element::<K>(par)?, r.read_element::<V>(par)?)),
-		|m, (k, v)| { m.insert(k, v); },
+		|sub| Ok((sub.read_element::<K>(par)?, sub.read_element::<V>(par)?)),
+		|map, (key, value)| { map.insert(key, value); },
 	)
 );
 
@@ -1048,16 +1058,16 @@ macro_rules! impl_double_bound_range {
 
 				#[inline]
 				fn deserialize(reader: &mut BinReader<'_>) -> BinResult<Self::DeserTarget> {
-					decode_fixed_or_var::<Self>(reader, |r| {
-						let ($a, $b) = (T::deserialize(r)?, T::deserialize(r)?);
+					decode_fixed_or_var::<Self>(reader, |sub| {
+						let ($a, $b) = (T::deserialize(sub)?, T::deserialize(sub)?);
 						Ok($ctor)
 					})
 				}
 
 				#[inline]
 				fn deserialize_par(reader: &mut BinReader<'_>) -> BinResult<Self::DeserTarget> {
-					decode_fixed_or_var::<Self>(reader, |r| {
-						let ($a, $b) = (T::deserialize_par(r)?, T::deserialize_par(r)?);
+					decode_fixed_or_var::<Self>(reader, |sub| {
+						let ($a, $b) = (T::deserialize_par(sub)?, T::deserialize_par(sub)?);
 						Ok($ctor)
 					})
 				}
@@ -1094,8 +1104,14 @@ macro_rules! impl_double_bound_range {
 }
 
 impl_double_bound_range!(
-	Range => (|s| (&s.start, &s.end), |start, end| Range { start, end }),
-	RangeInclusive => (|s| (s.start(), s.end()), |start, end| RangeInclusive::new(start, end)),
+	Range => (
+		|range| (&range.start, &range.end),
+		|start, end| Range { start, end }
+	),
+	RangeInclusive => (
+		|range| (range.start(), range.end()),
+		|start, end| RangeInclusive::new(start, end)
+	),
 );
 
 macro_rules! impl_single_bound_range {
@@ -1163,9 +1179,9 @@ impl_single_bound_range!(
 
 impl_fixed_via!(
 	Duration => ((u64, u32), StandardArrayAlgorithm, FixedSequenceAlgorithm,
-		|s| (s.as_secs(), s.subsec_nanos()),
-		|v| {
-			let (secs, nanos) = v;
+		|duration| (duration.as_secs(), duration.subsec_nanos()),
+		|wire| {
+			let (secs, nanos) = wire;
 			if nanos >= 1_000_000_000 {
 				return Err(BinError::InvalidValue {
 					type_name: std::any::type_name::<Self>(),
@@ -1175,15 +1191,19 @@ impl_fixed_via!(
 			Ok(Duration::new(secs, nanos))
 		}),
 	Ipv4Addr => ([u8; 4], StandardArrayAlgorithm, FixedSequenceAlgorithm,
-		|s| s.octets(), |v| Ok(Ipv4Addr::from(v))),
+		|addr| addr.octets(), |octets| Ok(Ipv4Addr::from(octets))),
 	Ipv6Addr => ([u8; 16], StandardArrayAlgorithm, FixedSequenceAlgorithm,
-		|s| s.octets(), |v| Ok(Ipv6Addr::from(v))),
+		|addr| addr.octets(), |octets| Ok(Ipv6Addr::from(octets))),
 	SocketAddrV4 => ((Ipv4Addr, u16), StandardArrayAlgorithm, FixedSequenceAlgorithm,
-		|s| (*s.ip(), s.port()),
-		|v| Ok(SocketAddrV4::new(v.0, v.1))),
-	SocketAddrV6 => ((Ipv6Addr, u16, u32, u32), StandardArrayAlgorithm, FixedSequenceAlgorithm,
-		|s| (*s.ip(), s.port(), s.flowinfo(), s.scope_id()),
-		|v| Ok(SocketAddrV6::new(v.0, v.1, v.2, v.3))),
+		|addr| (*addr.ip(), addr.port()),
+		|wire| Ok(SocketAddrV4::new(wire.0, wire.1))),
+	SocketAddrV6 => (
+		(Ipv6Addr, u16, u32, u32),
+		StandardArrayAlgorithm,
+		FixedSequenceAlgorithm,
+		|addr| (*addr.ip(), addr.port(), addr.flowinfo(), addr.scope_id()),
+		|wire| Ok(SocketAddrV6::new(wire.0, wire.1, wire.2, wire.3))
+	),
 );
 
 macro_rules! impl_v4_v6_enum {
@@ -1249,7 +1269,7 @@ impl_v4_v6_enum!(
 // ---------------------------------------------------------------------------
 
 macro_rules! impl_tuple {
-	($($idx:tt => $name:ident),+ $(,)?) => {
+	($($idx:tt => ($name:ident, $col:ident)),+ $(,)?) => {
 		impl<$($name: BinSerialize),+> BinSerialize for ($($name,)+) {
 			type DeserTarget = ($($name::DeserTarget,)+);
 			type ArrayAlgorithm<const N: usize> = StandardArrayAlgorithm;
@@ -1257,23 +1277,19 @@ macro_rules! impl_tuple {
 			const WIRE_WIDTH: WireWidth = WireWidth::Zero $(.checked_add($name::WIRE_WIDTH))+;
 
 			#[inline]
-			#[allow(non_snake_case)]
 			fn serialize(&self, buffer: &mut Vec<u8>) {
 				if let Some(width) = const { Self::WIRE_WIDTH.as_fixed() } {
 					buffer.reserve(width);
 				}
-				let ($($name,)+) = self;
-				$($name.serialize(buffer);)+
+				$(self.$idx.serialize(buffer);)+
 			}
 
 			#[inline]
-			#[allow(non_snake_case)]
 			fn serialized_len(&self) -> usize {
 				if let Some(width) = const { Self::WIRE_WIDTH.as_fixed() } {
 					return width;
 				}
-				let ($($name,)+) = self;
-				0usize $(+ $name.serialized_len())+
+				0usize $(+ self.$idx.serialized_len())+
 			}
 
 			#[inline]
@@ -1287,12 +1303,12 @@ macro_rules! impl_tuple {
 
 			#[inline]
 			fn deserialize(reader: &mut BinReader<'_>) -> BinResult<Self::DeserTarget> {
-				decode_fixed_or_var::<Self>(reader, |r| Ok(($($name::deserialize(r)?,)+)))
+				decode_fixed_or_var::<Self>(reader, |sub| Ok(($($name::deserialize(sub)?,)+)))
 			}
 
 			#[inline]
 			fn deserialize_par(reader: &mut BinReader<'_>) -> BinResult<Self::DeserTarget> {
-				decode_fixed_or_var::<Self>(reader, |r| Ok(($($name::deserialize_par(r)?,)+)))
+				decode_fixed_or_var::<Self>(reader, |sub| Ok(($($name::deserialize_par(sub)?,)+)))
 			}
 		}
 
@@ -1341,7 +1357,6 @@ macro_rules! impl_tuple {
 				Some(total)
 			}
 
-			#[allow(non_snake_case)]
 			fn serialize_column_items<S: Borrow<Self>>(
 				values: &[S],
 				with_len: bool,
@@ -1357,7 +1372,7 @@ macro_rules! impl_tuple {
 				if const {
 					true $(&& <$name::SequenceAlgorithm as SequenceColumnExt<$name>>::Direct::LAYOUT.supported())+
 				} {
-					$(let mut $name = <$name::SequenceAlgorithm as SequenceColumnExt<$name>>::Direct::default();)+
+					$(let mut $col = <$name::SequenceAlgorithm as SequenceColumnExt<$name>>::Direct::default();)+
 					if const {
 						false $(|| <$name::SequenceAlgorithm as SequenceColumnExt<$name>>::Direct::LAYOUT.needs_measure())+
 					} {
@@ -1365,32 +1380,32 @@ macro_rules! impl_tuple {
 							let item = item.borrow();
 							$(
 								if <$name::SequenceAlgorithm as SequenceColumnExt<$name>>::Direct::LAYOUT.needs_measure() {
-									$name.measure(&item.$idx);
+									$col.measure(&item.$idx);
 								}
 							)+
 						}
 					}
-					let total = 0usize $(+ $name.measured_len(count))+;
+					let total = 0usize $(+ $col.measured_len(count))+;
 					if with_len {
 						buffer.reserve(serialized_len_prefix(count) + total);
 						write_len(buffer, count);
 					}
 					append_reserved_vec(buffer, total, |mut region| {
 						$(
-							let len_col = $name.measured_len(count);
-							let mut $name = $name.init_writer(region.take_prefix(len_col), count);
+							let len_col = $col.measured_len(count);
+							let mut $col = $col.init_writer(region.take_prefix(len_col), count);
 						)+
 						for chunk in values.chunks(64) {
 							let tile_len = chunk.len();
 							$(
 								<<$name::SequenceAlgorithm as SequenceColumnExt<$name>>::Direct as DirectEncode<$name>>::write_tile(
-									&mut $name,
+									&mut $col,
 									chunk.iter().map(|item| &item.borrow().$idx),
 									tile_len,
 								);
 							)+
 						}
-						$($name.finish();)+
+						$($col.finish();)+
 					});
 					return;
 				}
@@ -1437,14 +1452,13 @@ macro_rules! impl_tuple {
 				Ok(())
 			}
 
-			#[allow(non_snake_case)]
 			fn deserialize_column_range(
 				reader: &mut BinReader<'_>,
 				count: usize,
 				range: Range<usize>,
 			) -> BinResult<Vec<Self::DeserTarget>> {
 				$(
-					let mut $name = if range.len() == count {
+					let mut $col = if range.len() == count {
 						<$name::SequenceAlgorithm as SequenceColumnExt<$name>>::open_cursor(reader, count)?
 					} else {
 						<$name::SequenceAlgorithm as SequenceColumnExt<$name>>::open_cursor_range(
@@ -1453,37 +1467,64 @@ macro_rules! impl_tuple {
 					};
 				)+
 				reader.collect_rows(range.len(), |row, reader| {
-					Ok(($($name.next_row(row, reader)?,)+))
+					Ok(($($col.next_row(row, reader)?,)+))
 				})
 			}
 
-			#[allow(non_snake_case)]
 			fn deserialize_column_par(
 				reader: &mut BinReader<'_>,
 				count: usize,
 			) -> BinResult<Vec<Self::DeserTarget>> {
 				$(
-					let mut $name = <$name::SequenceAlgorithm as SequenceColumnExt<$name>>::open_par_cursor(
+					let mut $col = <$name::SequenceAlgorithm as SequenceColumnExt<$name>>::open_par_cursor(
 						reader, count,
 					)?.into_cursor()?;
 				)+
 				reader.collect_rows(count, |row, reader| {
-					Ok(($($name.next_row(row, reader)?,)+))
+					Ok(($($col.next_row(row, reader)?,)+))
 				})
 			}
 		}
 	};
 }
 
-impl_tuple!(0 => A);
-impl_tuple!(0 => A, 1 => B);
-impl_tuple!(0 => A, 1 => B, 2 => C);
-impl_tuple!(0 => A, 1 => B, 2 => C, 3 => D);
-impl_tuple!(0 => A, 1 => B, 2 => C, 3 => D, 4 => E);
-impl_tuple!(0 => A, 1 => B, 2 => C, 3 => D, 4 => E, 5 => F);
-impl_tuple!(0 => A, 1 => B, 2 => C, 3 => D, 4 => E, 5 => F, 6 => G);
-impl_tuple!(0 => A, 1 => B, 2 => C, 3 => D, 4 => E, 5 => F, 6 => G, 7 => H);
-impl_tuple!(0 => A, 1 => B, 2 => C, 3 => D, 4 => E, 5 => F, 6 => G, 7 => H, 8 => I);
-impl_tuple!(0 => A, 1 => B, 2 => C, 3 => D, 4 => E, 5 => F, 6 => G, 7 => H, 8 => I, 9 => J);
-impl_tuple!(0 => A, 1 => B, 2 => C, 3 => D, 4 => E, 5 => F, 6 => G, 7 => H, 8 => I, 9 => J, 10 => K);
-impl_tuple!(0 => A, 1 => B, 2 => C, 3 => D, 4 => E, 5 => F, 6 => G, 7 => H, 8 => I, 9 => J, 10 => K, 11 => L);
+impl_tuple!(0 => (A, col_0));
+impl_tuple!(0 => (A, col_0), 1 => (B, col_1));
+impl_tuple!(0 => (A, col_0), 1 => (B, col_1), 2 => (C, col_2));
+impl_tuple!(0 => (A, col_0), 1 => (B, col_1), 2 => (C, col_2), 3 => (D, col_3));
+impl_tuple!(
+	0 => (A, col_0), 1 => (B, col_1), 2 => (C, col_2), 3 => (D, col_3),
+	4 => (E, col_4),
+);
+impl_tuple!(
+	0 => (A, col_0), 1 => (B, col_1), 2 => (C, col_2), 3 => (D, col_3),
+	4 => (E, col_4), 5 => (F, col_5),
+);
+impl_tuple!(
+	0 => (A, col_0), 1 => (B, col_1), 2 => (C, col_2), 3 => (D, col_3),
+	4 => (E, col_4), 5 => (F, col_5), 6 => (G, col_6),
+);
+impl_tuple!(
+	0 => (A, col_0), 1 => (B, col_1), 2 => (C, col_2), 3 => (D, col_3),
+	4 => (E, col_4), 5 => (F, col_5), 6 => (G, col_6), 7 => (H, col_7),
+);
+impl_tuple!(
+	0 => (A, col_0), 1 => (B, col_1), 2 => (C, col_2), 3 => (D, col_3),
+	4 => (E, col_4), 5 => (F, col_5), 6 => (G, col_6), 7 => (H, col_7),
+	8 => (I, col_8),
+);
+impl_tuple!(
+	0 => (A, col_0), 1 => (B, col_1), 2 => (C, col_2), 3 => (D, col_3),
+	4 => (E, col_4), 5 => (F, col_5), 6 => (G, col_6), 7 => (H, col_7),
+	8 => (I, col_8), 9 => (J, col_9),
+);
+impl_tuple!(
+	0 => (A, col_0), 1 => (B, col_1), 2 => (C, col_2), 3 => (D, col_3),
+	4 => (E, col_4), 5 => (F, col_5), 6 => (G, col_6), 7 => (H, col_7),
+	8 => (I, col_8), 9 => (J, col_9), 10 => (K, col_10),
+);
+impl_tuple!(
+	0 => (A, col_0), 1 => (B, col_1), 2 => (C, col_2), 3 => (D, col_3),
+	4 => (E, col_4), 5 => (F, col_5), 6 => (G, col_6), 7 => (H, col_7),
+	8 => (I, col_8), 9 => (J, col_9), 10 => (K, col_10), 11 => (L, col_11),
+);

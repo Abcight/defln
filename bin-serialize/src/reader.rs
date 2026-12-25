@@ -218,8 +218,8 @@ impl Budget<'_> {
 	#[inline(always)]
 	fn counters(&self) -> Option<&Counters> {
 		match self {
-			Self::Local(c) => Some(c),
-			Self::Shared(c) => Some(c),
+			Self::Local(counters) => Some(counters),
+			Self::Shared(counters) => Some(counters),
 			Self::Unlimited => None,
 		}
 	}
@@ -227,7 +227,7 @@ impl Budget<'_> {
 	#[inline(always)]
 	fn charge(&self, quota: Quota, amount: usize) -> BinResult<()> {
 		match self.counters() {
-			Some(c) => c.get(quota).charge(amount, quota),
+			Some(counters) => counters.get(quota).charge(amount, quota),
 			None => Ok(()),
 		}
 	}
@@ -235,8 +235,10 @@ impl Budget<'_> {
 	#[inline(always)]
 	fn charge_mut(&mut self, quota: Quota, amount: usize) -> BinResult<()> {
 		match self {
-			Self::Local(c) => c.get_mut(quota).charge_mut(amount, quota),
-			Self::Shared(c) => c.get(quota).charge(amount, quota),
+			Self::Local(counters) => {
+				counters.get_mut(quota).charge_mut(amount, quota)
+			}
+			Self::Shared(counters) => counters.get(quota).charge(amount, quota),
 			Self::Unlimited => Ok(()),
 		}
 	}
@@ -375,7 +377,7 @@ impl<'a> BinReader<'a> {
 	fn is_memory_unlimited(&self) -> bool {
 		self.budget
 			.counters()
-			.is_none_or(|c| c.get(Quota::Memory).is_unlimited())
+			.is_none_or(|counters| counters.get(Quota::Memory).is_unlimited())
 	}
 
 	// An exclusive borrow of the root rules out live children.
@@ -500,7 +502,9 @@ impl<'a> BinReader<'a> {
 		let budget = self
 			.budget
 			.counters()
-			.map_or(Budget::Unlimited, |c| Budget::Local(c.snapshot()));
+			.map_or(Budget::Unlimited, |counters| {
+				Budget::Local(counters.snapshot())
+			});
 		BinReader {
 			rest,
 			remaining_depth: self.remaining_depth,

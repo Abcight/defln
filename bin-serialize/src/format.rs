@@ -20,7 +20,7 @@ impl WireWidth {
 	#[inline(always)]
 	pub const fn fixed(width: usize) -> Self {
 		match NonZeroUsize::new(width) {
-			Some(n) => Self::Fixed(n),
+			Some(nonzero) => Self::Fixed(nonzero),
 			None => Self::Zero,
 		}
 	}
@@ -31,7 +31,7 @@ impl WireWidth {
 	pub const fn as_fixed(self) -> Option<usize> {
 		match self {
 			Self::Zero => Some(0),
-			Self::Fixed(n) => Some(n.get()),
+			Self::Fixed(width) => Some(width.get()),
 			Self::Variable => None,
 		}
 	}
@@ -59,7 +59,7 @@ impl WireWidth {
 		}
 		match self {
 			Self::Zero => Self::Zero,
-			Self::Fixed(n) => match n.get().checked_mul(count) {
+			Self::Fixed(width) => match width.get().checked_mul(count) {
 				Some(total) => Self::fixed(total),
 				None => Self::Variable,
 			},
@@ -72,7 +72,7 @@ impl WireWidth {
 	#[inline(always)]
 	pub const fn checked_add(self, other: Self) -> Self {
 		match (self.as_fixed(), other.as_fixed()) {
-			(Some(a), Some(b)) => match a.checked_add(b) {
+			(Some(left), Some(right)) => match left.checked_add(right) {
 				Some(sum) => Self::fixed(sum),
 				None => Self::Variable,
 			},
@@ -404,17 +404,17 @@ mod tests {
 		// read_varint_u32 accepts u32::MAX and rejects u32::MAX + 1 without advancing.
 		let mut buf = Vec::new();
 		write_varint_u64(&mut buf, u64::from(u32::MAX));
-		let mut r = BinReader::new(&buf);
-		assert_eq!(read_varint_u32(&mut r), Ok(u32::MAX));
-		assert!(r.is_empty());
+		let mut reader = BinReader::new(&buf);
+		assert_eq!(read_varint_u32(&mut reader), Ok(u32::MAX));
+		assert!(reader.is_empty());
 
 		buf.clear();
 		write_varint_u64(&mut buf, u64::from(u32::MAX) + 1);
-		let mut r = BinReader::new(&buf);
+		let mut reader = BinReader::new(&buf);
 		assert_eq!(
-			read_varint_u32(&mut r),
+			read_varint_u32(&mut reader),
 			Err(BinError::LengthOverflow(u64::from(u32::MAX) + 1))
 		);
-		assert_eq!(r.remaining(), buf.len());
+		assert_eq!(reader.remaining(), buf.len());
 	}
 }

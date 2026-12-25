@@ -61,12 +61,12 @@ fn split_optional_cursor<P: ParColumnCursor>(
 	} else if right_count == 0 {
 		Ok((cursor, None))
 	} else {
-		let c = cursor.ok_or(BinError::UnexpectedEof {
+		let cursor = cursor.ok_or(BinError::UnexpectedEof {
 			needed: 1,
 			remaining: 0,
 		})?;
-		let (l, r) = c.split_at(left_count, budget)?;
-		Ok((Some(l), Some(r)))
+		let (left, right) = cursor.split_at(left_count, budget)?;
+		Ok((Some(left), Some(right)))
 	}
 }
 
@@ -76,7 +76,7 @@ pub(super) fn par_deque<T: BinSerialize>(
 	count: usize,
 ) -> BinResult<VecDequeCursor<T::DeserTarget>> {
 	T::SequenceAlgorithm::deserialize_column_par(reader, count)
-		.map(|v| VecDequeCursor(v.into()))
+		.map(|values| VecDequeCursor(values.into()))
 }
 
 #[inline]
@@ -273,8 +273,10 @@ impl<T: BinSerialize, const N: usize> BinaryArrayAlgorithm<T, N>
 	{
 		let width = const { fixed_width::<T>() };
 		check_array_region::<T, N>(destination.len())?;
-		for (i, value) in values.iter().enumerate() {
-			value.encode_region(&mut destination[i * width..(i + 1) * width])?;
+		for (index, value) in values.iter().enumerate() {
+			value.encode_region(
+				&mut destination[index * width..(index + 1) * width],
+			)?;
 		}
 		Ok(())
 	}
@@ -294,8 +296,8 @@ impl<T: BinSerialize, const N: usize> BinaryArrayAlgorithm<T, N>
 		if const { T::WIRE_WIDTH.is_zero() && N > 1 } {
 			budget.charge_zero_width(N)?;
 		}
-		try_init_array(|i| {
-			let slot = &bytes[i * width..(i + 1) * width];
+		try_init_array(|index| {
+			let slot = &bytes[index * width..(index + 1) * width];
 			T::decode_region_in(slot, budget, remaining_depth, par)
 		})
 	}

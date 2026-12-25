@@ -71,51 +71,60 @@ pub enum BinError {
 }
 
 impl fmt::Display for BinError {
-	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+	fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
 		match self {
 			Self::UnexpectedEof { needed, remaining } => {
 				write!(
-					f,
+					formatter,
 					"unexpected end of binary data: needed {needed} bytes, had {remaining}"
 				)
 			}
 			Self::InvalidRegionLength { expected, actual } => write!(
-				f,
+				formatter,
 				"invalid serialized region length: expected {expected} bytes, got {actual}"
 			),
-			Self::InvalidBool(value) => write!(f, "invalid bool byte {value}"),
+			Self::InvalidBool(value) => {
+				write!(formatter, "invalid bool byte {value}")
+			}
 			Self::InvalidChar(value) => {
-				write!(f, "invalid char scalar value {value}")
+				write!(formatter, "invalid char scalar value {value}")
 			}
 			Self::InvalidEnumTag { type_name, tag } => {
-				write!(f, "invalid enum tag {tag} for {type_name}")
+				write!(formatter, "invalid enum tag {tag} for {type_name}")
 			}
 			Self::InvalidValue { type_name, detail } => {
-				write!(f, "invalid value for {type_name}: {detail}")
+				write!(formatter, "invalid value for {type_name}: {detail}")
 			}
-			Self::InvalidUtf8 => write!(f, "invalid utf-8"),
+			Self::InvalidUtf8 => write!(formatter, "invalid utf-8"),
 			Self::NonCanonicalLength(value) => {
-				write!(f, "non-canonical binary length {value}")
+				write!(formatter, "non-canonical binary length {value}")
 			}
 			Self::LengthOverflow(len) => {
-				write!(f, "binary length {len} overflows usize")
+				write!(formatter, "binary length {len} overflows usize")
 			}
 			Self::TrailingBytes(count) => {
-				write!(f, "{count} trailing bytes after deserialize")
+				write!(formatter, "{count} trailing bytes after deserialize")
 			}
 			Self::IndexOutOfBounds { index, len } => {
-				write!(f, "binary index {index} is out of bounds for length {len}")
+				write!(
+					formatter,
+					"binary index {index} is out of bounds for length {len}"
+				)
 			}
 			Self::MaxDepthExceeded => {
-				write!(f, "maximum binary nesting depth exceeded")
+				write!(formatter, "maximum binary nesting depth exceeded")
 			}
-			Self::MemoryLimitExceeded => f.write_str("decode memory budget exceeded"),
+			Self::MemoryLimitExceeded => {
+				formatter.write_str("decode memory budget exceeded")
+			}
 			Self::ZeroWidthLimitExceeded => {
-				f.write_str("zero-width element limit exceeded")
+				formatter.write_str("zero-width element limit exceeded")
 			}
-			Self::AllocationFailed => f.write_str("could not reserve decode storage"),
+			Self::AllocationFailed => {
+				formatter.write_str("could not reserve decode storage")
+			}
 			Self::PromiseCanceled => {
-				write!(f, "deserialize promise was canceled")
+				write!(formatter, "deserialize promise was canceled")
 			}
 		}
 	}
@@ -143,16 +152,16 @@ impl From<BinError> for BinReflectError {
 }
 
 impl fmt::Display for BinReflectError {
-	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+	fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
 		match self {
 			Self::InvalidField { index } => {
-				write!(f, "invalid reflected field index {index}")
+				write!(formatter, "invalid reflected field index {index}")
 			}
 			Self::InactiveVariant { index } => {
-				write!(f, "reflected enum variant {index} is not active")
+				write!(formatter, "reflected enum variant {index} is not active")
 			}
 			Self::Deserialize(_) => {
-				write!(f, "failed to deserialize reflected field")
+				write!(formatter, "failed to deserialize reflected field")
 			}
 		}
 	}

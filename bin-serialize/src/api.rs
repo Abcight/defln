@@ -768,8 +768,9 @@ pub struct BinDeserializePromise<T> {
 
 #[cfg(feature = "parallel")]
 impl<T> std::fmt::Debug for BinDeserializePromise<T> {
-	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-		f.debug_struct("BinDeserializePromise")
+	fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		formatter
+			.debug_struct("BinDeserializePromise")
 			.finish_non_exhaustive()
 	}
 }

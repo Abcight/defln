@@ -525,9 +525,9 @@ pub(super) fn packed_bits<T>(
 ) -> impl Iterator<Item = u8> {
 	let (chunks, rem) = values.as_chunks::<8>();
 	let tail = (!rem.is_empty()).then(|| {
-		rem.iter()
-			.enumerate()
-			.fold(0, |acc, (i, value)| acc | (u8::from(bit(value)) << i))
+		rem.iter().enumerate().fold(0, |acc, (bit_index, value)| {
+			acc | (u8::from(bit(value)) << bit_index)
+		})
 	});
 	chunks
 		.iter()
@@ -643,9 +643,9 @@ pub(super) fn write_bitmask_iter(
 	buffer: &mut Vec<u8>,
 ) {
 	append_reserved_vec(buffer, count.div_ceil(8), |region| {
-		let mut w = BitWriter::new(region);
-		w.write_bits_tile(bits, count);
-		w.finish();
+		let mut writer = BitWriter::new(region);
+		writer.write_bits_tile(bits, count);
+		writer.finish();
 	});
 }
 
@@ -656,7 +656,7 @@ pub(super) fn count_bitmap_ones(bitmap: &[u8], count: usize) -> usize {
 	let (words, tail) = bitmap[..full].as_chunks::<8>();
 	let mut total: usize = words
 		.iter()
-		.map(|&w| u64::from_le_bytes(w).count_ones() as usize)
+		.map(|&word| u64::from_le_bytes(word).count_ones() as usize)
 		.sum();
 	total += tail
 		.iter()

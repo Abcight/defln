@@ -90,15 +90,15 @@ impl<'a> SliceWriter<'a> {
 
 	#[inline(always)]
 	fn copy_head_tail<const N: usize>(src: &[u8], dst: &mut [u8]) {
-		if let (Some(sh), Some(dh)) =
+		if let (Some(src_head), Some(dst_head)) =
 			(src.first_chunk::<N>(), dst.first_chunk_mut::<N>())
 		{
-			*dh = *sh;
+			*dst_head = *src_head;
 		}
-		if let (Some(st), Some(dt)) =
+		if let (Some(src_tail), Some(dst_tail)) =
 			(src.last_chunk::<N>(), dst.last_chunk_mut::<N>())
 		{
-			*dt = *st;
+			*dst_tail = *src_tail;
 		}
 	}
 
@@ -110,15 +110,16 @@ impl<'a> SliceWriter<'a> {
 		let len = src.len();
 		let dst = self.next_slice_mut(len);
 		if len >= 16 {
-			let (sc, _) = src.as_chunks::<16>();
-			let (dc, _) = dst.as_chunks_mut::<16>();
-			for (sa, da) in sc.iter().zip(dc.iter_mut()) {
-				*da = *sa;
+			let (src_chunks, _) = src.as_chunks::<16>();
+			let (dst_chunks, _) = dst.as_chunks_mut::<16>();
+			for (src_chunk, dst_chunk) in src_chunks.iter().zip(dst_chunks.iter_mut())
+			{
+				*dst_chunk = *src_chunk;
 			}
-			if let (Some(st), Some(dt)) =
+			if let (Some(src_tail), Some(dst_tail)) =
 				(src.last_chunk::<16>(), dst.last_chunk_mut::<16>())
 			{
-				*dt = *st;
+				*dst_tail = *src_tail;
 			}
 		} else if len >= 8 {
 			Self::copy_head_tail::<8>(src, dst);
@@ -126,8 +127,8 @@ impl<'a> SliceWriter<'a> {
 			Self::copy_head_tail::<4>(src, dst);
 		} else if len >= 2 {
 			Self::copy_head_tail::<2>(src, dst);
-		} else if let (Some(&b), Some(slot)) = (src.first(), dst.first_mut()) {
-			*slot = b;
+		} else if let (Some(&byte), Some(slot)) = (src.first(), dst.first_mut()) {
+			*slot = byte;
 		}
 	}
 
@@ -217,9 +218,9 @@ impl<'a> BitWriter<'a> {
 		let mut rem = tile_len;
 		if self.bits == 0 && rem >= 8 {
 			let aligned = rem & !7;
-			self.dst.write_bitmask_bytes(aligned, |n| {
+			self.dst.write_bitmask_bytes(aligned, |bit_count| {
 				let mut byte = 0u8;
-				for bit in 0..n {
+				for bit in 0..bit_count {
 					byte |= u8::from(next_bit()) << bit;
 				}
 				byte
@@ -400,11 +401,11 @@ pub struct Lengths {
 impl Lengths {
 	#[inline]
 	pub(crate) fn measure_iter(lens: impl Iterator<Item = usize>) -> Self {
-		let mut m = Self::default();
+		let mut lengths = Self::default();
 		for len in lens {
-			m.add(len);
+			lengths.add(len);
 		}
-		m
+		lengths
 	}
 
 	#[inline(always)]
