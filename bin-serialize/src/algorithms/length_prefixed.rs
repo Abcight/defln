@@ -739,24 +739,20 @@ impl<T: BinSerialize> SequenceColumnExt<Vec<T>> for ColumnarVecAlgorithm {
 		Ok(())
 	}
 
-	fn column_size_hint<'a, I>(values: I, _count: usize) -> usize
+	fn column_size_hint<'a, I>(values: I, count: usize) -> usize
 	where
 		Vec<T>: 'a,
 		I: Iterator<Item = &'a Vec<T>> + Clone,
 	{
-		let mut prefixes_len = 0usize;
-		let mut total_elems = 0usize;
-		for vec in values.clone() {
-			prefixes_len =
-				prefixes_len.saturating_add(serialized_len_prefix(vec.len()));
-			total_elems = total_elems.saturating_add(vec.len());
-		}
-		if total_elems == 0 {
+		let lengths = Lengths::measure_iter(values.clone().map(Vec::len));
+		let prefixes_len = lengths.prefix_bytes(count);
+		if lengths.total == 0 {
 			return prefixes_len;
 		}
-		let payload_hint =
-			T::SequenceAlgorithm::column_size_hint(values.flatten(), total_elems);
-		prefixes_len.saturating_add(payload_hint)
+		prefixes_len.saturating_add(T::SequenceAlgorithm::column_size_hint(
+			values.flatten(),
+			lengths.total,
+		))
 	}
 }
 

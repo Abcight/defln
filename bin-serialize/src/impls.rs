@@ -1087,8 +1087,7 @@ macro_rules! impl_double_bound_range {
 				type DeserTarget = $ty<T::DeserTarget>;
 				type ArrayAlgorithm<const N: usize> = StandardArrayAlgorithm;
 				type SequenceAlgorithm = ScanningSequenceAlgorithm;
-				const WIRE_WIDTH: WireWidth =
-					T::WIRE_WIDTH.checked_add(T::WIRE_WIDTH);
+				const WIRE_WIDTH: WireWidth = <(T, T) as BinSerialize>::WIRE_WIDTH;
 
 				#[inline]
 				fn serialize(&self, buffer: &mut Vec<u8>) {
@@ -1108,33 +1107,24 @@ macro_rules! impl_double_bound_range {
 
 				#[inline]
 				fn skip(reader: &mut BinReader<'_>) -> BinResult<()> {
-					if let Some(width) = const { Self::WIRE_WIDTH.as_fixed() } {
-						return reader.skip(width);
-					}
-					T::skip(reader)?;
-					T::skip(reader)
+					<(T, T) as BinSerialize>::skip(reader)
 				}
 
 				#[inline]
 				fn deserialize(
 					reader: &mut BinReader<'_>,
 				) -> BinResult<Self::DeserTarget> {
-					decode_fixed_or_var::<Self>(reader, |sub| {
-						let $a = T::deserialize(sub)?;
-						let $b = T::deserialize(sub)?;
-						Ok($ctor)
-					})
+					let ($a, $b) = <(T, T) as BinSerialize>::deserialize(reader)?;
+					Ok($ctor)
 				}
 
 				#[inline]
 				fn deserialize_par(
 					reader: &mut BinReader<'_>,
 				) -> BinResult<Self::DeserTarget> {
-					decode_fixed_or_var::<Self>(reader, |sub| {
-						let $a = T::deserialize_par(sub)?;
-						let $b = T::deserialize_par(sub)?;
-						Ok($ctor)
-					})
+					let ($a, $b) =
+						<(T, T) as BinSerialize>::deserialize_par(reader)?;
+					Ok($ctor)
 				}
 			}
 
@@ -1156,17 +1146,8 @@ macro_rules! impl_double_bound_range {
 					remaining_depth: u32,
 					par: bool,
 				) -> BinResult<Self::DeserTarget> {
-					let width = const { fixed_width::<Self>() };
-					let half = const { fixed_width::<T>() };
-					check_region_len(bytes.len(), width)?;
-					let $a = T::decode_region_in(
-						&bytes[..half],
-						budget,
-						remaining_depth,
-						par,
-					)?;
-					let $b = T::decode_region_in(
-						&bytes[half..],
+					let ($a, $b) = <(T, T) as FixedWidth>::decode_region_in(
+						bytes,
 						budget,
 						remaining_depth,
 						par,
