@@ -3,10 +3,11 @@
 use std::marker::PhantomData;
 use std::ops::Range;
 
-use crate::api::{
-	BinSerialize, BinarySequenceAlgorithm, ColumnCursor, ParColumnCursor,
-	SequenceColumnExt, UnitEnumColumn, collect_cursor, sealed,
+use crate::__private::{
+	ColumnCursor, ParColumnCursor, SequenceColumnExt, UnitEnumColumn, collect_cursor,
+	sealed,
 };
+use crate::api::{BinSerialize, BinarySequenceAlgorithm};
 use crate::direct::{
 	BitWriter, DirectEncode, DirectLayout, Fallback, OptionWriter, OutputRegion,
 	SliceWriter, serialize_direct,

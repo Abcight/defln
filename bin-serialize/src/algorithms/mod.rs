@@ -7,10 +7,13 @@ mod tagged;
 use std::mem;
 use std::ops::Range;
 
+use crate::__private::{
+	ColumnCursor, ColumnarSequence, ParColumnCursor, SequenceColumnExt,
+	VecDequeCursor, check_region_len, sealed,
+};
 use crate::api::{
-	BinSerialize, BinaryArrayAlgorithm, BinarySequenceAlgorithm, ColumnCursor,
-	ColumnarSequence, FixedWidth, ParColumnCursor, SequenceColumnExt, VecDequeCursor,
-	decode_fixed_or_var, deserialize_column_scanning, fixed_width, sealed,
+	BinSerialize, BinaryArrayAlgorithm, BinarySequenceAlgorithm, FixedWidth,
+	decode_fixed_or_var, deserialize_column_scanning, fixed_width,
 };
 use crate::direct::Fallback;
 use crate::error::{BinError, BinResult};
@@ -89,7 +92,7 @@ where
 {
 	#[cfg(feature = "parallel")]
 	if const { A::HAS_PARALLEL_COLUMN_DECODE }
-		&& reader.remaining() >= crate::api::PARALLEL_MIN_WIRE_BYTES
+		&& reader.remaining() >= crate::__private::PARALLEL_MIN_WIRE_BYTES
 		&& rayon::current_num_threads() > 1
 	{
 		return open_par(reader, count)?.take_items(count, reader);
@@ -209,7 +212,7 @@ impl<T: BinSerialize> BinarySequenceAlgorithm<T> for ScanningSequenceAlgorithm {
 // This bounds every slot offset, including zero-width elements.
 #[inline]
 fn check_array_region<T: FixedWidth, const N: usize>(actual: usize) -> BinResult<()> {
-	crate::api::check_region_len(actual, fixed::fixed_bytes::<T>(N)?)
+	check_region_len(actual, fixed::fixed_bytes::<T>(N)?)
 }
 
 #[inline]

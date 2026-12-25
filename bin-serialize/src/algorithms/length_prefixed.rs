@@ -2,11 +2,11 @@
 
 use std::ops::Range;
 
-use crate::api::{
-	BinSerialize, BinaryArrayAlgorithm, BinarySequenceAlgorithm, ColumnCursor,
-	ParColumnCursor, SequenceColumnExt, collect_cursor, decode_column_cursor_par,
-	sealed,
+use crate::__private::{
+	ColumnCursor, ParColumnCursor, SequenceColumnExt, collect_cursor,
+	decode_column_cursor_par, sealed,
 };
+use crate::api::{BinSerialize, BinaryArrayAlgorithm, BinarySequenceAlgorithm};
 use crate::direct::{
 	DirectEncode, DirectLayout, LengthWriter, Lengths, OutputRegion, SliceWriter,
 	serialize_direct,

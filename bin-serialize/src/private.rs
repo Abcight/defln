@@ -1,13 +1,19 @@
+use std::borrow::Borrow;
+use std::collections::VecDeque;
+use std::ops::Range;
+
+use crate::api::{
+	BinSerialize, BinarySequenceAlgorithm, skip_items, skip_value_checked,
+};
+use crate::error::{BinError, BinResult};
+use crate::format::WireWidth;
+use crate::reader::BinReader;
+
 pub use crate::algorithms::{
 	ByteSequenceAlgorithm, ColumnarOptionAlgorithm, ColumnarResultAlgorithm,
 	ColumnarSequenceAlgorithm, ColumnarVecAlgorithm, EnumTagIter,
 	PackedBoolArrayAlgorithm, PackedBoolSequenceAlgorithm, StringCollectionAlgorithm,
 	UnitEnumSequenceAlgorithm, read_enum_tags_and_tally,
-};
-pub use crate::api::{
-	ColumnCursor, ColumnarSequence, ParColumnCursor, SequenceColumnExt,
-	UnitEnumColumn, VecDequeCursor, assert_send, check_region_len,
-	decode_column_cursor_par,
 };
 pub use crate::direct::{
 	DirectEncode, DirectLayout, Finish, OutputRegion, SliceWriter,
@@ -17,6 +23,392 @@ pub use crate::format::{
 	ensure_len_at, read_len, read_varint_u32, serialized_len_prefix,
 	serialized_varint_u64_len, write_len, write_varint_u64,
 };
+
+#[inline]
+pub fn check_region_len(actual: usize, expected: usize) -> BinResult<()> {
+	if actual != expected {
+		return Err(BinError::InvalidRegionLength { expected, actual });
+	}
+	Ok(())
+}
+
+pub(crate) mod sealed {
+	pub trait Sealed {}
+}
+
+/// Validated wire-slice cursor decoding one column element at a time.
+///
+/// Every `ColumnCursor` is validated at construction time (e.g., UTF-8 is
+/// already validated for `StringCursor`), making reads from unvalidated state
+/// unrepresentable.
+pub trait ColumnCursor: Sized {
+	type Item;
+
+	/// Borrow the reader only while producing the item. Parallel chunks use
+	/// their own child readers backed by the same counter.
+	fn next_item(&mut self, budget: &mut BinReader<'_>) -> BinResult<Self::Item>;
+
+	/// Read rows of a fresh column in order, starting at zero. The row loop
+	/// supplies the position so bitmap columns can share its counter.
+	#[inline(always)]
+	fn next_row(
+		&mut self,
+		_row: usize,
+		budget: &mut BinReader<'_>,
+	) -> BinResult<Self::Item> {
+		self.next_item(budget)
+	}
+
+	/// Read a contiguous run, allowing bulk copies for byte and fixed-width columns.
+	#[inline]
+	fn take_items(
+		&mut self,
+		count: usize,
+		budget: &mut BinReader<'_>,
+	) -> BinResult<Vec<Self::Item>> {
+		collect_cursor(self, count, budget)
+	}
+}
+
+#[inline]
+pub(crate) fn collect_cursor<C: ColumnCursor>(
+	cursor: &mut C,
+	count: usize,
+	budget: &mut BinReader<'_>,
+) -> BinResult<Vec<C::Item>> {
+	budget.collect_rows(count, |_, reader| cursor.next_item(reader))
+}
+
+/// Splittable column handle used for parallel row-chunk decoding and range
+/// slicing. Cannot yield items until explicitly converted into a validated
+/// [`ColumnCursor`] via [`Self::into_cursor`].
+pub trait ParColumnCursor: Sized {
+	type Cursor: ColumnCursor;
+
+	fn split_at(self, mid: usize, budget: &BinReader<'_>) -> BinResult<(Self, Self)>;
+
+	fn into_cursor(self) -> BinResult<Self::Cursor>;
+}
+
+pub struct VecDequeCursor<T>(pub VecDeque<T>);
+
+impl<T> ColumnCursor for VecDequeCursor<T> {
+	type Item = T;
+
+	#[inline(always)]
+	fn next_item(&mut self, _budget: &mut BinReader<'_>) -> BinResult<T> {
+		self.0.pop_front().ok_or(BinError::UnexpectedEof {
+			needed: 1,
+			remaining: 0,
+		})
+	}
+
+	#[inline]
+	fn take_items(
+		&mut self,
+		count: usize,
+		budget: &mut BinReader<'_>,
+	) -> BinResult<Vec<T>> {
+		if count > self.0.len() {
+			return Err(BinError::UnexpectedEof {
+				needed: count,
+				remaining: self.0.len(),
+			});
+		}
+		// Reuse a whole column, but do not leave the last small row holding
+		// the backing allocation for all previously drained rows.
+		if count == self.0.len() && count == self.0.capacity() {
+			return Ok(std::mem::take(&mut self.0).into());
+		}
+		let mut out = budget.alloc_vec_mut(count)?;
+		out.extend(self.0.drain(..count));
+		Ok(out)
+	}
+}
+
+impl<T> ParColumnCursor for VecDequeCursor<T> {
+	type Cursor = Self;
+
+	#[inline]
+	fn split_at(
+		mut self,
+		mid: usize,
+		budget: &BinReader<'_>,
+	) -> BinResult<(Self, Self)> {
+		// Materialize just the left chunk. The remaining rows stay in place.
+		let left = self.take_items(mid, &mut budget.child(&[]))?;
+		Ok((Self(left.into()), self))
+	}
+
+	#[inline(always)]
+	fn into_cursor(self) -> BinResult<Self> {
+		Ok(self)
+	}
+}
+
+/// Internal columnar, cursor, and direct-scatter extension of
+/// [`BinarySequenceAlgorithm`] invoked by `#[derive(BinSerialize)]` generated
+/// code.
+///
+/// Columnar representation is independent of scalar [`BinSerialize::WIRE_WIDTH`]:
+/// for example `bool` has a 1-byte scalar width (`WireWidth::Fixed(1)`) but is
+/// bit-packed in columns (`min_column_bytes(n) == n.div_ceil(8)`), while
+/// `String` has `WireWidth::Variable` yet supports measured direct writes.
+#[allow(private_bounds)]
+pub trait SequenceColumnExt<T: BinSerialize>: sealed::Sealed {
+	type Cursor<'a>: ColumnCursor<Item = T::DeserTarget>;
+	type ParCursor<'a>: ParColumnCursor<Cursor = Self::Cursor<'a>>;
+	type Direct: DirectEncode<T>;
+	type ArraySequenceAlgorithm<const N: usize>: BinarySequenceAlgorithm<[T; N]>
+	where
+		T: Sized;
+	/// Marks raw byte-slice bulk extension (`u8`), where standalone nested
+	/// vectors (`Vec<Vec<u8>>`) prefer `extend_from_slice` over `VecDirect`.
+	const HAS_BULK_SLICE_EXTEND: bool = false;
+	/// `true` when [`Self::deserialize_column_par`] can spawn parallel column
+	/// work beyond what [`Self::open_par_cursor`] already performs (currently
+	/// `String` columns when `parallel` is enabled, and columnar containers
+	/// wrapping them).
+	const HAS_PARALLEL_COLUMN_DECODE: bool = false;
+
+	fn open_cursor<'a>(
+		reader: &mut BinReader<'a>,
+		count: usize,
+	) -> BinResult<Self::Cursor<'a>>;
+
+	fn open_par_cursor<'a>(
+		reader: &mut BinReader<'a>,
+		count: usize,
+	) -> BinResult<Self::ParCursor<'a>>;
+
+	/// Consume the complete encoded column, returning a validated cursor over
+	/// only the selected row `range`.
+	fn open_cursor_range<'a>(
+		reader: &mut BinReader<'a>,
+		count: usize,
+		range: Range<usize>,
+	) -> BinResult<Self::Cursor<'a>>;
+
+	fn serialize_column<'a, I>(values: I, _count: usize, buffer: &mut Vec<u8>)
+	where
+		T: 'a,
+		I: Iterator<Item = &'a T> + Clone,
+	{
+		for value in values {
+			value.serialize(buffer);
+		}
+	}
+
+	fn serialize_flattened_slices<'a, I>(
+		slices: I,
+		total_elems: usize,
+		buffer: &mut Vec<u8>,
+	) where
+		T: 'a,
+		I: Iterator<Item = &'a [T]> + Clone,
+	{
+		if total_elems == 0 {
+			return;
+		}
+		Self::serialize_column(
+			slices.flat_map(|slice| slice.iter()),
+			total_elems,
+			buffer,
+		);
+	}
+
+	fn column_serialized_len<'a, I>(values: I, _count: usize) -> usize
+	where
+		T: 'a,
+		I: Iterator<Item = &'a T> + Clone,
+	{
+		let mut total = 0usize;
+		for value in values {
+			total += value.serialized_len();
+		}
+		total
+	}
+
+	fn skip_column(reader: &mut BinReader<'_>, count: usize) -> BinResult<()> {
+		skip_items(reader, count, T::WIRE_WIDTH, skip_value_checked::<T>)
+	}
+
+	#[inline]
+	fn deserialize_column(
+		reader: &mut BinReader<'_>,
+		count: usize,
+	) -> BinResult<Vec<T::DeserTarget>> {
+		Self::open_cursor(reader, count)?.take_items(count, reader)
+	}
+
+	fn deserialize_column_par(
+		reader: &mut BinReader<'_>,
+		count: usize,
+	) -> BinResult<Vec<T::DeserTarget>> {
+		Self::open_par_cursor(reader, count)?
+			.into_cursor()?
+			.take_items(count, reader)
+	}
+
+	/// Terminal projection. The caller checked the index and will discard the
+	/// reader, so this operation need not consume the rest of the column.
+	#[inline]
+	fn project_element(
+		reader: &mut BinReader<'_>,
+		count: usize,
+		index: usize,
+	) -> BinResult<T::DeserTarget> {
+		Self::open_cursor_range(reader, count, index..index + 1)?.next_item(reader)
+	}
+
+	fn read_column_range(
+		reader: &mut BinReader<'_>,
+		count: usize,
+		range: Range<usize>,
+	) -> BinResult<Vec<T::DeserTarget>> {
+		if range.is_empty() {
+			Self::skip_column(reader, count)?;
+			return Ok(Vec::new());
+		}
+		let len = range.len();
+		let mut cursor = Self::open_cursor_range(reader, count, range)?;
+		cursor.take_items(len, reader)
+	}
+
+	#[inline]
+	fn min_column_bytes(count: usize) -> Option<usize> {
+		match T::WIRE_WIDTH {
+			WireWidth::Zero => Some(0),
+			WireWidth::Fixed(width) => count.checked_mul(width.get()),
+			WireWidth::Variable => Some(count),
+		}
+	}
+
+	fn column_size_hint<'a, I>(_values: I, count: usize) -> usize
+	where
+		T: 'a,
+		I: Iterator<Item = &'a T> + Clone,
+	{
+		Self::min_column_bytes(count).unwrap_or(usize::MAX)
+	}
+}
+
+pub trait ColumnarSequence: BinSerialize + Sized {
+	#[inline]
+	fn min_column_bytes(_count: usize) -> Option<usize> {
+		Some(0)
+	}
+
+	fn serialize_column_items<S: Borrow<Self>>(
+		values: &[S],
+		with_len: bool,
+		buffer: &mut Vec<u8>,
+	);
+
+	fn column_serialized_len<'a, I>(values: I, count: usize) -> usize
+	where
+		Self: 'a,
+		I: Iterator<Item = &'a Self> + Clone;
+
+	fn skip_column(reader: &mut BinReader<'_>, count: usize) -> BinResult<()>;
+
+	fn deserialize_column(
+		reader: &mut BinReader<'_>,
+		count: usize,
+	) -> BinResult<Vec<Self::DeserTarget>> {
+		Self::deserialize_column_range(reader, count, 0..count)
+	}
+
+	fn deserialize_column_par(
+		reader: &mut BinReader<'_>,
+		count: usize,
+	) -> BinResult<Vec<Self::DeserTarget>> {
+		Self::deserialize_column(reader, count)
+	}
+
+	fn deserialize_column_range(
+		reader: &mut BinReader<'_>,
+		count: usize,
+		range: Range<usize>,
+	) -> BinResult<Vec<Self::DeserTarget>>;
+}
+
+/// Column interface for unit-only derived enums using stable canonical QUIC
+/// varint discriminant tags.
+pub trait UnitEnumColumn: BinSerialize<DeserTarget = Self> + Sized {
+	/// `true` when every variant's discriminant tag fits in 1 byte (`<= 63`).
+	const ALL_TAGS_1BYTE: bool;
+	/// Highest valid discriminant tag value.
+	const MAX_TAG: u32;
+	/// `true` when valid tags are densely `0..=MAX_TAG` with no gaps.
+	const DENSE_TAGS: bool;
+
+	fn to_wire_tag(&self) -> u32;
+	fn from_wire_tag(tag: u32) -> Option<Self>;
+}
+
+#[inline(always)]
+pub fn assert_send<T: Send>() {}
+
+#[cfg(feature = "parallel")]
+pub(crate) const PARALLEL_MIN_WIRE_BYTES: usize = 128 * 1024;
+
+/// Iteratively splits a parallel column cursor into row chunks and decodes them
+/// in parallel when the `parallel` feature is enabled and the workload exceeds
+/// the parallelism threshold; otherwise decodes sequentially in a single allocation.
+#[inline]
+pub fn decode_column_cursor_par<C, T, S, D>(
+	reader: &BinReader<'_>,
+	cursor: C,
+	count: usize,
+	wire_bytes: usize,
+	split: S,
+	decode_chunk: D,
+) -> BinResult<Vec<T>>
+where
+	C: Send,
+	T: Send,
+	S: Fn(C, usize) -> BinResult<(C, C)> + Sync,
+	D: Fn(C, usize) -> BinResult<Vec<T>> + Sync,
+{
+	#[cfg(feature = "parallel")]
+	if count >= 512 && wire_bytes >= PARALLEL_MIN_WIRE_BYTES {
+		let threads = rayon::current_num_threads();
+		if threads > 1 {
+			// Round to whole bitmap words, with at least four words per chunk.
+			let chunk_size = (count / threads).div_ceil(64).max(4) * 64;
+			if chunk_size < count {
+				use rayon::prelude::*;
+
+				let num_chunks = count.div_ceil(chunk_size);
+				let mut chunks = reader.alloc_vec(num_chunks)?;
+				reader.charge_array::<Vec<T>>(num_chunks)?;
+				let mut remaining = cursor;
+				let mut rows = count;
+				while rows > chunk_size {
+					let (left, right) = split(remaining, chunk_size)?;
+					chunks.push((left, chunk_size));
+					remaining = right;
+					rows -= chunk_size;
+				}
+				chunks.push((remaining, rows));
+
+				let parts = chunks
+					.into_par_iter()
+					.map(|(chunk, len)| decode_chunk(chunk, len))
+					.collect::<BinResult<Vec<_>>>()?;
+				let mut out = reader.alloc_vec(count)?;
+				for part in parts {
+					out.extend(part);
+				}
+				return Ok(out);
+			}
+		}
+	}
+	#[cfg(not(feature = "parallel"))]
+	let _ = (reader, wire_bytes, split);
+	decode_chunk(cursor, count)
+}
 
 pub mod par {
 	#[cfg(feature = "parallel")]

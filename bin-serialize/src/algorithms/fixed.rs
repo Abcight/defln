@@ -3,9 +3,12 @@
 use std::marker::PhantomData;
 use std::ops::Range;
 
+use crate::__private::{
+	ColumnCursor, ParColumnCursor, SequenceColumnExt, check_region_len,
+	collect_cursor, sealed,
+};
 use crate::api::{
-	BinaryArrayAlgorithm, BinarySequenceAlgorithm, ColumnCursor, FixedWidth,
-	ParColumnCursor, SequenceColumnExt, collect_cursor, fixed_width, sealed,
+	BinaryArrayAlgorithm, BinarySequenceAlgorithm, FixedWidth, fixed_width,
 };
 use crate::direct::{
 	BitWriter, DirectEncode, DirectLayout, Finish, OutputRegion, SliceWriter,
@@ -606,7 +609,7 @@ impl<const N: usize> BinaryArrayAlgorithm<bool, N> for PackedBoolArrayAlgorithm 
 
 	#[inline]
 	fn encode_region(values: &[bool; N], destination: &mut [u8]) -> BinResult<()> {
-		crate::api::check_region_len(destination.len(), N.div_ceil(8))?;
+		check_region_len(destination.len(), N.div_ceil(8))?;
 		for (dst, byte) in destination
 			.iter_mut()
 			.zip(packed_bits(values, |&value| value))
@@ -628,7 +631,7 @@ impl<const N: usize> BinaryArrayAlgorithm<bool, N> for PackedBoolArrayAlgorithm 
 
 	#[inline]
 	fn decode_region(bytes: &[u8]) -> BinResult<[bool; N]> {
-		crate::api::check_region_len(bytes.len(), N.div_ceil(8))?;
+		check_region_len(bytes.len(), N.div_ceil(8))?;
 		decode_packed_bools(bytes)
 	}
 }

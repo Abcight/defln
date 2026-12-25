@@ -15,6 +15,10 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::__private::{
+	ColumnCursor, ColumnarSequence, ParColumnCursor, SequenceColumnExt,
+	check_region_len,
+};
 use crate::algorithms::{
 	ByteSequenceAlgorithm, ColumnarOptionAlgorithm, ColumnarResultAlgorithm,
 	ColumnarSequenceAlgorithm, ColumnarVecAlgorithm, FixedSequenceAlgorithm,
@@ -22,10 +26,9 @@ use crate::algorithms::{
 	StandardArrayAlgorithm, StringCollectionAlgorithm, validate_utf8,
 };
 use crate::api::{
-	BinSerialize, BinaryArrayAlgorithm, BinarySequenceAlgorithm, ColumnCursor,
-	ColumnarSequence, FixedWidth, ParColumnCursor, SequenceColumnExt,
-	check_region_len, decode_fixed_or_var, deserialize_column_scanning, fixed_width,
-	read_seq_count, skip_collection, skip_value_checked,
+	BinSerialize, BinaryArrayAlgorithm, BinarySequenceAlgorithm, FixedWidth,
+	decode_fixed_or_var, deserialize_column_scanning, fixed_width, read_seq_count,
+	skip_collection, skip_value_checked,
 };
 use crate::direct::{DirectEncode, Finish, append_reserved_vec};
 use crate::error::{BinError, BinResult};
