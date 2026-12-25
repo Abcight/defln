@@ -87,14 +87,18 @@ where
 	A: SequenceColumnExt<T>,
 	C: ColumnCursor<Item = T::DeserTarget>,
 {
-	if const { !A::HAS_PARALLEL_COLUMN_DECODE }
-		|| !crate::api::can_parallelize_bytes(reader.remaining())
+	#[cfg(feature = "parallel")]
+	if const { A::HAS_PARALLEL_COLUMN_DECODE }
+		&& reader.remaining() >= crate::api::PARALLEL_MIN_WIRE_BYTES
+		&& rayon::current_num_threads() > 1
 	{
-		return A::open_par_cursor(reader, count)?
-			.into_cursor()?
-			.take_items(count, reader);
+		return open_par(reader, count)?.take_items(count, reader);
 	}
-	open_par(reader, count)?.take_items(count, reader)
+	#[cfg(not(feature = "parallel"))]
+	let _ = open_par;
+	A::open_par_cursor(reader, count)?
+		.into_cursor()?
+		.take_items(count, reader)
 }
 
 #[inline]

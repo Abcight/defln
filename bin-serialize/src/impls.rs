@@ -603,21 +603,17 @@ impl<T: BinSerialize, E: BinSerialize> BinSerialize for Result<T, E> {
 	}
 }
 
-// Preserve the variable-field ordering of nonempty wrappers.
-const fn zero_width_of<T: BinSerialize>() -> WireWidth {
-	match T::WIRE_WIDTH {
-		WireWidth::Zero => WireWidth::Zero,
-		_ => WireWidth::Variable,
-	}
-}
-
 macro_rules! impl_smart_pointer {
 	($ptr:ident, $overhead:expr) => {
 		impl<T: BinSerialize> BinSerialize for $ptr<T> {
 			type DeserTarget = $ptr<T::DeserTarget>;
 			type ArrayAlgorithm<const N: usize> = StandardArrayAlgorithm;
 			type SequenceAlgorithm = ScanningSequenceAlgorithm;
-			const WIRE_WIDTH: WireWidth = zero_width_of::<T>();
+			// Preserve the variable-field ordering of nonempty wrappers.
+			const WIRE_WIDTH: WireWidth = match T::WIRE_WIDTH {
+				WireWidth::Zero => WireWidth::Zero,
+				_ => WireWidth::Variable,
+			};
 
 			#[inline]
 			fn serialize(&self, buffer: &mut Vec<u8>) {
