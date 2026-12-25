@@ -1739,3 +1739,252 @@ fn par_column_cursor_split_at_and_deferred_utf8_across_all_cursors() {
 		Ok(skipped_rows)
 	);
 }
+
+#[test]
+fn duration_and_networking_wire_bytes_and_rejections() {
+	let dur = Duration::new(0x0102_0304_0506_0708, 0x1122_3344);
+	let dur_expected = [
+		0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01, 0x44, 0x33, 0x22, 0x11,
+	];
+	assert_eq!(to_bytes(&dur), dur_expected);
+	assert_eq!(
+		from_bytes::<Duration>(&dur_expected[..5]),
+		Err(BinError::UnexpectedEof {
+			needed: 12,
+			remaining: 5,
+		})
+	);
+	assert_eq!(
+		Duration::decode_region(&dur_expected[..5]),
+		Err(BinError::InvalidRegionLength {
+			expected: 12,
+			actual: 5,
+		})
+	);
+	assert_eq!(
+		dur.encode_region(&mut [0u8; 5]),
+		Err(BinError::InvalidRegionLength {
+			expected: 12,
+			actual: 5,
+		})
+	);
+
+	let v4 = Ipv4Addr::new(10, 20, 30, 40);
+	let s4 = SocketAddrV4::new(v4, 0x1f90);
+	let s4_expected = [10, 20, 30, 40, 0x90, 0x1f];
+	assert_eq!(to_bytes(&s4), s4_expected);
+	assert_eq!(to_bytes(&IpAddr::V4(v4)), [0, 10, 20, 30, 40]);
+	assert_eq!(
+		to_bytes(&SocketAddr::V4(s4)),
+		[0, 10, 20, 30, 40, 0x90, 0x1f]
+	);
+	assert_eq!(
+		from_bytes::<SocketAddrV4>(&s4_expected[..4]),
+		Err(BinError::UnexpectedEof {
+			needed: 6,
+			remaining: 4,
+		})
+	);
+	assert_eq!(
+		SocketAddrV4::decode_region(&s4_expected[..4]),
+		Err(BinError::InvalidRegionLength {
+			expected: 6,
+			actual: 4,
+		})
+	);
+
+	let v6_octets = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+	let v6 = Ipv6Addr::from(v6_octets);
+	let s6 = SocketAddrV6::new(v6, 0x01bb, 0x0102_0304, 0x0506_0708);
+	let mut s6_expected = Vec::new();
+	s6_expected.extend_from_slice(&v6_octets);
+	s6_expected.extend_from_slice(&[
+		0xbb, 0x01, 0x04, 0x03, 0x02, 0x01, 0x08, 0x07, 0x06, 0x05,
+	]);
+	assert_eq!(to_bytes(&s6), s6_expected);
+	assert_eq!(
+		from_bytes::<SocketAddrV6>(&s6_expected[..20]),
+		Err(BinError::UnexpectedEof {
+			needed: 26,
+			remaining: 20,
+		})
+	);
+	assert_eq!(
+		SocketAddrV6::decode_region(&s6_expected[..20]),
+		Err(BinError::InvalidRegionLength {
+			expected: 26,
+			actual: 20,
+		})
+	);
+
+	// Zero depth & zero memory budgets still allow fixed leaf types.
+	let zero_limits = bin_serialize::DecodeOptions::DEFAULT
+		.with_max_recursion_depth(0)
+		.with_max_memory_bytes(0);
+	assert_eq!(
+		Duration::from_bytes_with(&dur_expected, zero_limits),
+		Ok(dur)
+	);
+	assert_eq!(
+		SocketAddrV4::from_bytes_with(&s4_expected, zero_limits),
+		Ok(s4)
+	);
+	assert_eq!(
+		SocketAddrV6::from_bytes_with(&s6_expected, zero_limits),
+		Ok(s6)
+	);
+}
+
+#[test]
+fn std_collection_and_array_wire_bytes_and_skip() {
+	let expected_seq = [2u8, 0x01, 0x02, 0x03, 0x04];
+	let vd = VecDeque::from([0x0201u16, 0x0403]);
+	let ll = LinkedList::from([0x0201u16, 0x0403]);
+	let bs = BTreeSet::from([0x0201u16, 0x0403]);
+	assert_eq!(to_bytes(&vd), expected_seq);
+	assert_eq!(to_bytes(&ll), expected_seq);
+	assert_eq!(to_bytes(&bs), expected_seq);
+	assert_eq!(vd.serialized_len(), expected_seq.len());
+	assert_eq!(ll.serialized_len(), expected_seq.len());
+	assert_eq!(bs.serialized_len(), expected_seq.len());
+
+	let bm_fixed = BTreeMap::from([(0x0201u16, 0x0au8), (0x0403u16, 0x0bu8)]);
+	let expected_map = [2u8, 0x01, 0x02, 0x0a, 0x03, 0x04, 0x0b];
+	assert_eq!(to_bytes(&bm_fixed), expected_map);
+	assert_eq!(bm_fixed.serialized_len(), expected_map.len());
+	assert_eq!(
+		BTreeMap::<u16, u8>::wire_len(&expected_map),
+		Ok(expected_map.len())
+	);
+
+	let bm_var =
+		BTreeMap::from([(String::from("a"), 7u16), (String::from("bc"), 9u16)]);
+	let expected_var_map = [2u8, 1, b'a', 7, 0, 2, b'b', b'c', 9, 0];
+	assert_eq!(to_bytes(&bm_var), expected_var_map);
+	assert_eq!(bm_var.serialized_len(), expected_var_map.len());
+	assert_eq!(
+		BTreeMap::<String, u16>::wire_len(&expected_var_map),
+		Ok(expected_var_map.len())
+	);
+
+	// Array skip/wire_len across fixed, zero-width, variable, and packed-bool arrays.
+	assert_eq!(<[u16; 3]>::wire_len(&[0u8; 6]), Ok(6));
+	assert_eq!(
+		<[u16; 3]>::wire_len(&[0u8; 5]),
+		Err(BinError::UnexpectedEof {
+			needed: 6,
+			remaining: 5,
+		})
+	);
+	assert_eq!(<[(); 4]>::wire_len(&[]), Ok(0));
+	assert_eq!(<[Option<u8>; 2]>::wire_len(&[0, 1, 99]), Ok(3));
+	assert_eq!(
+		<[Option<u8>; 2]>::wire_len(&[0, 1]),
+		Err(BinError::UnexpectedEof {
+			needed: 1,
+			remaining: 0,
+		})
+	);
+	assert_eq!(<[bool; 0]>::wire_len(&[]), Ok(0));
+	assert_eq!(<[bool; 1]>::wire_len(&[1]), Ok(1));
+	assert_eq!(<[bool; 8]>::wire_len(&[0xff]), Ok(1));
+	assert_eq!(<[bool; 9]>::wire_len(&[0xff, 1]), Ok(2));
+	assert_eq!(
+		<[bool; 9]>::wire_len(&[0xff]),
+		Err(BinError::UnexpectedEof {
+			needed: 2,
+			remaining: 1,
+		})
+	);
+}
+
+#[test]
+fn bit_packed_direct_writer_exact_wire_bytes() {
+	fn pack_expected(bits: &[bool]) -> Vec<u8> {
+		let mut out = vec![0u8; bits.len().div_ceil(8)];
+		for (i, &b) in bits.iter().enumerate() {
+			if b {
+				out[i / 8] |= 1 << (i % 8);
+			}
+		}
+		out
+	}
+
+	for count in [0usize, 1, 7, 8, 9, 63, 64, 65, 72, 73, 128, 131] {
+		let bits: Vec<bool> = (0..count).map(|i| (i * 5 + 1) % 3 == 0).collect();
+		let expected_bitmap = pack_expected(&bits);
+
+		let bool_bytes = to_bytes(&bits);
+		let prefix_len = if count <= 63 { 1 } else { 2 };
+		assert_eq!(&bool_bytes[prefix_len..], expected_bitmap.as_slice());
+
+		// Vec<Option<u8>> exercises OptionDirect -> BitWriter::write_bits_with.
+		let opts: Vec<Option<u8>> = bits
+			.iter()
+			.enumerate()
+			.map(|(i, &present)| present.then_some(i as u8))
+			.collect();
+		let opt_bytes = to_bytes(&opts);
+		let bm_end = prefix_len + expected_bitmap.len();
+		assert_eq!(&opt_bytes[prefix_len..bm_end], expected_bitmap.as_slice());
+		let expected_payload: Vec<u8> = opts.iter().filter_map(|&o| o).collect();
+		assert_eq!(&opt_bytes[bm_end..], expected_payload.as_slice());
+		assert_eq!(from_bytes::<Vec<Option<u8>>>(&opt_bytes), Ok(opts));
+	}
+
+	// Unaligned inner runs in Vec<Vec<bool>> exercise BitWriter when self.bits != 0.
+	let nested: Vec<Vec<bool>> = vec![
+		vec![true, false, true],               // 3 bits (offset -> 3)
+		(0..72).map(|i| i % 2 == 0).collect(), // 72 bits starting unaligned
+		vec![],                                // 0 bits
+		(0..15).map(|i| i % 3 == 1).collect(), // 15 bits
+	];
+	let flat: Vec<bool> = nested.iter().flatten().copied().collect();
+	let expected_bitmap = pack_expected(&flat);
+	let nested_bytes = to_bytes(&nested);
+	// Header: outer count (4) + 4 lengths: 3 (1B), 72 (2B: 0x40, 0x48), 0 (1B), 15 (1B) = 6 bytes.
+	assert_eq!(&nested_bytes[..6], &[4, 3, 0x40, 0x48, 0, 15]);
+	assert_eq!(&nested_bytes[6..], expected_bitmap.as_slice());
+	assert_eq!(from_bytes::<Vec<Vec<bool>>>(&nested_bytes), Ok(nested));
+}
+
+#[test]
+fn unit_enum_range_projection_all_boundaries() {
+	#[derive(Debug, Clone, Copy, PartialEq, Eq, BinSerialize)]
+	enum SparseLargeUnit {
+		Zero = 0,
+		Mid = 70,
+		Big = 20_000,
+	}
+
+	let rows = vec![
+		vec![SparseLargeUnit::Zero, SparseLargeUnit::Mid],
+		vec![],
+		vec![
+			SparseLargeUnit::Big,
+			SparseLargeUnit::Zero,
+			SparseLargeUnit::Mid,
+		],
+		vec![SparseLargeUnit::Big],
+	];
+	let bytes = assert_roundtrip_with_len(&rows);
+	// Pin exact wire bytes: outer=4, lens=[2,0,3,1], tags=[0, 70(2B), 20000(4B), 0, 70(2B), 20000(4B)].
+	assert_eq!(
+		bytes,
+		[
+			4, 2, 0, 3, 1, // outer + inner lengths
+			0, // Zero
+			0x40, 70, // Mid (2-byte QUIC varint)
+			0x80, 0x00, 0x4e, 0x20, // Big = 20_000 (4-byte QUIC varint)
+			0,    // Zero
+			0x40, 70, // Mid
+			0x80, 0x00, 0x4e, 0x20, // Big
+		]
+	);
+	for (i, expected) in rows.iter().enumerate() {
+		assert_eq!(
+			deserialize_vec_element::<Vec<SparseLargeUnit>>(&bytes, i).as_ref(),
+			Ok(expected)
+		);
+	}
+}

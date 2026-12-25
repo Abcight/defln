@@ -469,4 +469,95 @@ mod tests {
 		assert!(encoded0.is_empty());
 		assert_eq!(from_bytes::<[bool; 0]>(&encoded0), Ok(arr0));
 	}
+
+	#[test]
+	fn quic_varint_boundaries_and_rejections() {
+		// Exact canonical wire bytes for 4-byte max, 8-byte min, and 9-byte boundary.
+		let cases: &[(u64, &[u8])] = &[
+			(0x3fff_ffff, &[0xbf, 0xff, 0xff, 0xff]),
+			(
+				0x4000_0000,
+				&[0xc0, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x00],
+			),
+			(
+				MAX_8BYTE_VARINT,
+				&[0xfe, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff],
+			),
+			(
+				MIN_9BYTE_VARINT,
+				&[0xff, 0x3f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+			),
+			(u64::MAX, &[0xff; 9]),
+		];
+		for &(val, expected) in cases {
+			let mut buf = Vec::new();
+			write_varint_u64(&mut buf, val);
+			assert_eq!(buf, expected);
+			assert_eq!(serialized_varint_u64_len(val), expected.len());
+			let mut reader = BinReader::new(&buf);
+			assert_eq!(read_varint_u64(&mut reader), Ok(val));
+			assert!(reader.is_empty());
+		}
+
+		// Non-canonical encodings across 2-, 4-, 8-, and 9-byte forms.
+		let non_canonical: &[(&[u8], u64)] = &[
+			(&[0x40, 0x3f], 0x3f),
+			(&[0x80, 0x00, 0x3f, 0xff], 0x3fff),
+			(&[0xc0, 0, 0, 0, 0x3f, 0xff, 0xff, 0xff], 0x3fff_ffff),
+			(
+				&[0xff, 0x3e, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff],
+				MAX_8BYTE_VARINT,
+			),
+		];
+		for &(raw, val) in non_canonical {
+			let mut reader = BinReader::new(raw);
+			assert_eq!(
+				read_len(&mut reader),
+				Err(BinError::NonCanonicalLength(val))
+			);
+			let mut table = raw;
+			assert_eq!(
+				read_table_len(&mut table),
+				Err(BinError::NonCanonicalLength(val))
+			);
+			assert_eq!(table.len(), raw.len());
+		}
+
+		// Truncated varints report exact remaining/needed counts.
+		let truncated: &[(&[u8], usize, usize)] = &[
+			(&[], 1, 0),
+			(&[0x40], 1, 0),
+			(&[0x80, 0x00, 0x40], 3, 2),
+			(&[0xc0, 0, 0, 0, 0, 0, 0], 7, 6),
+			(&[0xff, 0, 0, 0, 0, 0, 0, 0], 8, 7),
+		];
+		for &(raw, needed, remaining) in truncated {
+			let mut reader = BinReader::new(raw);
+			assert_eq!(
+				read_len(&mut reader),
+				Err(BinError::UnexpectedEof { needed, remaining })
+			);
+			let mut table = raw;
+			assert_eq!(
+				read_table_len(&mut table),
+				Err(BinError::UnexpectedEof { needed, remaining })
+			);
+		}
+
+		// read_varint_u32 accepts u32::MAX and rejects u32::MAX + 1 without advancing.
+		let mut max_u32_buf = Vec::new();
+		write_varint_u64(&mut max_u32_buf, u64::from(u32::MAX));
+		let mut r = BinReader::new(&max_u32_buf);
+		assert_eq!(read_varint_u32(&mut r), Ok(u32::MAX));
+		assert!(r.is_empty());
+
+		let mut over_u32_buf = Vec::new();
+		write_varint_u64(&mut over_u32_buf, u64::from(u32::MAX) + 1);
+		let mut r = BinReader::new(&over_u32_buf);
+		assert_eq!(
+			read_varint_u32(&mut r),
+			Err(BinError::LengthOverflow(u64::from(u32::MAX) + 1))
+		);
+		assert_eq!(r.remaining(), over_u32_buf.len());
+	}
 }
