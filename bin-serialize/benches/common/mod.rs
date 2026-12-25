@@ -60,6 +60,8 @@ impl SplitMix64 {
 // rkyv helpers
 // ---------------------------------------------------------------------------
 
+type RkyvDeserializer = rkyv::api::high::HighDeserializer<rkyv::rancor::Error>;
+
 pub fn rkyv_to_bytes<T>(value: &T) -> rkyv::util::AlignedVec
 where
 	T: for<'a> rkyv::Serialize<
@@ -132,7 +134,7 @@ where
 	T: rkyv::Archive,
 	T::Archived: for<'a> rkyv::bytecheck::CheckBytes<
 			rkyv::api::high::HighValidator<'a, rkyv::rancor::Error>,
-		> + rkyv::Deserialize<T, rkyv::api::high::HighDeserializer<rkyv::rancor::Error>>,
+		> + rkyv::Deserialize<T, RkyvDeserializer>,
 {
 	rkyv::from_bytes::<T, rkyv::rancor::Error>(bytes).expect("rkyv decode")
 }
@@ -188,7 +190,7 @@ where
 		>,
 	T::Archived: for<'a> rkyv::bytecheck::CheckBytes<
 			rkyv::api::high::HighValidator<'a, rkyv::rancor::Error>,
-		> + rkyv::Deserialize<T, rkyv::api::high::HighDeserializer<rkyv::rancor::Error>>,
+		> + rkyv::Deserialize<T, RkyvDeserializer>,
 {
 	let bs = to_bytes(value);
 	assert_eq!(&from_bytes::<T>(&bs).expect("bin-serialize decode"), value);
@@ -243,7 +245,7 @@ where
 		>,
 	T::Archived: for<'a> rkyv::bytecheck::CheckBytes<
 			rkyv::api::high::HighValidator<'a, rkyv::rancor::Error>,
-		> + rkyv::Deserialize<T, rkyv::api::high::HighDeserializer<rkyv::rancor::Error>>,
+		> + rkyv::Deserialize<T, RkyvDeserializer>,
 {
 	let bs = to_bytes(value);
 	assert_eq!(&from_bytes::<T>(&bs).expect("bin-serialize decode"), value);

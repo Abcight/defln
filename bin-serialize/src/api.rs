@@ -150,7 +150,8 @@ pub(crate) const fn fixed_width<T: FixedWidth + ?Sized>() -> usize {
 	match T::WIRE_WIDTH.as_fixed() {
 		Some(width) => width,
 		None => panic!(
-			"FixedWidth types must set BinSerialize::WIRE_WIDTH to WireWidth::fixed(...)"
+			"FixedWidth types must set BinSerialize::WIRE_WIDTH \
+			 to WireWidth::fixed(...)"
 		),
 	}
 }

@@ -585,7 +585,8 @@ fn std_collections_and_custom_hashers_wire_bytes() {
 
 #[test]
 fn strings_utf8_boundaries_and_columnar_string_collections() {
-	// Scalar String UTF-8 lengths (including simd-utf8 32-byte threshold) & invalid sequences.
+	// Scalar String UTF-8 lengths (including simd-utf8 32-byte threshold) & invalid
+	// sequences.
 	for len in [0usize, 1, 3, 4, 8, 15, 16, 17, 31, 32, 33, 40] {
 		let s: String = (0..len).map(|i| (b'a' + (i % 26) as u8) as char).collect();
 		assert_roundtrip(&s);
@@ -619,7 +620,8 @@ fn strings_utf8_boundaries_and_columnar_string_collections() {
 		}
 	}
 
-	// Columnar Vec<String> & [String; N] wire bytes, multibyte lengths, and codepoint splits.
+	// Columnar Vec<String> & [String; N] wire bytes, multibyte lengths, and
+	// codepoint splits.
 	let pair = [String::from("a"), String::from("bc")];
 	assert_eq!(assert_roundtrip(&pair), [1, 2, b'a', b'b', b'c']);
 
@@ -863,7 +865,8 @@ fn bit_packed_wire_format_and_padding_rejection() {
 		})
 	);
 
-	// Exact wire bytes across tile/word boundaries for Vec<bool>, Vec<Option<u8>>, Vec<Vec<bool>>.
+	// Exact wire bytes across tile/word boundaries for Vec<bool>, Vec<Option<u8>>,
+	// Vec<Vec<bool>>.
 	for count in [0usize, 1, 7, 8, 9, 63, 64, 65, 72, 73, 128, 131] {
 		let bits: Vec<bool> = (0..count).map(|i| (i * 5 + 1) % 3 == 0).collect();
 		let expected_bm = pack_expected(&bits);
@@ -937,7 +940,8 @@ fn bit_packed_wire_format_and_padding_rejection() {
 
 #[test]
 fn columnar_nested_layouts_and_projections() {
-	// Nested Vec<Vec<Option<u16>>> shares one bitmap across empty and multibyte lengths.
+	// Nested Vec<Vec<Option<u16>>> shares one bitmap across empty and multibyte
+	// lengths.
 	let mut middle = vec![None; 64];
 	middle[0] = Some(3u16);
 	middle[63] = Some(4);
@@ -953,7 +957,8 @@ fn columnar_nested_layouts_and_projections() {
 	];
 	assert_eq!(assert_projections(nested_opts), expected_wire);
 
-	// Nested Vec<Vec<Result<Option<bool>, u8>>> projection tracks each payload bitmap.
+	// Nested Vec<Vec<Result<Option<bool>, u8>>> projection tracks each payload
+	// bitmap.
 	type ResRow = Vec<Result<Option<bool>, u8>>;
 	let mut idx = 0u8;
 	let res_rows: Vec<ResRow> = [0, 3, 64, 1, 0, 65, 7]
@@ -973,7 +978,8 @@ fn columnar_nested_layouts_and_projections() {
 		.collect();
 	assert_projections(res_rows);
 
-	// Nested Vec<Vec<String>> projection with large inner row and mid-codepoint rejection.
+	// Nested Vec<Vec<String>> projection with large inner row and mid-codepoint
+	// rejection.
 	let nested_strings: Vec<Vec<String>> = vec![
 		(0..400)
 			.map(|i| format!("{}", (b'a' + (i % 26) as u8) as char))
@@ -997,7 +1003,8 @@ fn columnar_nested_layouts_and_projections() {
 		assert_eq!(to_bytes(&rows), expected);
 	}
 
-	// Scanning projection stops after the requested element; nested scanning consumes suffix.
+	// Scanning projection stops after the requested element; nested scanning
+	// consumes suffix.
 	let mut scan_bytes = vec![Box::new(42u32), Box::new(77), Box::new(99)].to_bytes();
 	scan_bytes.truncate(1 + 2 * 4);
 	assert_eq!(
@@ -1017,21 +1024,24 @@ fn columnar_nested_layouts_and_projections() {
 	assert_projections(tuple_scan);
 
 	// Explicit ScanningSequenceAlgorithm projection on Option<u32>.
+	type ScanOpt = ScanningSequenceAlgorithm;
 	let opt_vec = vec![None, Some(42u32), Some(99)];
 	let mut explicit_scan = Vec::new();
-	<ScanningSequenceAlgorithm as BinarySequenceAlgorithm<Option<u32>>>::serialize(
+	<ScanOpt as BinarySequenceAlgorithm<Option<u32>>>::serialize(
 		&opt_vec,
 		&mut explicit_scan,
 	);
 	assert_eq!(
-		<ScanningSequenceAlgorithm as BinarySequenceAlgorithm<Option<u32>>>::deserialize_element(
-			&explicit_scan, 2
+		<ScanOpt as BinarySequenceAlgorithm<Option<u32>>>::deserialize_element(
+			&explicit_scan,
+			2,
 		),
 		Ok(Some(99))
 	);
 	assert_projections(opt_vec);
 
-	// Columnar structs, tuples, and enums across tile boundaries (0, 1, 63, 64, 65, 129).
+	// Columnar structs, tuples, and enums across tile boundaries (0, 1, 63, 64, 65,
+	// 129).
 	#[derive(Debug, Clone, PartialEq, Eq, BinSerialize)]
 	enum UnitOne {
 		Only,
@@ -1138,7 +1148,8 @@ fn columnar_nested_layouts_and_projections() {
 
 #[test]
 fn reader_helpers_and_error_propagation_across_containers() {
-	// BinReader::read / read_par / skip / rest / remaining / is_empty & from_bytes_prefix.
+	// BinReader::read / read_par / skip / rest / remaining / is_empty &
+	// from_bytes_prefix.
 	let mut stream = Vec::new();
 	12345u64.serialize(&mut stream);
 	String::from("middle").serialize(&mut stream);
@@ -1173,7 +1184,8 @@ fn reader_helpers_and_error_propagation_across_containers() {
 		})
 	);
 
-	// Zero-width type whose deserialize always fails propagates through every container.
+	// Zero-width type whose deserialize always fails propagates through every
+	// container.
 	#[derive(Clone, Debug, PartialEq, Eq)]
 	struct RejectDecode;
 	impl FixedWidth for RejectDecode {}

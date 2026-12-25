@@ -243,7 +243,8 @@ impl Finish for BitWriter<'_> {
 	}
 }
 
-/// Compile-time classification of how a column participates in direct scatter encoding.
+/// Compile-time classification of how a column participates in direct scatter
+/// encoding.
 #[doc(hidden)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DirectLayout {
@@ -267,7 +268,8 @@ impl DirectLayout {
 	}
 }
 
-/// Marker trait for typed direct-column writers that verify exact fill in debug builds.
+/// Marker trait for typed direct-column writers that verify exact fill in debug
+/// builds.
 #[doc(hidden)]
 pub trait Finish: Default {
 	fn finish(self);
@@ -390,7 +392,8 @@ impl<T> DirectEncode<T> for Fallback {
 	}
 }
 
-/// Measurement state for varint-length-prefixed columns (`String`, `Vec<T>`, large-tag enums).
+/// Measurement state for varint-length-prefixed columns (`String`, `Vec<T>`,
+/// large-tag enums).
 #[doc(hidden)]
 #[derive(Default)]
 pub struct Lengths {

@@ -157,7 +157,7 @@ pub(crate) fn length_overflow(value: u64) -> BinError {
 /// - `64..=16_383`: 2 bytes (`0b01`)
 /// - `16_384..=1_073_741_823`: 4 bytes (`0b10`)
 /// - `1_073_741_824..=0x3eff_ffff_ffff_ffff`: 8 bytes (`0b11`)
-/// - `0x3f00_0000_0000_0000..=u64::MAX`: 9 bytes (`0xff` followed by big-endian `u64`)
+/// - `0x3f00_0000_0000_0000..=u64::MAX`: 9 bytes (`0xff` + big-endian `u64`)
 #[inline]
 pub fn write_len(buffer: &mut Vec<u8>, len: usize) {
 	write_varint_u64(buffer, len as u64);
@@ -401,7 +401,7 @@ mod tests {
 			);
 		}
 
-		// read_varint_u32 accepts u32::MAX and rejects u32::MAX + 1 without advancing.
+		// read_varint_u32 accepts u32::MAX and rejects u32::MAX + 1 cleanly.
 		let mut buf = Vec::new();
 		write_varint_u64(&mut buf, u64::from(u32::MAX));
 		let mut reader = BinReader::new(&buf);

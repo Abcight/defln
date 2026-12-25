@@ -160,8 +160,9 @@ fn main() {
 		"strings-encode" => profile_encode(&repeated_strings(), 10_000),
 		"strings-decode" => profile_decode(&repeated_strings(), 10_000),
 		_ => panic!(
-			"expected encode, decode, partial, bool-encode, bool-decode, small-encode, \
-			small-decode, sparse-encode, sparse-decode, strings-encode, or strings-decode"
+			"expected encode, decode, partial, bool-encode, bool-decode, \
+			 small-encode, small-decode, sparse-encode, sparse-decode, \
+			 strings-encode, or strings-decode"
 		),
 	}
 }

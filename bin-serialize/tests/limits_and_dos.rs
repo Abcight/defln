@@ -226,7 +226,8 @@ fn memory_budget_enforcement_and_preservation_on_error() {
 		assert_eq!(decode(&num_bytes, mem_budget(32)), Ok(nums.clone()));
 	}
 
-	// Containers, nested vectors, enums, and node/table collections enforce memory limits.
+	// Containers, nested vectors, enums, and node/table collections enforce memory
+	// limits.
 	fn assert_enforced<T>(value: T, too_small: usize)
 	where
 		T: BinSerialize<DeserTarget = T> + PartialEq + std::fmt::Debug,
@@ -299,7 +300,8 @@ fn memory_budget_enforcement_and_preservation_on_error() {
 	reader.charge_memory(5).unwrap();
 	assert_eq!(reader.charge_memory(1), Err(BinError::MemoryLimitExceeded));
 
-	// Fixed regions, nested fixed cursors, projections, accessors, and reflection honor options.
+	// Fixed regions, nested fixed cursors, projections, accessors, and reflection
+	// honor options.
 	#[derive(Debug, Clone, PartialEq, BinSerialize)]
 	#[bin_serialize(fixed)]
 	struct Pair {
@@ -478,7 +480,8 @@ fn recursion_depth_limits_structural_skips_and_restoration() {
 		Err(BinError::MaxDepthExceeded)
 	);
 
-	// Exact depth boundary for Box tree + empty vs non-empty Vec<Vec<u8>> + O(1) zero-width array skip.
+	// Exact depth boundary for Box tree + empty vs non-empty Vec<Vec<u8>> + O(1)
+	// zero-width array skip.
 	let tree = Tree::Branch(
 		Box::new(Tree::Branch(
 			Box::new(Tree::Leaf(1)),
@@ -570,7 +573,8 @@ fn recursion_depth_limits_structural_skips_and_restoration() {
 
 #[test]
 fn zero_width_limits_undeclared_zero_width_and_non_capping() {
-	// Default MAX_ZERO_WIDTH_ELEMENTS boundary across decode, wire_len, prefix, and projection.
+	// Default MAX_ZERO_WIDTH_ELEMENTS boundary across decode, wire_len, prefix, and
+	// projection.
 	let over_bytes = vec![(); MAX_ZERO_WIDTH_ELEMENTS + 1].to_bytes();
 	let exact_bytes = vec![(); MAX_ZERO_WIDTH_ELEMENTS].to_bytes();
 	assert_eq!(
@@ -609,7 +613,8 @@ fn zero_width_limits_undeclared_zero_width_and_non_capping() {
 		Err(BinError::ZeroWidthLimitExceeded)
 	);
 
-	// Configurable limit bounds flat, nested, fixed-array, container, and parallel zero-width decodes.
+	// Configurable limit bounds flat, nested, fixed-array, container, and parallel
+	// zero-width decodes.
 	let lim10 = DecodeOptions::DEFAULT.with_max_zero_width_elements(10);
 	let lim9 = DecodeOptions::DEFAULT.with_max_zero_width_elements(9);
 	assert_eq!(Vec::<()>::from_bytes_with(&[10], lim10), Ok(vec![(); 10]));
@@ -643,7 +648,8 @@ fn zero_width_limits_undeclared_zero_width_and_non_capping() {
 		assert_eq!(err, BinError::ZeroWidthLimitExceeded);
 	}
 
-	// Parallel pre-scan enforces zero-width limits without double-charging valid inputs.
+	// Parallel pre-scan enforces zero-width limits without double-charging valid
+	// inputs.
 	#[derive(Debug, Clone, PartialEq, BinSerialize)]
 	#[bin_serialize(par)]
 	struct ParZeroFields {
@@ -668,7 +674,8 @@ fn zero_width_limits_undeclared_zero_width_and_non_capping() {
 		Err(BinError::ZeroWidthLimitExceeded)
 	);
 
-	// Wrapped zero-width types propagate WireWidth::Zero; >u32::MAX limit stays finite.
+	// Wrapped zero-width types propagate WireWidth::Zero; >u32::MAX limit stays
+	// finite.
 	assert_eq!(
 		<(Rc<()>, Arc<UnitVar>, std::ops::Range<()>)>::WIRE_WIDTH,
 		WireWidth::Zero
@@ -702,8 +709,8 @@ fn zero_width_limits_undeclared_zero_width_and_non_capping() {
 		);
 	}
 
-	// Non-zero-width types (bit-packed bools, structs with zero-width siblings, 1-byte var types)
-	// are NOT falsely capped by max_zero_width_elements.
+	// Non-zero-width types (bit-packed bools, structs with zero-width siblings,
+	// 1-byte var types) are NOT falsely capped by max_zero_width_elements.
 	#[derive(Debug, Clone, PartialEq, Eq, BinSerialize)]
 	struct FlagWithZeroSiblings {
 		b: bool,

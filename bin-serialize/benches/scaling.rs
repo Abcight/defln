@@ -85,8 +85,8 @@ mod single_small_packet {
 		});
 	}
 
-	/// `FixedWidth::encode_region` writes fixed-width types directly into a stack slice
-	/// with zero heap allocations.
+	/// `FixedWidth::encode_region` writes fixed-width types directly into a stack
+	/// slice with zero heap allocations.
 	#[divan::bench]
 	fn encode_bin_serialize_stack_region(bencher: Bencher) {
 		let msg = fixed_messages(1).pop().expect("fixed message");

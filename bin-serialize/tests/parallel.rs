@@ -200,7 +200,8 @@ fn par_column_cursors_chunk_splitting_and_utf8_propagation() {
 		nested: InnerFixed,
 	}
 
-	// >128 KiB payload with partial final chunk and unaligned nested bitmaps/length tables.
+	// >128 KiB payload with partial final chunk and unaligned nested bitmaps/length
+	// tables.
 	let rows: Vec<ParFullCursorRow> = (0..1_537usize)
 		.map(|i| {
 			let text = match i % 4 {
@@ -269,7 +270,8 @@ fn par_column_cursors_chunk_splitting_and_utf8_propagation() {
 		);
 	}
 
-	// Corrupt UTF-8 in a later chunk propagates InvalidUtf8 in both seq and par decode.
+	// Corrupt UTF-8 in a later chunk propagates InvalidUtf8 in both seq and par
+	// decode.
 	let needle = b"payload-1202-";
 	let pos = encoded
 		.windows(needle.len())
@@ -309,7 +311,8 @@ fn par_column_cursors_chunk_splitting_and_utf8_propagation() {
 		Ok(skipped_rows)
 	);
 
-	// Wrapped string columns (Option, Result, Vec) decode in parallel and propagate UTF-8 errors.
+	// Wrapped string columns (Option, Result, Vec) decode in parallel and propagate
+	// UTF-8 errors.
 	let opt: Vec<Option<String>> = (0..2_048)
 		.map(|i| (i % 5 != 0).then(|| format!("opt-{i:04}-{}", "x".repeat(80))))
 		.collect();
@@ -493,7 +496,8 @@ fn spawn_deserialize_range_wait_try_take_options_errors_and_no_deadlock() {
 		})
 	);
 
-	// Spawning and waiting from inside 1-worker and saturated 2-worker Rayon pools must not deadlock.
+	// Spawning and waiting from inside 1-worker and saturated 2-worker Rayon pools
+	// must not deadlock.
 	let byte_arc: Arc<[u8]> = Arc::from(to_bytes(&42u8));
 	let (tx, rx) = mpsc::channel();
 	let b1 = Arc::clone(&byte_arc);

@@ -41,7 +41,8 @@ pub enum BinError {
 		/// Static explanation of why the value is invalid.
 		detail: &'static str,
 	},
-	/// Encountered invalid UTF-8 bytes or a string length splitting a UTF-8 codepoint.
+	/// Encountered invalid UTF-8 bytes or a string length splitting a UTF-8
+	/// codepoint.
 	InvalidUtf8,
 	/// Encountered an overlong (non-canonical) varint length or tag prefix.
 	NonCanonicalLength(u64),
@@ -76,12 +77,14 @@ impl fmt::Display for BinError {
 			Self::UnexpectedEof { needed, remaining } => {
 				write!(
 					formatter,
-					"unexpected end of binary data: needed {needed} bytes, had {remaining}"
+					"unexpected end of binary data: \
+					 needed {needed} bytes, had {remaining}"
 				)
 			}
 			Self::InvalidRegionLength { expected, actual } => write!(
 				formatter,
-				"invalid serialized region length: expected {expected} bytes, got {actual}"
+				"invalid serialized region length: \
+				 expected {expected} bytes, got {actual}"
 			),
 			Self::InvalidBool(value) => {
 				write!(formatter, "invalid bool byte {value}")

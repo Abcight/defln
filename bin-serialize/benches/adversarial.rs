@@ -404,7 +404,8 @@ fn encode_zero_width_options_4096(bencher: Bencher, present_per_byte: usize) {
 }
 
 // ---------------------------------------------------------------------------
-// 4a. Unmarked fixed structs & tuples (`WireWidth::Variable` vs `#[bin_serialize(fixed)]`)
+// 4a. Unmarked fixed structs & tuples (`WireWidth::Variable` vs
+//     `#[bin_serialize(fixed)]`)
 // ---------------------------------------------------------------------------
 
 #[divan::bench_group(name = "trap_missing_fixed_attr_and_tuples_4096")]

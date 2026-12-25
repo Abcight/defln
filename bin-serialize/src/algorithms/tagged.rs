@@ -1,4 +1,5 @@
-//! Tag- and bitmap-dispatched columnar algorithms (`Option`, `Result`, and unit enums).
+//! Tag- and bitmap-dispatched columnar algorithms (`Option`, `Result`, and unit
+//! enums).
 
 use std::marker::PhantomData;
 use std::ops::Range;
@@ -75,10 +76,13 @@ pub struct ColumnarOptionAlgorithm;
 
 impl sealed::Sealed for ColumnarOptionAlgorithm {}
 
+type SeqAlg<T> = <T as BinSerialize>::SequenceAlgorithm;
+type DirectOf<T> = <SeqAlg<T> as SequenceColumnExt<T>>::Direct;
+
 #[doc(hidden)]
 pub struct OptionDirect<T: BinSerialize> {
 	some_count: usize,
-	inner: <T::SequenceAlgorithm as SequenceColumnExt<T>>::Direct,
+	inner: DirectOf<T>,
 }
 
 impl<T: BinSerialize> Default for OptionDirect<T> {
@@ -92,17 +96,12 @@ impl<T: BinSerialize> Default for OptionDirect<T> {
 }
 
 impl<T: BinSerialize> DirectEncode<Option<T>> for OptionDirect<T> {
-	type Writer<'a> = OptionWriter<
-		'a,
-		<<T::SequenceAlgorithm as SequenceColumnExt<T>>::Direct as DirectEncode<T>>::Writer<'a>,
-	>;
-	const LAYOUT: DirectLayout =
-		if <T::SequenceAlgorithm as SequenceColumnExt<T>>::Direct::LAYOUT.supported()
-		{
-			DirectLayout::Measured
-		} else {
-			DirectLayout::Fallback
-		};
+	type Writer<'a> = OptionWriter<'a, <DirectOf<T> as DirectEncode<T>>::Writer<'a>>;
+	const LAYOUT: DirectLayout = if DirectOf::<T>::LAYOUT.supported() {
+		DirectLayout::Measured
+	} else {
+		DirectLayout::Fallback
+	};
 
 	#[inline(always)]
 	fn measure(&mut self, value: &Option<T>) {
@@ -631,8 +630,8 @@ impl<T: BinSerialize, E: BinSerialize> SequenceColumnExt<Result<T, E>>
 	type Direct = Fallback;
 	type ArraySequenceAlgorithm<const N: usize> = ScanningSequenceAlgorithm;
 	const HAS_PARALLEL_COLUMN_DECODE: bool =
-		<T::SequenceAlgorithm as SequenceColumnExt<T>>::HAS_PARALLEL_COLUMN_DECODE
-			|| <E::SequenceAlgorithm as SequenceColumnExt<E>>::HAS_PARALLEL_COLUMN_DECODE;
+		<SeqAlg<T> as SequenceColumnExt<T>>::HAS_PARALLEL_COLUMN_DECODE
+			|| <SeqAlg<E> as SequenceColumnExt<E>>::HAS_PARALLEL_COLUMN_DECODE;
 
 	#[inline]
 	fn open_cursor<'a>(

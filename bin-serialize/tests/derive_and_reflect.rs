@@ -1,5 +1,6 @@
 //! Derive macro tests (`BinSerialize`, `BinReflect`, `BinFormat`, `BinVersioned`):
-//! layouts, accessors, enums, versioning, reflection, hygiene, generic bounds, and visibility.
+//! layouts, accessors, enums, versioning, reflection, hygiene, generic bounds, and
+//! visibility.
 
 #![deny(warnings)]
 #![deny(unreachable_pub)]
@@ -132,7 +133,8 @@ fn struct_layouts_fixed_reordered_skipped_and_accessors() {
 		Ok(String::from("ok"))
 	);
 
-	// #[bin_serialize(fixed)] preserves declaration order, supports skip, unit, and all-skipped.
+	// #[bin_serialize(fixed)] preserves declaration order and supports skip, unit,
+	// and all-skipped structs.
 	#[derive(Debug, Clone, PartialEq, Eq, BinSerialize)]
 	#[bin_serialize(fixed, par)]
 	struct FixedWithSkip {
@@ -380,7 +382,8 @@ fn enums_unit_columns_versioning_and_forward_compatibility() {
 		Err(BinError::InvalidEnumTag { tag: 9, .. })
 	));
 
-	// Unit enums: 1-byte dense, forward compatibility, multi-byte sparse, and tag errors.
+	// Unit enums: 1-byte dense, forward compatibility, multi-byte sparse, and tag
+	// errors.
 	#[derive(Debug, Clone, Copy, PartialEq, Eq, BinSerialize)]
 	enum UnitOne {
 		Only,
@@ -445,7 +448,8 @@ fn enums_unit_columns_versioning_and_forward_compatibility() {
 		);
 	}
 
-	// Golden enum sequence fixtures, forward-compatible variant additions, and BinVersioned.
+	// Golden enum sequence fixtures, forward-compatible variant additions, and
+	// BinVersioned.
 	#[derive(Debug, Clone, PartialEq, Eq, BinSerialize)]
 	struct LevelV1 {
 		name: String,
@@ -1007,44 +1011,43 @@ pub struct PublicSkippedPubWrapper<T> {
 fn generic_bounds_visibility_non_send_recursive_and_custom_bounds() {
 	private_generic_wrappers::check_visibility_capping();
 
-	// Private generic field types & fixed leading-field accessor without trailing bound.
-	let pg = private_generic_wrappers::PublicGeneric::<
-		String,
-		NonDefaultNonSerialize,
-	>::new(11, String::from("hello"));
+	// Private generic field types & fixed leading-field accessor without trailing
+	// bound.
+	use private_generic_wrappers::{
+		PublicFixedGeneric, PublicGeneric, PublicParGeneric,
+	};
+	let pg = PublicGeneric::<String, NonDefaultNonSerialize>::new(
+		11,
+		String::from("hello"),
+	);
 	let pg_bytes = to_bytes(&pg);
 	assert_eq!(
-		from_bytes::<
-			private_generic_wrappers::PublicGeneric<String, NonDefaultNonSerialize>,
-		>(&pg_bytes),
+		from_bytes::<PublicGeneric<String, NonDefaultNonSerialize>>(&pg_bytes),
 		Ok(pg)
 	);
 	assert_eq!(
-		private_generic_wrappers::PublicGeneric::<String, NonDefaultNonSerialize>::deserialize_id(&pg_bytes),
+		PublicGeneric::<String, NonDefaultNonSerialize>::deserialize_id(&pg_bytes),
 		Ok(11)
 	);
-	let pp = private_generic_wrappers::PublicParGeneric::new(5, String::from("par"));
+	let pp = PublicParGeneric::new(5, String::from("par"));
 	let pp_bytes = to_bytes(&pp);
 	assert_eq!(
-		from_bytes_par::<private_generic_wrappers::PublicParGeneric<String>>(
-			&pp_bytes
-		),
+		from_bytes_par::<PublicParGeneric<String>>(&pp_bytes),
 		Ok(pp)
 	);
 	assert_eq!(
-		private_generic_wrappers::PublicParGeneric::<NonSendValue>::deserialize_id(
-			&pp_bytes
-		),
+		PublicParGeneric::<NonSendValue>::deserialize_id(&pp_bytes),
 		Ok(5)
 	);
-	let pf = private_generic_wrappers::PublicFixedGeneric::new(0x1234, 42u16);
+	let pf = PublicFixedGeneric::new(0x1234, 42u16);
 	let pf_bytes = to_bytes(&pf);
 	assert_eq!(
-		private_generic_wrappers::PublicFixedGeneric::<NonDefaultNonSerialize>::deserialize_magic(&pf_bytes),
+		PublicFixedGeneric::<NonDefaultNonSerialize>::deserialize_magic(&pf_bytes),
 		Ok(0x1234)
 	);
 
-	// Non-Send structs/enums work by default; single-field par skips Send; par propagates.
+	// Non-Send structs/enums work by default; single-field par skips Send; par
+	// propagates.
 	#[derive(Debug, Clone, PartialEq, Eq, BinFormat)]
 	struct GenericMultiField<A, B> {
 		a: A,
@@ -1192,7 +1195,8 @@ fn generic_bounds_visibility_non_send_recursive_and_custom_bounds() {
 		Ok(coll)
 	);
 
-	// Skipped generic fields: bare params, PhantomData, Option/Box/Arc<Mutex>/HashMap, custom wrappers.
+	// Skipped generic fields: bare params, PhantomData, Option/Box/Arc<Mutex>,
+	// HashMap, and custom wrappers.
 	#[derive(Debug, Clone, PartialEq, Eq, BinSerialize)]
 	struct SkippedGenericVariety<T, U, V> {
 		id: u32,
@@ -1280,7 +1284,8 @@ fn generic_bounds_visibility_non_send_recursive_and_custom_bounds() {
 		})
 	);
 
-	// Custom bounds (empty & explicit), const generics, lifetimes, and generic BinVersioned.
+	// Custom bounds (empty & explicit), const generics, lifetimes, and generic
+	// BinVersioned.
 	#[derive(Debug, Clone, PartialEq, Eq)]
 	struct AlwaysSerializableWrapper<T> {
 		tag: u32,

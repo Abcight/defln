@@ -567,7 +567,8 @@ fn cross_operation_invariants_across_generated_schemas() {
 	for i in 0..17u32 {
 		hmap.insert(i * 3, rng.string(10));
 	}
-	// HashMap iteration order is randomized per instance, so verify decode equality directly.
+	// HashMap iteration order is randomized per instance, so verify decode equality
+	// directly.
 	let hbytes = to_bytes(&hmap);
 	assert_eq!(hmap.serialized_len(), hbytes.len());
 	assert_eq!(

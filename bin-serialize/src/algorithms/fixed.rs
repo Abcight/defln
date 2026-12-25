@@ -190,11 +190,11 @@ fn decode_slots<T: FixedWidth>(
 	let width = const { fixed_width::<T>() };
 	// Plain pushes let LLVM copy expanded rows (e.g. packed booleans)
 	// in whole words. Keep the capacity proof for compact slots.
+	let is_compact =
+		const { size_of::<T::DeserTarget>() <= fixed_width::<T>().saturating_mul(4) };
 	for slot in payload.chunks_exact(width) {
 		let value = decode(slot)?;
-		if const { size_of::<T::DeserTarget>() <= fixed_width::<T>().saturating_mul(4) }
-			&& out.len() == out.capacity()
-		{
+		if is_compact && out.len() == out.capacity() {
 			return Err(BinError::LengthOverflow(count as u64));
 		}
 		out.push(value);
@@ -563,7 +563,8 @@ fn non_zero_bitmap_padding(type_name: &'static str) -> BinError {
 	}
 }
 
-/// Validates that any unused high bits in the final byte of a bit-packed bitmap are zero.
+/// Validates that any unused high bits in the final byte of a bit-packed bitmap
+/// are zero.
 #[inline(always)]
 pub(super) fn validate_bitmap_padding(
 	bitmap: &[u8],

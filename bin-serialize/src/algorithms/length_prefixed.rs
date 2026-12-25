@@ -27,7 +27,8 @@ use super::{
 // Shared QUIC length-table helpers
 // ---------------------------------------------------------------------------
 
-/// Scans `count` QUIC varint lengths from `reader`, returning `(encoded_lengths, sum)`.
+/// Scans `count` QUIC varint lengths from `reader`, returning
+/// `(encoded_lengths, sum)`.
 #[inline]
 fn scan_lengths<'a>(
 	reader: &mut BinReader<'a>,
@@ -85,7 +86,8 @@ fn scan_lengths_range<'a>(
 	))
 }
 
-/// Splits an encoded QUIC length table at entry `mid`, returning `(left, right, left_sum)`.
+/// Splits an encoded QUIC length table at entry `mid`, returning
+/// `(left, right, left_sum)`.
 #[inline]
 fn split_quic_lengths(
 	lengths: &[u8],
@@ -151,8 +153,9 @@ impl ColumnCursor for StringCursor<'_> {
 }
 
 /// Unvalidated parallel string column handle — supports splitting across worker
-/// threads and must be converted into [`StringCursor`] via [`ParColumnCursor::into_cursor`]
-/// (which validates UTF-8) before any strings can be read.
+/// threads and must be converted into [`StringCursor`] via
+/// [`ParColumnCursor::into_cursor`] (which validates UTF-8) before any strings
+/// can be read.
 #[doc(hidden)]
 pub struct RawStringCursor<'a> {
 	lengths: &'a [u8],
@@ -409,10 +412,13 @@ pub struct ColumnarVecAlgorithm;
 
 impl sealed::Sealed for ColumnarVecAlgorithm {}
 
+type SeqAlg<T> = <T as BinSerialize>::SequenceAlgorithm;
+type DirectOf<T> = <SeqAlg<T> as SequenceColumnExt<T>>::Direct;
+
 #[doc(hidden)]
 pub struct VecDirect<T: BinSerialize> {
 	lengths: Lengths,
-	inner: <T::SequenceAlgorithm as SequenceColumnExt<T>>::Direct,
+	inner: DirectOf<T>,
 }
 
 impl<T: BinSerialize> Default for VecDirect<T> {
@@ -426,17 +432,12 @@ impl<T: BinSerialize> Default for VecDirect<T> {
 }
 
 impl<T: BinSerialize> DirectEncode<Vec<T>> for VecDirect<T> {
-	type Writer<'a> = LengthWriter<
-		'a,
-		<<T::SequenceAlgorithm as SequenceColumnExt<T>>::Direct as DirectEncode<T>>::Writer<'a>,
-	>;
-	const LAYOUT: DirectLayout =
-		if <T::SequenceAlgorithm as SequenceColumnExt<T>>::Direct::LAYOUT.supported()
-		{
-			DirectLayout::Measured
-		} else {
-			DirectLayout::Fallback
-		};
+	type Writer<'a> = LengthWriter<'a, <DirectOf<T> as DirectEncode<T>>::Writer<'a>>;
+	const LAYOUT: DirectLayout = if DirectOf::<T>::LAYOUT.supported() {
+		DirectLayout::Measured
+	} else {
+		DirectLayout::Fallback
+	};
 
 	#[inline(always)]
 	fn measure(&mut self, value: &Vec<T>) {
@@ -497,7 +498,7 @@ impl<T: BinSerialize> DirectEncode<Vec<T>> for VecDirect<T> {
 			writer.lengths.write_quic_len(value.len());
 		}
 		if !value.is_empty() {
-			<<T::SequenceAlgorithm as SequenceColumnExt<T>>::Direct as DirectEncode<T>>::write_slice(
+			<DirectOf<T> as DirectEncode<T>>::write_slice(
 				&mut writer.data,
 				value.as_slice(),
 			);
@@ -537,7 +538,7 @@ impl<C: ColumnCursor> ColumnCursor for VecCursor<'_, C> {
 		budget: &mut BinReader<'_>,
 	) -> BinResult<Vec<Self::Item>> {
 		if self.elem_total == 0 {
-			// A validated table summing to zero contains exactly one zero byte per row.
+			// A validated table summing to zero has one zero byte per row.
 			self.lengths =
 				self.lengths.get(count..).ok_or(BinError::UnexpectedEof {
 					needed: count,
@@ -688,7 +689,7 @@ impl<T: BinSerialize> SequenceColumnExt<Vec<T>> for ColumnarVecAlgorithm {
 	{
 		if const {
 			VecDirect::<T>::LAYOUT.supported()
-				&& !<T::SequenceAlgorithm as SequenceColumnExt<T>>::HAS_BULK_SLICE_EXTEND
+				&& !<SeqAlg<T> as SequenceColumnExt<T>>::HAS_BULK_SLICE_EXTEND
 		} {
 			serialize_direct::<Vec<T>, VecDirect<T>, _>(values, count, false, buffer);
 			return;
@@ -766,7 +767,7 @@ impl<T: BinSerialize> BinarySequenceAlgorithm<Vec<T>> for ColumnarVecAlgorithm {
 	fn serialize(values: &[Vec<T>], buffer: &mut Vec<u8>) {
 		if const {
 			VecDirect::<T>::LAYOUT.supported()
-				&& !<T::SequenceAlgorithm as SequenceColumnExt<T>>::HAS_BULK_SLICE_EXTEND
+				&& !<SeqAlg<T> as SequenceColumnExt<T>>::HAS_BULK_SLICE_EXTEND
 		} {
 			serialize_direct::<Vec<T>, VecDirect<T>, _>(
 				values.iter(),

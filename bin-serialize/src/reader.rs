@@ -295,7 +295,8 @@ impl SafeCount {
 
 /// RAII nesting-depth guard returned by [`BinReader::enter_nested`].
 ///
-/// Restores the reader's remaining depth automatically on drop (including early `?` returns).
+/// Restores the reader's remaining depth automatically on drop (including early
+/// `?` returns).
 pub struct DepthGuard<'r, 'a> {
 	reader: &'r mut BinReader<'a>,
 }
