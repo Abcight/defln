@@ -140,4 +140,5 @@ pub use reader::{
 };
 
 #[doc(hidden)]
+#[path = "private.rs"]
 pub mod __private;
