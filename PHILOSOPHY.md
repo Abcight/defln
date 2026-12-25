@@ -70,17 +70,22 @@ var timer = Stopwatch.StartNew();
 long total = 0;
 
 for (int i = 0; i < 100_000; i++)
-    total += Sum(Build(10, i));
+	total += SumTree(BuildTree(10, i));
 
 Console.WriteLine($"{total} in {timer.ElapsedMilliseconds} ms");
 
-static Node? Build(int depth, int val) =>
-    depth == 0 ? null : new Node(val, Build(depth - 1, val), Build(depth - 1, val + 1));
+static Node? BuildTree(int depth, int value) =>
+	depth == 0
+		? null
+		: new Node(
+			value,
+			BuildTree(depth - 1, value),
+			BuildTree(depth - 1, value + 1));
 
-static long Sum(Node? n) =>
-    n is null ? 0 : n.Val + Sum(n.Left) + Sum(n.Right);
+static long SumTree(Node? node) =>
+	node is null ? 0 : node.Value + SumTree(node.Left) + SumTree(node.Right);
 
-record Node(int Val, Node? Left, Node? Right);
+record Node(int Value, Node? Left, Node? Right);
 ```
 
 On my reference device, this takes about **1.38 seconds**. Here's the same algorithm in Rust.
@@ -88,32 +93,40 @@ On my reference device, this takes about **1.38 seconds**. Here's the same algor
 ```rs
 use std::time::Instant;
 
+struct Node {
+	value: i32,
+	left: Option<Box<Node>>,
+	right: Option<Box<Node>>,
+}
+
 fn main() {
-    let timer = Instant::now();
-    let mut total = 0i64;
+	let timer = Instant::now();
+	let mut total = 0i64;
 
-    for i in 0..100_000 {
-        total += sum(&build(10, i));
-    }
+	for i in 0..100_000 {
+		total += sum_tree(&build_tree(10, i));
+	}
 
-    println!("{total} in {} ms", timer.elapsed().as_millis());
+	println!("{total} in {} ms", timer.elapsed().as_millis());
 }
 
-fn build(depth: u32, val: i32) -> Option<Box<Node>> {
-    if depth == 0 { return None; }
-    Some(Box::new(Node {
-        val,
-        left: build(depth - 1, val),
-        right: build(depth - 1, val + 1),
-    }))
+fn build_tree(depth: u32, value: i32) -> Option<Box<Node>> {
+	if depth == 0 {
+		return None;
+	}
+	Some(Box::new(Node {
+		value,
+		left: build_tree(depth - 1, value),
+		right: build_tree(depth - 1, value + 1),
+	}))
 }
 
-fn sum(n: &Option<Box<Node>>) -> i64 {
-    let Some(n) = n else { return 0; };
-    n.val as i64 + sum(&n.left) + sum(&n.right)
+fn sum_tree(node: &Option<Box<Node>>) -> i64 {
+	let Some(node) = node else {
+		return 0;
+	};
+	node.value as i64 + sum_tree(&node.left) + sum_tree(&node.right)
 }
-
-struct Node { val: i32, left: Option<Box<Node>>, right: Option<Box<Node>> }
 ```
 
 On the same device, in release mode, this takes about **5.06 seconds**. Both snippets are idiomatic and implement the same algorithm.
@@ -124,34 +137,42 @@ Why is Rust slower here? Because this particular workload happens to lend itself
 use bumpalo::Bump;
 use std::time::Instant;
 
+struct Node<'a> {
+	value: i32,
+	left: Option<&'a Node<'a>>,
+	right: Option<&'a Node<'a>>,
+}
+
 fn main() {
-    let timer = Instant::now();
-    let mut arena = Bump::new();
-    let mut total = 0i64;
+	let timer = Instant::now();
+	let mut arena = Bump::new();
+	let mut total = 0i64;
 
-    for i in 0..100_000 {
-        total += sum(build(&arena, 10, i));
-        arena.reset();
-    }
+	for i in 0..100_000 {
+		total += sum_tree(build_tree(&arena, 10, i));
+		arena.reset();
+	}
 
-    println!("{total} in {} ms", timer.elapsed().as_millis());
+	println!("{total} in {} ms", timer.elapsed().as_millis());
 }
 
-fn build<'a>(arena: &'a Bump, depth: u32, val: i32) -> Option<&'a Node<'a>> {
-    if depth == 0 { return None; }
-    Some(arena.alloc(Node {
-        val,
-        left: build(arena, depth - 1, val),
-        right: build(arena, depth - 1, val + 1),
-    }))
+fn build_tree<'a>(arena: &'a Bump, depth: u32, value: i32) -> Option<&'a Node<'a>> {
+	if depth == 0 {
+		return None;
+	}
+	Some(arena.alloc(Node {
+		value,
+		left: build_tree(arena, depth - 1, value),
+		right: build_tree(arena, depth - 1, value + 1),
+	}))
 }
 
-fn sum(n: Option<&Node>) -> i64 {
-    let Some(n) = n else { return 0; };
-    n.val as i64 + sum(n.left) + sum(n.right)
+fn sum_tree(node: Option<&Node>) -> i64 {
+	let Some(node) = node else {
+		return 0;
+	};
+	node.value as i64 + sum_tree(node.left) + sum_tree(node.right)
 }
-
-struct Node<'a> { val: i32, left: Option<&'a Node<'a>>, right: Option<&'a Node<'a>> }
 ```
 
 This takes about **0.47 seconds**, nearly **11 times as fast** as the first Rust snippet, and finally beats the C# example, where the choice of a well-fitted memory management strategy was made implicitly not by you, but by whoever at Microsoft said so.
