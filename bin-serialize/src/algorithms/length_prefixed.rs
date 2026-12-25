@@ -13,8 +13,7 @@ use crate::direct::{
 };
 use crate::error::{BinError, BinResult};
 use crate::format::{
-	WireWidth, ensure_len_at, read_len, read_table_len, serialized_len_prefix,
-	write_len,
+	WireWidth, ensure_len_at, read_table_len, serialized_len_prefix, write_len,
 };
 use crate::reader::BinReader;
 
@@ -60,16 +59,16 @@ fn scan_lengths_range<'a>(
 		return Ok((&encoded[range], true, total, start..start + span));
 	}
 	// The parser consumes a bounded suffix, so only the payload sum can overflow.
-	let mut table = BinReader::new(bytes);
+	let mut table = bytes;
 	let mut total = 0usize;
 	let mut scan = |n| {
 		for _ in 0..n {
-			let len = read_len(&mut table)?;
+			let len = read_table_len(&mut table)?;
 			total = total
 				.checked_add(len)
 				.ok_or(BinError::LengthOverflow(len as u64))?;
 		}
-		Ok::<_, BinError>((bytes.len() - table.remaining(), total))
+		Ok::<_, BinError>((bytes.len() - table.len(), total))
 	};
 	let (start, first) = scan(range.start)?;
 	let (end, last) = scan(range.len())?;

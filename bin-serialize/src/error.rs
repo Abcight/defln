@@ -66,7 +66,7 @@ pub enum BinError {
 	ZeroWidthLimitExceeded,
 	/// The allocator could not reserve requested storage.
 	AllocationFailed,
-	/// A background deserialization promise was canceled or already consumed.
+	/// A background deserialization task panicked or disconnected before completing.
 	PromiseCanceled,
 }
 

@@ -1,4 +1,4 @@
-//! Compact, deterministic binary serialization with direct field accessors,
+//! Compact, schema-driven binary serialization with direct field accessors,
 //! opt-in parallel deserialization, reflection, and schema versioning.
 //!
 //! # Quick Start
@@ -57,6 +57,12 @@
 //!   (`[bool; N]`, `Vec<bool>`, `Vec<Option<T>>`, `Vec<Result<T, E>>`) write
 //!   zeroes in any unused trailing high bits of the final byte and reject
 //!   non-zero padding bits on decode.
+//! - **Collections & ranges**: `HashMap`/`HashSet` serialize in iteration
+//!   order (so byte output is not deterministic under randomized hashers), and
+//!   map/set decoders insert entries sequentially with last-wins semantics for
+//!   duplicate keys. `RangeInclusive<T>` serializes its `(start, end)` bounds
+//!   and reconstructs via [`std::ops::RangeInclusive::new`] (stable Rust does
+//!   not expose a generic constructor for exhausted inclusive ranges).
 //!
 //! # Untrusted Input & Round-Trip Limits
 //!
@@ -112,8 +118,7 @@ mod impls;
 mod reader;
 
 pub use algorithms::{
-	ByteSequenceAlgorithm, FixedSequenceAlgorithm, ScanningSequenceAlgorithm,
-	StandardArrayAlgorithm,
+	FixedSequenceAlgorithm, ScanningSequenceAlgorithm, StandardArrayAlgorithm,
 };
 #[cfg(feature = "parallel")]
 pub use api::{
@@ -137,10 +142,11 @@ pub use reader::{
 #[doc(hidden)]
 pub mod __private {
 	pub use crate::algorithms::{
-		ColumnarOptionAlgorithm, ColumnarResultAlgorithm, ColumnarSequenceAlgorithm,
-		ColumnarVecAlgorithm, EnumTagIter, PackedBoolArrayAlgorithm,
-		PackedBoolSequenceAlgorithm, StringCollectionAlgorithm,
-		UnitEnumSequenceAlgorithm, read_enum_tags_and_tally,
+		ByteSequenceAlgorithm, ColumnarOptionAlgorithm, ColumnarResultAlgorithm,
+		ColumnarSequenceAlgorithm, ColumnarVecAlgorithm, EnumTagIter,
+		PackedBoolArrayAlgorithm, PackedBoolSequenceAlgorithm,
+		StringCollectionAlgorithm, UnitEnumSequenceAlgorithm,
+		read_enum_tags_and_tally,
 	};
 	pub use crate::api::{
 		ColumnCursor, ColumnarSequence, ParColumnCursor, SequenceColumnExt,

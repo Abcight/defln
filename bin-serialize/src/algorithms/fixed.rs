@@ -373,14 +373,20 @@ impl DirectEncode<u8> for ByteDirect {
 }
 
 #[doc(hidden)]
-pub struct ByteCursor<'a>(BinReader<'a>);
+pub struct ByteCursor<'a>(&'a [u8]);
 
 impl ColumnCursor for ByteCursor<'_> {
 	type Item = u8;
 
 	#[inline]
 	fn next_item(&mut self, _budget: &mut BinReader<'_>) -> BinResult<u8> {
-		self.0.read_u8()
+		self.0
+			.split_off_first()
+			.copied()
+			.ok_or(BinError::UnexpectedEof {
+				needed: 1,
+				remaining: 0,
+			})
 	}
 
 	#[inline]
@@ -389,7 +395,10 @@ impl ColumnCursor for ByteCursor<'_> {
 		count: usize,
 		budget: &mut BinReader<'_>,
 	) -> BinResult<Vec<u8>> {
-		let bytes = self.0.read_exact(count)?;
+		let bytes = self.0.split_off(..count).ok_or(BinError::UnexpectedEof {
+			needed: count,
+			remaining: self.0.len(),
+		})?;
 		let mut out = budget.alloc_vec_mut(count)?;
 		out.extend_from_slice(bytes);
 		Ok(out)
@@ -404,7 +413,11 @@ impl ParColumnCursor for ByteCursor<'_> {
 		mid: usize,
 		_budget: &BinReader<'_>,
 	) -> BinResult<(Self, Self)> {
-		Ok((Self(BinReader::new(self.0.read_exact(mid)?)), self))
+		let left = self.0.split_off(..mid).ok_or(BinError::UnexpectedEof {
+			needed: mid,
+			remaining: self.0.len(),
+		})?;
+		Ok((Self(left), self))
 	}
 
 	fn into_cursor(self) -> BinResult<Self> {
@@ -425,7 +438,7 @@ impl SequenceColumnExt<u8> for ByteSequenceAlgorithm {
 		reader: &mut BinReader<'a>,
 		count: usize,
 	) -> BinResult<Self::Cursor<'a>> {
-		Ok(ByteCursor(BinReader::new(reader.read_exact(count)?)))
+		Ok(ByteCursor(reader.read_exact(count)?))
 	}
 
 	#[inline]
@@ -443,7 +456,7 @@ impl SequenceColumnExt<u8> for ByteSequenceAlgorithm {
 		range: Range<usize>,
 	) -> BinResult<Self::Cursor<'a>> {
 		let bytes = reader.read_exact(count)?;
-		Ok(ByteCursor(BinReader::new(&bytes[range])))
+		Ok(ByteCursor(&bytes[range]))
 	}
 
 	#[inline]
@@ -863,7 +876,7 @@ impl SequenceColumnExt<bool> for PackedBoolSequenceAlgorithm {
 		range: Range<usize>,
 	) -> BinResult<Self::Cursor<'a>> {
 		let bitmap = reader.read_exact(count.div_ceil(8))?;
-		validate_bitmap_padding(bitmap, count, "[bool]")?;
+		validate_bitmap_padding(bitmap, count, std::any::type_name::<[bool]>())?;
 		Ok(BitmapCursor::new(bitmap, range))
 	}
 

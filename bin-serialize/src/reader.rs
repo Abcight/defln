@@ -131,23 +131,33 @@ impl LimitCounter {
 	}
 
 	#[inline]
-	fn charge(&self, amount: usize, error: BinError) -> BinResult<()> {
+	fn charge(&self, amount: usize, quota: Quota) -> BinResult<()> {
 		if amount == 0 || self.is_unlimited() {
 			return Ok(());
 		}
-		self.0
-			.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-				n.checked_sub(amount)
-			})
-			.map(|_| ())
-			.map_err(|_| error)
+		let mut current = self.0.load(Ordering::Relaxed);
+		loop {
+			let Some(next) = current.checked_sub(amount) else {
+				return Err(quota.error());
+			};
+			match self.0.compare_exchange_weak(
+				current,
+				next,
+				Ordering::Relaxed,
+				Ordering::Relaxed,
+			) {
+				Ok(_) => return Ok(()),
+				Err(observed) => current = observed,
+			}
+		}
 	}
 
 	#[inline]
-	fn charge_mut(&mut self, amount: usize, error: BinError) -> BinResult<()> {
+	fn charge_mut(&mut self, amount: usize, quota: Quota) -> BinResult<()> {
 		let remaining = self.0.get_mut();
 		if *remaining != usize::MAX {
-			*remaining = remaining.checked_sub(amount).ok_or(error)?;
+			*remaining =
+				remaining.checked_sub(amount).ok_or_else(|| quota.error())?;
 		}
 		Ok(())
 	}
@@ -214,7 +224,7 @@ impl Budget<'_> {
 	#[inline(always)]
 	fn charge(&self, quota: Quota, amount: usize) -> BinResult<()> {
 		match self.counters() {
-			Some(c) => c.get(quota).charge(amount, quota.error()),
+			Some(c) => c.get(quota).charge(amount, quota),
 			None => Ok(()),
 		}
 	}
@@ -222,8 +232,8 @@ impl Budget<'_> {
 	#[inline(always)]
 	fn charge_mut(&mut self, quota: Quota, amount: usize) -> BinResult<()> {
 		match self {
-			Self::Local(c) => c.get_mut(quota).charge_mut(amount, quota.error()),
-			Self::Shared(c) => c.get(quota).charge(amount, quota.error()),
+			Self::Local(c) => c.get_mut(quota).charge_mut(amount, quota),
+			Self::Shared(c) => c.get(quota).charge(amount, quota),
 			Self::Unlimited => Ok(()),
 		}
 	}
@@ -525,6 +535,11 @@ impl<'a> BinReader<'a> {
 	#[inline(always)]
 	pub fn rest(&self) -> &'a [u8] {
 		self.rest
+	}
+
+	#[inline(always)]
+	pub(crate) fn rest_mut(&mut self) -> &mut &'a [u8] {
+		&mut self.rest
 	}
 
 	/// Returns `true` when all bytes have been consumed.

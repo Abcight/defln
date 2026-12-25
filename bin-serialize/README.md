@@ -9,11 +9,11 @@ opt-in parallel decoding, and built-in limits for untrusted input.
 
 ## Highlights
 
-- **Compact, schema-driven wire format** — little-endian primitives, varint
-  lengths covering the full `u64`/`usize` range, bit-packed booleans, and
-  columnar storage for sequences of structs, enums, strings, and nested
-  containers. Deterministic for ordered types (use `BTreeMap`/`BTreeSet` instead
-  of `HashMap`/`HashSet` when byte-for-byte determinism matters).
+- **Compact, schema-driven wire format** — little-endian primitives, canonical
+  varint lengths covering the full `u64`/`usize` range, bit-packed booleans,
+  and columnar storage for sequences of structs, enums, strings, and nested
+  containers. `HashMap`/`HashSet` serialize in iteration order; use
+  `BTreeMap`/`BTreeSet` when byte-for-byte reproducibility matters.
 - **Direct field & column projection** — `#[derive(BinSerialize)]` generates
   `deserialize_<field>` and `deserialize_column_<field>` accessors so you can
   read one field or column without decoding the rest of a message.
@@ -28,9 +28,10 @@ opt-in parallel decoding, and built-in limits for untrusted input.
   in-place serialized field updates, while `#[derive(BinVersioned)]` chains
   `From` migrations across enum versions without breaking wire compatibility
   when appending variants.
-- **Safe by default** — `#![forbid(unsafe_code)]` across both crates,
-  infallible serialization, and default recursion, memory, and zero-width
-  limits on decode (`DecodeOptions`).
+- **Safe by default** — `#![forbid(unsafe_code)]` across both crates' own
+  source, infallible serialization, and default recursion, memory, and
+  zero-width limits on decode (`DecodeOptions`). (Enabling the optional
+  `simd-utf8` feature delegates UTF-8 validation to `simdutf8`.)
 
 ## Quick Start
 
@@ -81,18 +82,19 @@ assert_eq!(from_bytes::<u32>(&stream[used..]), Ok(99));
 
 ## Cargo Features
 
-- `parallel` *(enabled by default)* — Rayon-backed parallel decoding and async
-  range decoding. Disable default features to drop the `rayon` dependency.
-- `simd-utf8` — SIMD-accelerated UTF-8 validation via `simdutf8`.
+- `parallel` *(opt-in)* — Rayon-backed parallel decoding and async range
+  decoding. Enable with `features = ["parallel"]`.
+- `simd-utf8` *(opt-in)* — SIMD-accelerated UTF-8 validation via `simdutf8`.
 
 ## Development
 
-Requires Rust (2024 edition).
+Requires Rust 1.88+ (2024 edition).
 
 ```sh
 cargo test --all-targets
+cargo test --all-features --all-targets
 cargo test --doc
-cargo bench
+cargo bench --all-features
 cargo doc --no-deps --open
 ```
 

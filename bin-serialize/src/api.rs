@@ -78,6 +78,11 @@ pub trait BinSerialize {
 	}
 
 	/// Returns the exact number of bytes [`Self::serialize`] will write.
+	///
+	/// Fixed-width and zero-width types return their constant width in O(1).
+	/// For variable-width types, the default implementation allocates a
+	/// temporary `Vec<u8>` and runs [`Self::serialize`]; manual variable-width
+	/// implementations should override this method to avoid allocating.
 	#[inline]
 	fn serialized_len(&self) -> usize {
 		if let Some(width) = const { Self::WIRE_WIDTH.as_fixed() } {
@@ -176,6 +181,11 @@ pub trait FixedWidth: BinSerialize {
 
 	/// Decodes one value from an exact-sized `bytes` slice matching
 	/// [`BinSerialize::WIRE_WIDTH`] using [`DecodeOptions::DEFAULT`].
+	///
+	/// Manual implementations should implement [`BinSerialize::deserialize`]
+	/// rather than overriding this method with divergent behavior:
+	/// [`Self::decode_region_with`] and sequence decoders invoke `deserialize`
+	/// with the enclosing reader's [`DecodeOptions`].
 	#[inline]
 	fn decode_region(bytes: &[u8]) -> BinResult<Self::DeserTarget> {
 		Self::decode_region_with(bytes, DecodeOptions::DEFAULT)
@@ -471,16 +481,15 @@ impl<T> ParColumnCursor for VecDequeCursor<T> {
 	}
 }
 
-/// Sealed extension trait providing columnar and direct-scatter operations
-/// invoked by `#[derive(BinSerialize)]` generated code.
-#[doc(hidden)]
 /// Internal columnar, cursor, and direct-scatter extension of
-/// [`BinarySequenceAlgorithm`].
+/// [`BinarySequenceAlgorithm`] invoked by `#[derive(BinSerialize)]` generated
+/// code.
 ///
 /// Columnar representation is independent of scalar [`BinSerialize::WIRE_WIDTH`]:
 /// for example `bool` has a 1-byte scalar width (`WireWidth::Fixed(1)`) but is
 /// bit-packed in columns (`min_column_bytes(n) == n.div_ceil(8)`), while
 /// `String` has `WireWidth::Variable` yet supports measured direct writes.
+#[doc(hidden)]
 #[allow(private_bounds)]
 pub trait SequenceColumnExt<T: BinSerialize>: sealed::Sealed {
 	type Cursor<'a>: ColumnCursor<Item = T::DeserTarget>;
@@ -633,6 +642,11 @@ fn read_seq_count(
 }
 
 /// Selects how a `Vec<T>` or `[T]` is encoded and decoded.
+///
+/// This trait is sealed. Manual [`BinSerialize`] implementations should pick
+/// [`FixedSequenceAlgorithm`](crate::FixedSequenceAlgorithm) for [`FixedWidth`]
+/// types or [`ScanningSequenceAlgorithm`](crate::ScanningSequenceAlgorithm) for
+/// variable-width types, or use `#[derive(BinSerialize)]`.
 #[allow(private_bounds)]
 pub trait BinarySequenceAlgorithm<T: BinSerialize>: SequenceColumnExt<T> {
 	#[inline]
@@ -751,6 +765,7 @@ pub trait UnitEnumColumn: BinSerialize<DeserTarget = Self> + Sized {
 #[inline(always)]
 pub fn assert_send<T: Send>() {}
 
+#[cfg(feature = "parallel")]
 pub(crate) const PARALLEL_MIN_WIRE_BYTES: usize = 128 * 1024;
 
 #[inline(always)]
@@ -1183,7 +1198,7 @@ where
 /// [`spawn_deserialize_range`].
 #[cfg(feature = "parallel")]
 pub struct BinDeserializePromise<T> {
-	receiver: Option<mpsc::Receiver<BinResult<T>>>,
+	receiver: mpsc::Receiver<BinResult<T>>,
 }
 
 #[cfg(feature = "parallel")]
@@ -1196,30 +1211,24 @@ impl<T> std::fmt::Debug for BinDeserializePromise<T> {
 
 #[cfg(feature = "parallel")]
 impl<T> BinDeserializePromise<T> {
-	/// Non-blocking poll for the deserialized result.
+	/// Non-blocking check for the deserialized result.
 	///
-	/// Returns `None` both while the background task is still pending and after
-	/// the result has already been taken.
-	pub fn try_take(&mut self) -> Option<BinResult<T>> {
-		let receiver = self.receiver.as_ref()?;
-		match receiver.try_recv() {
-			Ok(value) => {
-				self.receiver = None;
-				Some(value)
-			}
-			Err(mpsc::TryRecvError::Empty) => None,
+	/// Consumes the promise when the background task has finished, returning
+	/// `Ok(result)`. Returns `Err(self)` while the task is still running so the
+	/// caller can poll again or call [`Self::wait`].
+	pub fn try_take(self) -> Result<BinResult<T>, Self> {
+		match self.receiver.try_recv() {
+			Ok(value) => Ok(value),
+			Err(mpsc::TryRecvError::Empty) => Err(self),
 			Err(mpsc::TryRecvError::Disconnected) => {
-				self.receiver = None;
-				Some(Err(BinError::PromiseCanceled))
+				Ok(Err(BinError::PromiseCanceled))
 			}
 		}
 	}
 
 	/// Blocks until the background task finishes and returns its result.
 	pub fn wait(self) -> BinResult<T> {
-		let Some(receiver) = self.receiver else {
-			return Err(BinError::PromiseCanceled);
-		};
+		let receiver = self.receiver;
 		if rayon::current_thread_index().is_some() {
 			let mut idle_spins = 0u32;
 			loop {
@@ -1264,11 +1273,12 @@ impl<T> BinDeserializePromise<T> {
 pub fn spawn_deserialize_range<T>(
 	bytes: Arc<[u8]>,
 	range: Range<usize>,
-) -> BinDeserializePromise<T>
+) -> BinDeserializePromise<T::DeserTarget>
 where
-	T: BinSerialize<DeserTarget = T> + Send + 'static,
+	T: BinSerialize,
+	T::DeserTarget: Send + 'static,
 {
-	spawn_deserialize_range_with(bytes, range, DecodeOptions::DEFAULT)
+	spawn_deserialize_range_with::<T>(bytes, range, DecodeOptions::DEFAULT)
 }
 
 /// Spawns deserialization of `&bytes[range]` onto the current Rayon thread pool
@@ -1282,9 +1292,10 @@ pub fn spawn_deserialize_range_with<T>(
 	bytes: Arc<[u8]>,
 	range: Range<usize>,
 	options: DecodeOptions,
-) -> BinDeserializePromise<T>
+) -> BinDeserializePromise<T::DeserTarget>
 where
-	T: BinSerialize<DeserTarget = T> + Send + 'static,
+	T: BinSerialize,
+	T::DeserTarget: Send + 'static,
 {
 	let (sender, receiver) = mpsc::sync_channel(1);
 	if range.start > range.end {
@@ -1292,24 +1303,18 @@ where
 			index: range.start,
 			len: range.end,
 		}));
-		return BinDeserializePromise {
-			receiver: Some(receiver),
-		};
+		return BinDeserializePromise { receiver };
 	}
 	if range.end > bytes.len() {
 		let _ = sender.send(Err(BinError::UnexpectedEof {
 			needed: range.end - range.start,
 			remaining: bytes.len().saturating_sub(range.start),
 		}));
-		return BinDeserializePromise {
-			receiver: Some(receiver),
-		};
+		return BinDeserializePromise { receiver };
 	}
 	rayon::spawn(move || {
 		let value = from_bytes_with::<T>(&bytes[range], options);
 		let _ = sender.send(value);
 	});
-	BinDeserializePromise {
-		receiver: Some(receiver),
-	}
+	BinDeserializePromise { receiver }
 }

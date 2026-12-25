@@ -217,20 +217,31 @@ pub const fn serialized_varint_u64_len(value: u64) -> usize {
 }
 
 #[inline(always)]
-pub fn read_varint_u64(reader: &mut BinReader<'_>) -> BinResult<u64> {
-	let first = reader.read_u8()?;
+pub(crate) fn read_varint_u64_slice(bytes: &mut &[u8]) -> BinResult<u64> {
+	let Some((&first, tail)) = bytes.split_first() else {
+		return Err(unexpected_eof_at(1, 0));
+	};
 	if first < 0x40 {
+		*bytes = tail;
 		return Ok(u64::from(first));
 	}
 	if first < 0x80 {
-		let second = reader.read_u8()?;
+		let Some((&second, rest)) = tail.split_first() else {
+			return Err(unexpected_eof_at(1, 0));
+		};
 		let value = (u64::from(first & 0x3f) << 8) | u64::from(second);
 		if value < 0x40 {
 			return Err(non_canonical_length(value));
 		}
+		*bytes = rest;
 		return Ok(value);
 	}
-	read_varint_u64_multibyte(reader, first)
+	read_varint_u64_multibyte_slice(bytes, first, tail)
+}
+
+#[inline(always)]
+pub fn read_varint_u64(reader: &mut BinReader<'_>) -> BinResult<u64> {
+	read_varint_u64_slice(reader.rest_mut())
 }
 
 #[inline(always)]
@@ -241,38 +252,57 @@ pub fn read_len(reader: &mut BinReader<'_>) -> BinResult<usize> {
 
 #[inline]
 pub fn read_varint_u32(reader: &mut BinReader<'_>) -> BinResult<u32> {
-	let value = read_varint_u64(reader)?;
-	u32::try_from(value).map_err(|_| length_overflow(value))
+	read_varint_u32_slice(reader.rest_mut())
+}
+
+#[inline(always)]
+pub(crate) fn read_varint_u32_slice(bytes: &mut &[u8]) -> BinResult<u32> {
+	let mut cur = *bytes;
+	let value = read_varint_u64_slice(&mut cur)?;
+	let tag = u32::try_from(value).map_err(|_| length_overflow(value))?;
+	*bytes = cur;
+	Ok(tag)
 }
 
 #[cold]
-fn read_varint_u64_multibyte(
-	reader: &mut BinReader<'_>,
+fn read_varint_u64_multibyte_slice<'a>(
+	bytes: &mut &'a [u8],
 	first: u8,
+	tail: &'a [u8],
 ) -> BinResult<u64> {
 	if first == 0xff {
-		let bytes = reader.read_array::<8>()?;
-		let value = u64::from_be_bytes(bytes);
+		let Some((chunk, rest)) = tail.split_first_chunk::<8>() else {
+			return Err(unexpected_eof_at(8, tail.len()));
+		};
+		let value = u64::from_be_bytes(*chunk);
 		if value < MIN_9BYTE_VARINT {
 			return Err(non_canonical_length(value));
 		}
+		*bytes = rest;
 		return Ok(value);
 	}
 	let tag = first >> 6;
 	let prefix_len = 1usize << tag;
+	let needed = prefix_len - 1;
+	let Some((head, rest)) = tail.split_at_checked(needed) else {
+		return Err(unexpected_eof_at(needed, tail.len()));
+	};
 	let mut value = u64::from(first & 0x3f);
-	for byte in reader.read_exact(prefix_len - 1)? {
-		value = (value << 8) | u64::from(*byte);
+	for &byte in head {
+		value = (value << 8) | u64::from(byte);
 	}
-	validate_varint_u64(value, tag)
+	let value = validate_varint_u64(value, tag)?;
+	*bytes = rest;
+	Ok(value)
 }
 
 // Read a single length from a borrowed table. Commit the suffix only on success.
 #[inline(always)]
 pub(crate) fn read_table_len(bytes: &mut &[u8]) -> BinResult<usize> {
-	let mut reader = BinReader::new(bytes);
-	let len = read_len(&mut reader)?;
-	*bytes = reader.rest();
+	let mut cur = *bytes;
+	let value = read_varint_u64_slice(&mut cur)?;
+	let len = usize::try_from(value).map_err(|_| length_overflow(value))?;
+	*bytes = cur;
 	Ok(len)
 }
 

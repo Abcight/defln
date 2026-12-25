@@ -183,7 +183,14 @@ fn result_roundtrip_and_errors() {
 	let err_bytes = assert_roundtrip_with_len(&err_val);
 	assert_eq!(err_bytes[0], 1);
 
-	assert_invalid_tag::<Result<u32, u32>>(&[2, 0, 0, 0, 0], "core::result::Result");
+	assert_invalid_tag::<Result<u32, u32>>(
+		&[2, 0, 0, 0, 0],
+		std::any::type_name::<Result<u32, u32>>(),
+	);
+	assert_invalid_tag::<Option<u32>>(
+		&[2, 0, 0, 0, 0],
+		std::any::type_name::<Option<u32>>(),
+	);
 	assert_eq!(
 		from_bytes::<Result<u32, u32>>(&[0u8, 1, 2]),
 		Err(BinError::UnexpectedEof {
@@ -201,17 +208,13 @@ fn nonzero_integers_roundtrip_and_zero_rejection() {
 			let zeros = vec![0u8; $width];
 			assert!(matches!(
 				from_bytes::<$ty>(&zeros),
-				Err(BinError::InvalidValue {
-					type_name: stringify!($ty),
-					..
-				})
+				Err(BinError::InvalidValue { type_name, .. })
+					if type_name == std::any::type_name::<$ty>()
 			));
 			assert!(matches!(
 				<$ty>::decode_region(&zeros),
-				Err(BinError::InvalidValue {
-					type_name: stringify!($ty),
-					..
-				})
+				Err(BinError::InvalidValue { type_name, .. })
+					if type_name == std::any::type_name::<$ty>()
 			));
 		}};
 	}
@@ -413,17 +416,13 @@ fn duration_and_networking_types() {
 		bad_nanos.serialize(&mut raw);
 		assert!(matches!(
 			from_bytes::<Duration>(&raw),
-			Err(BinError::InvalidValue {
-				type_name: "Duration",
-				..
-			})
+			Err(BinError::InvalidValue { type_name, .. })
+				if type_name == std::any::type_name::<Duration>()
 		));
 		assert!(matches!(
 			Duration::decode_region(&raw),
-			Err(BinError::InvalidValue {
-				type_name: "Duration",
-				..
-			})
+			Err(BinError::InvalidValue { type_name, .. })
+				if type_name == std::any::type_name::<Duration>()
 		));
 	}
 
@@ -441,8 +440,11 @@ fn duration_and_networking_types() {
 	assert_roundtrip_with_len(&SocketAddr::V4(sock_v4));
 	assert_roundtrip_with_len(&SocketAddr::V6(sock_v6));
 
-	assert_invalid_tag::<IpAddr>(&[9, 0, 0, 0, 0], "IpAddr");
-	assert_invalid_tag::<SocketAddr>(&[3, 0, 0, 0, 0, 0, 0], "SocketAddr");
+	assert_invalid_tag::<IpAddr>(&[9, 0, 0, 0, 0], std::any::type_name::<IpAddr>());
+	assert_invalid_tag::<SocketAddr>(
+		&[3, 0, 0, 0, 0, 0, 0],
+		std::any::type_name::<SocketAddr>(),
+	);
 
 	// Fixed struct combining all new fixed-width std types.
 	assert_eq!(
@@ -850,18 +852,19 @@ fn spawn_deserialize_range_happy_path_and_try_take() {
 	);
 	assert_eq!(promise.wait(), Ok(payload.clone()));
 
-	// Test try_take() followed by empty try_take() and canceled wait()
+	// Test move-based try_take() consuming the promise when ready.
 	let mut promise =
 		spawn_deserialize_range::<Vec<String>>(arc_bytes, 5..5 + encoded.len());
 	let result = loop {
-		if let Some(res) = promise.try_take() {
-			break res;
+		match promise.try_take() {
+			Ok(res) => break res,
+			Err(pending) => {
+				promise = pending;
+				std::thread::yield_now();
+			}
 		}
-		std::thread::yield_now();
 	};
 	assert_eq!(result, Ok(payload));
-	assert_eq!(promise.try_take(), None);
-	assert_eq!(promise.wait(), Err(BinError::PromiseCanceled));
 }
 
 #[derive(Debug, PartialEq, BinSerialize)]
@@ -899,10 +902,8 @@ fn par_nested_and_error_propagation() {
 	bad[..8].fill(0);
 	assert!(matches!(
 		from_bytes_par::<OuterPar>(&bad),
-		Err(BinError::InvalidValue {
-			type_name: "NonZeroU64",
-			..
-		})
+		Err(BinError::InvalidValue { type_name, .. })
+			if type_name == std::any::type_name::<NonZeroU64>()
 	));
 
 	// Trailing bytes rejected by from_bytes_par.
@@ -1150,10 +1151,8 @@ fn validated_fixed_sequence_error_positions() {
 		.copy_from_slice(&0u32.to_le_bytes());
 	assert!(matches!(
 		from_bytes::<Vec<FixedWithDropSkip>>(&bad_nz),
-		Err(BinError::InvalidValue {
-			type_name: "NonZeroU32",
-			..
-		})
+		Err(BinError::InvalidValue { type_name, .. })
+			if type_name == std::any::type_name::<NonZeroU32>()
 	));
 
 	let mut bad_char = encoded.clone();
@@ -1169,10 +1168,8 @@ fn validated_fixed_sequence_error_positions() {
 		.copy_from_slice(&1_000_000_000u32.to_le_bytes());
 	assert!(matches!(
 		from_bytes::<Vec<FixedWithDropSkip>>(&bad_dur),
-		Err(BinError::InvalidValue {
-			type_name: "Duration",
-			..
-		})
+		Err(BinError::InvalidValue { type_name, .. })
+			if type_name == std::any::type_name::<Duration>()
 	));
 
 	// 2. width == 1 (Vec<NonZeroU8>) happy path and first-invalid error reporting.
@@ -1184,10 +1181,8 @@ fn validated_fixed_sequence_error_positions() {
 	bad_nz_u8[1 + 7] = 0;
 	assert!(matches!(
 		from_bytes::<Vec<NonZeroU8>>(&bad_nz_u8),
-		Err(BinError::InvalidValue {
-			type_name: "NonZeroU8",
-			..
-		})
+		Err(BinError::InvalidValue { type_name, .. })
+			if type_name == std::any::type_name::<NonZeroU8>()
 	));
 
 	// 3. Manual FixedWidth implementation both standalone and embedded inside a derived fixed struct.

@@ -14,8 +14,8 @@ use crate::direct::{
 };
 use crate::error::{BinError, BinResult};
 use crate::format::{
-	ensure_len_at, read_varint_u32, serialized_len_prefix, serialized_varint_u64_len,
-	write_len,
+	ensure_len_at, read_varint_u32_slice, serialized_len_prefix,
+	serialized_varint_u64_len, write_len,
 };
 use crate::reader::BinReader;
 
@@ -817,10 +817,7 @@ fn read_tag_from_slice(bytes: &mut &[u8], all_1byte: bool) -> BinResult<u32> {
 		*bytes = tail;
 		Ok(u32::from(b))
 	} else {
-		let mut reader = BinReader::new(bytes);
-		let tag = read_varint_u32(&mut reader)?;
-		*bytes = reader.rest();
-		Ok(tag)
+		read_varint_u32_slice(bytes)
 	}
 }
 
@@ -853,14 +850,13 @@ impl<'a, const ALL_1BYTE: bool> EnumTagIter<'a, ALL_1BYTE> {
 #[cold]
 #[inline(never)]
 fn diagnose_invalid_1byte_tag(
-	slice: &[u8],
+	mut slice: &[u8],
 	count: usize,
 	type_name: &'static str,
 	map_tag: impl Fn(u32) -> Option<usize>,
 ) -> BinError {
-	let mut reader = BinReader::new(slice);
 	for _ in 0..count {
-		match read_varint_u32(&mut reader) {
+		match read_varint_u32_slice(&mut slice) {
 			Ok(tag) => {
 				if map_tag(tag).is_none() {
 					return BinError::InvalidEnumTag { type_name, tag };
@@ -902,15 +898,15 @@ pub fn read_enum_tags_and_tally<'a, const V: usize, const ALL_1BYTE: bool>(
 		}
 		return Ok((reader.read_exact(count)?, counts));
 	}
-	let mut tags = BinReader::new(bytes);
+	let mut tags = bytes;
 	for _ in 0..count {
-		let tag = read_varint_u32(&mut tags)?;
+		let tag = read_varint_u32_slice(&mut tags)?;
 		let Some(idx) = map_tag(tag) else {
 			return Err(BinError::InvalidEnumTag { type_name, tag });
 		};
 		counts[idx] += 1;
 	}
-	Ok((reader.read_exact(bytes.len() - tags.remaining())?, counts))
+	Ok((reader.read_exact(bytes.len() - tags.len())?, counts))
 }
 
 /// Stable columnar sequence algorithm for unit-only derived enums.
@@ -954,14 +950,14 @@ fn validate_unit_enum_tags<T: UnitEnumColumn>(
 		}
 		return Ok(count);
 	}
-	let mut tags = BinReader::new(slice);
+	let mut tags = slice;
 	for _ in 0..count {
-		let tag = read_varint_u32(&mut tags)?;
+		let tag = read_varint_u32_slice(&mut tags)?;
 		if T::from_wire_tag(tag).is_none() {
 			return Err(invalid_unit_enum_tag::<T>(tag));
 		}
 	}
-	Ok(slice.len() - tags.remaining())
+	Ok(slice.len() - tags.len())
 }
 
 #[doc(hidden)]
@@ -1116,11 +1112,11 @@ impl<T: UnitEnumColumn> ParColumnCursor for UnitEnumCursor<'_, T> {
 					remaining: self.tags.len(),
 				})?
 		} else {
-			let mut reader = BinReader::new(self.tags);
+			let mut rest = self.tags;
 			for _ in 0..mid {
-				let _ = read_varint_u32(&mut reader)?;
+				let _ = read_varint_u32_slice(&mut rest)?;
 			}
-			let split_pos = self.tags.len() - reader.remaining();
+			let split_pos = self.tags.len() - rest.len();
 			(&self.tags[..split_pos], &self.tags[split_pos..])
 		};
 		Ok((

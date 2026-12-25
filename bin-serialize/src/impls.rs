@@ -217,7 +217,7 @@ impl_fixed_via!(
 	isize => (i64, StandardArrayAlgorithm, FixedSequenceAlgorithm,
 		|s| *s as i64,
 		|v| isize::try_from(v).map_err(|_| BinError::InvalidValue {
-			type_name: "isize",
+			type_name: std::any::type_name::<Self>(),
 			detail: "value out of range for isize",
 		})),
 	bool => (u8, PackedBoolArrayAlgorithm, PackedBoolSequenceAlgorithm,
@@ -238,7 +238,7 @@ macro_rules! impl_nonzero {
 			$nz => ($inner, StandardArrayAlgorithm, FixedSequenceAlgorithm,
 				|s| s.get(),
 				|v| $nz::new(v).ok_or(BinError::InvalidValue {
-					type_name: stringify!($nz),
+					type_name: std::any::type_name::<Self>(),
 					detail: "value must be non-zero",
 				}))
 		),*);
@@ -485,6 +485,14 @@ impl_delegate_bin_serialize!(
 // Option, Result, smart pointers
 // ---------------------------------------------------------------------------
 
+#[inline]
+fn invalid_tag<T>(tag: u8) -> BinError {
+	BinError::InvalidEnumTag {
+		type_name: std::any::type_name::<T>(),
+		tag: u32::from(tag),
+	}
+}
+
 impl<T: BinSerialize> BinSerialize for Option<T> {
 	type DeserTarget = Option<T::DeserTarget>;
 	type ArrayAlgorithm<const N: usize> = StandardArrayAlgorithm;
@@ -515,7 +523,7 @@ impl<T: BinSerialize> BinSerialize for Option<T> {
 		match reader.read_u8()? {
 			0 => Ok(()),
 			1 => T::skip(reader),
-			value => Err(BinError::InvalidBool(value)),
+			value => Err(invalid_tag::<Self>(value)),
 		}
 	}
 
@@ -524,7 +532,7 @@ impl<T: BinSerialize> BinSerialize for Option<T> {
 		match reader.read_u8()? {
 			0 => Ok(None),
 			1 => Ok(Some(T::deserialize(reader)?)),
-			value => Err(BinError::InvalidBool(value)),
+			value => Err(invalid_tag::<Self>(value)),
 		}
 	}
 
@@ -533,7 +541,7 @@ impl<T: BinSerialize> BinSerialize for Option<T> {
 		match reader.read_u8()? {
 			0 => Ok(None),
 			1 => Ok(Some(T::deserialize_par(reader)?)),
-			value => Err(BinError::InvalidBool(value)),
+			value => Err(invalid_tag::<Self>(value)),
 		}
 	}
 }
@@ -571,10 +579,7 @@ impl<T: BinSerialize, E: BinSerialize> BinSerialize for Result<T, E> {
 		match reader.read_u8()? {
 			0 => T::skip(reader),
 			1 => E::skip(reader),
-			value => Err(BinError::InvalidEnumTag {
-				type_name: "core::result::Result",
-				tag: u32::from(value),
-			}),
+			value => Err(invalid_tag::<Self>(value)),
 		}
 	}
 
@@ -583,10 +588,7 @@ impl<T: BinSerialize, E: BinSerialize> BinSerialize for Result<T, E> {
 		match reader.read_u8()? {
 			0 => Ok(Ok(T::deserialize(reader)?)),
 			1 => Ok(Err(E::deserialize(reader)?)),
-			value => Err(BinError::InvalidEnumTag {
-				type_name: "core::result::Result",
-				tag: u32::from(value),
-			}),
+			value => Err(invalid_tag::<Self>(value)),
 		}
 	}
 
@@ -595,10 +597,7 @@ impl<T: BinSerialize, E: BinSerialize> BinSerialize for Result<T, E> {
 		match reader.read_u8()? {
 			0 => Ok(Ok(T::deserialize_par(reader)?)),
 			1 => Ok(Err(E::deserialize_par(reader)?)),
-			value => Err(BinError::InvalidEnumTag {
-				type_name: "core::result::Result",
-				tag: u32::from(value),
-			}),
+			value => Err(invalid_tag::<Self>(value)),
 		}
 	}
 }
@@ -1243,7 +1242,7 @@ impl_fixed_composite!(
 	build = |secs, nanos| {
 		if nanos >= 1_000_000_000 {
 			return Err(BinError::InvalidValue {
-				type_name: "Duration",
+				type_name: std::any::type_name::<Self>(),
 				detail: "subsec_nanos must be < 1_000_000_000",
 			});
 		}
@@ -1313,10 +1312,7 @@ macro_rules! impl_v4_v6_enum {
 					match reader.read_u8()? {
 						0 => reader.skip($v4_len),
 						1 => reader.skip($v6_len),
-						value => Err(BinError::InvalidEnumTag {
-							type_name: stringify!($ty),
-							tag: u32::from(value),
-						}),
+						value => Err(invalid_tag::<Self>(value)),
 					}
 				}
 
@@ -1325,10 +1321,7 @@ macro_rules! impl_v4_v6_enum {
 					match reader.read_u8()? {
 						0 => Ok(Self::V4(<$v4>::deserialize(reader)?)),
 						1 => Ok(Self::V6(<$v6>::deserialize(reader)?)),
-						value => Err(BinError::InvalidEnumTag {
-							type_name: stringify!($ty),
-							tag: u32::from(value),
-						}),
+						value => Err(invalid_tag::<Self>(value)),
 					}
 				}
 			}
