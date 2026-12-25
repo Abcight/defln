@@ -54,9 +54,7 @@ impl BinSerialize for Custom {
 	}
 }
 
-impl FixedWidth for Custom {
-	const WIDTH: usize = 1;
-}
+impl FixedWidth for Custom {}
 
 #[test]
 fn trusted_options_keep_wire_validation_and_builders_compose() {

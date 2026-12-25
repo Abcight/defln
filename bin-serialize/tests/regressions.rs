@@ -1012,8 +1012,6 @@ fn fixed_columns_replace_partial_writes_on_region_errors() {
 	}
 
 	impl FixedWidth for Scalar {
-		const WIDTH: usize = 2;
-
 		fn encode_region(&self, destination: &mut [u8]) -> BinResult<()> {
 			destination[0] = 0xff;
 			Err(BinError::InvalidValue {
@@ -1041,9 +1039,7 @@ fn failing_decodes_propagate_errors_across_containers() {
 	use bin_serialize::{FixedSequenceAlgorithm, FixedWidth};
 	#[derive(Clone, Debug, PartialEq, Eq)]
 	struct RejectDecode;
-	impl FixedWidth for RejectDecode {
-		const WIDTH: usize = 0;
-	}
+	impl FixedWidth for RejectDecode {}
 	impl BinSerialize for RejectDecode {
 		type DeserTarget = Self;
 		type SequenceAlgorithm = FixedSequenceAlgorithm;
@@ -1332,9 +1328,7 @@ fn default_region_methods_round_trip_and_check_len() {
 			u32::deserialize(reader).map(Self)
 		}
 	}
-	impl FixedWidth for MinimalFixed {
-		const WIDTH: usize = 4;
-	}
+	impl FixedWidth for MinimalFixed {}
 
 	let val = MinimalFixed(0x1234_5678);
 	let mut fbuf = [0u8; 4];

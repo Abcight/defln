@@ -20,8 +20,6 @@ struct NonDefaultNonSerialize;
 struct NonSendValue(Rc<u32>);
 
 impl FixedWidth for NonSendValue {
-	const WIDTH: usize = 4;
-
 	fn encode_region(&self, destination: &mut [u8]) -> BinResult<()> {
 		(*self.0).encode_region(destination)
 	}
@@ -586,8 +584,6 @@ struct AlwaysSerializableWrapper<T> {
 }
 
 impl<T> FixedWidth for AlwaysSerializableWrapper<T> {
-	const WIDTH: usize = 4;
-
 	fn encode_region(&self, destination: &mut [u8]) -> BinResult<()> {
 		self.tag.encode_region(destination)
 	}

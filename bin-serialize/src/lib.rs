@@ -122,8 +122,9 @@ pub use api::{
 pub use api::{
 	BinFormat, BinReflect, BinSerialize, BinVersioned, BinaryArrayAlgorithm,
 	BinarySequenceAlgorithm, FixedWidth, deserialize_vec_element,
-	deserialize_vec_element_with, from_bytes, from_bytes_par, from_bytes_par_with,
-	from_bytes_prefix, from_bytes_prefix_with, from_bytes_with, to_bytes,
+	deserialize_vec_element_with, fixed_width, from_bytes, from_bytes_par,
+	from_bytes_par_with, from_bytes_prefix, from_bytes_prefix_with, from_bytes_with,
+	to_bytes,
 };
 pub use bin_serialize_derive::{BinFormat, BinReflect, BinSerialize, BinVersioned};
 pub use error::{BinError, BinReflectError, BinResult};

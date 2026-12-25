@@ -10,7 +10,7 @@ use std::ops::Range;
 use crate::api::{
 	BinSerialize, BinaryArrayAlgorithm, BinarySequenceAlgorithm, ColumnCursor,
 	ColumnarSequence, FixedWidth, ParColumnCursor, SequenceColumnExt, VecDequeCursor,
-	decode_fixed_or_var, deserialize_column_scanning, sealed,
+	decode_fixed_or_var, deserialize_column_scanning, fixed_width, sealed,
 };
 use crate::direct::Fallback;
 use crate::error::{BinError, BinResult};
@@ -266,10 +266,10 @@ impl<T: BinSerialize, const N: usize> BinaryArrayAlgorithm<T, N>
 	where
 		T: FixedWidth,
 	{
+		let width = const { fixed_width::<T>() };
 		check_array_region::<T, N>(destination.len())?;
 		for (i, value) in values.iter().enumerate() {
-			value
-				.encode_region(&mut destination[i * T::WIDTH..(i + 1) * T::WIDTH])?;
+			value.encode_region(&mut destination[i * width..(i + 1) * width])?;
 		}
 		Ok(())
 	}
@@ -284,12 +284,13 @@ impl<T: BinSerialize, const N: usize> BinaryArrayAlgorithm<T, N>
 	where
 		T: FixedWidth,
 	{
+		let width = const { fixed_width::<T>() };
 		check_array_region::<T, N>(bytes.len())?;
 		if const { T::WIRE_WIDTH.is_zero() && N > 1 } {
 			budget.charge_zero_width(N)?;
 		}
 		try_init_array(|i| {
-			let slot = &bytes[i * T::WIDTH..(i + 1) * T::WIDTH];
+			let slot = &bytes[i * width..(i + 1) * width];
 			T::decode_region_in(slot, budget, remaining_depth, par)
 		})
 	}

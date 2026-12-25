@@ -5,7 +5,7 @@ use std::ops::Range;
 
 use crate::api::{
 	BinaryArrayAlgorithm, BinarySequenceAlgorithm, ColumnCursor, FixedWidth,
-	ParColumnCursor, SequenceColumnExt, collect_cursor, sealed,
+	ParColumnCursor, SequenceColumnExt, collect_cursor, fixed_width, sealed,
 };
 use crate::direct::{
 	BitWriter, DirectEncode, DirectLayout, Finish, OutputRegion, SliceWriter,
@@ -32,7 +32,7 @@ impl sealed::Sealed for FixedSequenceAlgorithm {}
 fn write_fixed_region<T: FixedWidth>(value: &T, slot: &mut [u8]) {
 	if value.encode_region(slot).is_err() {
 		// Discard any partial write. Serialization is infallible and must
-		// produce exactly T::WIDTH bytes for a FixedWidth implementation.
+		// produce exactly `fixed_width::<T>()` bytes for a FixedWidth impl.
 		let bytes = crate::to_bytes(value);
 		slot.copy_from_slice(&bytes);
 	}
@@ -44,7 +44,7 @@ fn write_fixed_regions<'a, T: FixedWidth + 'a>(
 	values: impl Iterator<Item = &'a T>,
 	count: usize,
 ) {
-	let width = T::WIDTH;
+	let width = const { fixed_width::<T>() };
 	if width == 0 {
 		for value in values {
 			write_fixed_region(value, &mut []);
@@ -67,7 +67,7 @@ impl<T: FixedWidth> DirectEncode<T> for FixedDirect {
 
 	#[inline(always)]
 	fn measured_len(&self, count: usize) -> usize {
-		count * T::WIDTH
+		count * const { fixed_width::<T>() }
 	}
 
 	#[inline(always)]
@@ -92,7 +92,10 @@ impl<T: FixedWidth> DirectEncode<T> for FixedDirect {
 
 	#[inline(always)]
 	fn write_one(writer: &mut SliceWriter<'_>, value: &T) {
-		write_fixed_region(value, writer.next_slice_mut(T::WIDTH));
+		write_fixed_region(
+			value,
+			writer.next_slice_mut(const { fixed_width::<T>() }),
+		);
 	}
 }
 
@@ -108,7 +111,7 @@ pub struct FixedCursor<'a, T> {
 #[inline]
 pub(super) fn fixed_bytes<T: FixedWidth>(count: usize) -> BinResult<usize> {
 	count
-		.checked_mul(T::WIDTH)
+		.checked_mul(const { fixed_width::<T>() })
 		.ok_or(BinError::LengthOverflow(count as u64))
 }
 
@@ -136,7 +139,7 @@ impl<T: FixedWidth> ColumnCursor for FixedCursor<'_, T> {
 
 	#[inline(always)]
 	fn next_item(&mut self, budget: &mut BinReader<'_>) -> BinResult<T::DeserTarget> {
-		let bytes = self.take_bytes(T::WIDTH)?;
+		let bytes = self.take_bytes(const { fixed_width::<T>() })?;
 		self.decode_slot(bytes, budget)
 	}
 
@@ -148,12 +151,13 @@ impl<T: FixedWidth> ColumnCursor for FixedCursor<'_, T> {
 		row: usize,
 		budget: &mut BinReader<'_>,
 	) -> BinResult<Self::Item> {
-		if T::WIDTH == 0 {
+		let width = const { fixed_width::<T>() };
+		if width == 0 {
 			return self.next_item(budget);
 		}
-		let slot = self.bytes.chunks_exact(T::WIDTH).nth(row).ok_or(
+		let slot = self.bytes.chunks_exact(width).nth(row).ok_or(
 			BinError::UnexpectedEof {
-				needed: T::WIDTH,
+				needed: width,
 				remaining: 0,
 			},
 		)?;
@@ -166,7 +170,7 @@ impl<T: FixedWidth> ColumnCursor for FixedCursor<'_, T> {
 		count: usize,
 		budget: &mut BinReader<'_>,
 	) -> BinResult<Vec<Self::Item>> {
-		if T::WIDTH == 0 {
+		if const { fixed_width::<T>() == 0 } {
 			return collect_cursor(self, count, budget);
 		}
 		let payload = self.take_bytes(fixed_bytes::<T>(count)?)?;
@@ -192,11 +196,12 @@ fn decode_slots<T: FixedWidth>(
 	mut out: Vec<T::DeserTarget>,
 	decode: impl Fn(&[u8]) -> BinResult<T::DeserTarget>,
 ) -> BinResult<Vec<T::DeserTarget>> {
+	let width = const { fixed_width::<T>() };
 	// Plain pushes let LLVM copy expanded rows (e.g. packed booleans)
 	// in whole words. Keep the capacity proof for compact slots.
-	for slot in payload.chunks_exact(T::WIDTH) {
+	for slot in payload.chunks_exact(width) {
 		let value = decode(slot)?;
-		if const { size_of::<T::DeserTarget>() <= T::WIDTH.saturating_mul(4) }
+		if const { size_of::<T::DeserTarget>() <= fixed_width::<T>().saturating_mul(4) }
 			&& out.len() == out.capacity()
 		{
 			return Err(BinError::LengthOverflow(count as u64));
@@ -262,9 +267,10 @@ impl<T: FixedWidth> SequenceColumnExt<T> for FixedSequenceAlgorithm {
 		count: usize,
 		range: Range<usize>,
 	) -> BinResult<Self::Cursor<'a>> {
+		let width = const { fixed_width::<T>() };
 		let bytes = reader.read_exact(fixed_bytes::<T>(count)?)?;
 		Ok(FixedCursor {
-			bytes: &bytes[range.start * T::WIDTH..range.end * T::WIDTH],
+			bytes: &bytes[range.start * width..range.end * width],
 			remaining_depth: reader.remaining_depth(),
 			use_par: false,
 			_marker: PhantomData,
@@ -286,7 +292,7 @@ impl<T: FixedWidth> SequenceColumnExt<T> for FixedSequenceAlgorithm {
 		T: 'a,
 		I: Iterator<Item = &'a T> + Clone,
 	{
-		count * T::WIDTH
+		count * const { fixed_width::<T>() }
 	}
 
 	#[inline]

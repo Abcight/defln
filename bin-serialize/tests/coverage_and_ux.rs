@@ -3,8 +3,8 @@
 use bin_serialize::{
 	BinError, BinReader, BinReflect, BinReflectError, BinResult, BinSerialize,
 	BinarySequenceAlgorithm, FixedSequenceAlgorithm, FixedWidth,
-	ScanningSequenceAlgorithm, WireWidth, deserialize_vec_element, from_bytes,
-	from_bytes_par, from_bytes_prefix, to_bytes,
+	ScanningSequenceAlgorithm, WireWidth, deserialize_vec_element, fixed_width,
+	from_bytes, from_bytes_par, from_bytes_prefix, to_bytes,
 };
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, LinkedList, VecDeque};
@@ -51,7 +51,7 @@ where
 	T: FixedWidth<DeserTarget = T> + PartialEq + std::fmt::Debug,
 {
 	assert_eq!(T::WIRE_WIDTH, WireWidth::fixed(width));
-	assert_eq!(T::WIDTH, width);
+	assert_eq!(fixed_width::<T>(), width);
 	let bytes = assert_roundtrip_with_len(&value);
 	let mut region = vec![0; width];
 	value.encode_region(&mut region).unwrap();
@@ -1069,8 +1069,6 @@ struct FixedWithDropSkip {
 struct ManualFixedNonZero(u32);
 
 impl FixedWidth for ManualFixedNonZero {
-	const WIDTH: usize = 4;
-
 	fn encode_region(&self, destination: &mut [u8]) -> BinResult<()> {
 		self.0.encode_region(destination)
 	}
@@ -1128,7 +1126,7 @@ fn validated_fixed_sequence_error_positions() {
 		})
 		.collect();
 	let encoded = assert_roundtrip_with_len(&items);
-	let elem_width = FixedWithDropSkip::WIDTH;
+	let elem_width = fixed_width::<FixedWithDropSkip>();
 	assert_eq!(encoded.len(), 1 + items.len() * elem_width);
 
 	// Corrupt the bool byte in every position (0..7: covers 4-element group and remainder)

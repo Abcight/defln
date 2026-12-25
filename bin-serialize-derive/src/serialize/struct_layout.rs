@@ -23,13 +23,12 @@ pub(crate) fn expand_fixed_struct(
 	let active_types: Vec<&Type> = active.iter().map(|f| f.ty).collect();
 	let fixed_sizes: Vec<proc_macro2::TokenStream> = active_types
 		.iter()
-		.map(|ty| quote! { <#ty as #crate_path::FixedWidth>::WIDTH })
+		.map(|ty| quote! { #crate_path::fixed_width::<#ty>() })
 		.collect();
 	let fixed_total = quote! {
 		0usize #(.checked_add(#fixed_sizes).expect("fixed binary size overflows usize"))*
 	};
-	let fixed_total_const =
-		quote! { const { <Self as #crate_path::FixedWidth>::WIDTH } };
+	let fixed_total_const = quote! { const { #crate_path::fixed_width::<Self>() } };
 
 	let serialize_fields = active.iter().map(|field| {
 		let access = field.access(quote! { self });
@@ -85,15 +84,13 @@ pub(crate) fn expand_fixed_struct(
 	let fixed_impl = quote! {
 		#[allow(unused_variables, unused_mut)]
 		impl #impl_generics #crate_path::FixedWidth for #type_ident #ty_generics #where_clause {
-			const WIDTH: usize = #fixed_total;
-
 			#region_methods
 		}
 	};
 
 	Ok(SerializeMethods {
 		sequence_algorithm: quote! { #crate_path::FixedSequenceAlgorithm },
-		wire_width: quote! { #crate_path::WireWidth::fixed(<Self as #crate_path::FixedWidth>::WIDTH) },
+		wire_width: quote! { #crate_path::WireWidth::fixed(#fixed_total) },
 		serialize,
 		serialized_len,
 		skip,
@@ -125,7 +122,7 @@ fn expand_fixed_region_methods(
 			continue;
 		}
 		let ty = field.ty;
-		let size = quote! { const { <#ty as #crate_path::FixedWidth>::WIDTH } };
+		let size = quote! { const { #crate_path::fixed_width::<#ty>() } };
 		let access = field.access(quote! { value });
 		let slot = format_ident!("__bin_field_{}", field.index);
 
@@ -414,7 +411,7 @@ fn expand_parallel_struct_deserialize(
 		if fixed_total.is_some() {
 			scan_fixed_fields.push(quote! {
 				#start = __bin_offset;
-				__bin_offset += <#ty as #crate_path::FixedWidth>::WIDTH;
+				__bin_offset += const { #crate_path::fixed_width::<#ty>() };
 				#end = __bin_offset;
 			});
 		} else {

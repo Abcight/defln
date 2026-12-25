@@ -24,7 +24,7 @@ use crate::algorithms::{
 use crate::api::{
 	BinSerialize, BinaryArrayAlgorithm, BinarySequenceAlgorithm, ColumnCursor,
 	ColumnarSequence, FixedWidth, ParColumnCursor, SequenceColumnExt,
-	check_region_len, decode_fixed_or_var, deserialize_column_scanning,
+	check_region_len, decode_fixed_or_var, deserialize_column_scanning, fixed_width,
 	skip_collection, skip_value_checked,
 };
 use crate::direct::{DirectEncode, Finish, append_reserved_vec};
@@ -57,8 +57,6 @@ macro_rules! impl_zero_width {
 			}
 
 			impl<$($gen)*> FixedWidth for $ty {
-				const WIDTH: usize = 0;
-
 				#[inline]
 				fn encode_region(&self, destination: &mut [u8]) -> BinResult<()> {
 					check_region_len(destination.len(), 0)
@@ -111,11 +109,9 @@ macro_rules! impl_fixed_number {
 			}
 
 			impl FixedWidth for $ty {
-				const WIDTH: usize = size_of::<$ty>();
-
 				#[inline(always)]
 				fn encode_region(&self, destination: &mut [u8]) -> BinResult<()> {
-					check_region_len(destination.len(), Self::WIDTH)?;
+					check_region_len(destination.len(), size_of::<$ty>())?;
 					destination.copy_from_slice(&self.to_le_bytes());
 					Ok(())
 				}
@@ -135,7 +131,7 @@ macro_rules! impl_fixed_number {
 				fn decode_region(bytes: &[u8]) -> BinResult<Self> {
 					let array: [u8; size_of::<$ty>()] = bytes.try_into().map_err(|_| {
 						BinError::InvalidRegionLength {
-							expected: Self::WIDTH,
+							expected: size_of::<$ty>(),
 							actual: bytes.len(),
 						}
 					})?;
@@ -188,8 +184,6 @@ macro_rules! impl_fixed_via {
 			}
 
 			impl FixedWidth for $ty {
-				const WIDTH: usize = <$wire as FixedWidth>::WIDTH;
-
 				#[inline]
 				fn encode_region(&self, destination: &mut [u8]) -> BinResult<()> {
 					let $s = self;
@@ -459,14 +453,6 @@ impl<T: BinSerialize, const N: usize> BinSerialize for [T; N] {
 }
 
 impl<T: FixedWidth, const N: usize> FixedWidth for [T; N] {
-	const WIDTH: usize =
-		match <T::ArrayAlgorithm<N> as BinaryArrayAlgorithm<T, N>>::WIRE_WIDTH
-			.as_fixed()
-		{
-			Some(width) => width,
-			None => panic!("fixed array byte width overflows usize"),
-		};
-
 	#[inline]
 	fn encode_region(&self, destination: &mut [u8]) -> BinResult<()> {
 		<T::ArrayAlgorithm<N> as BinaryArrayAlgorithm<T, N>>::encode_region(
@@ -1111,16 +1097,14 @@ macro_rules! impl_double_bound_range {
 			}
 
 			impl<T: FixedWidth> FixedWidth for $ty<T> {
-				const WIDTH: usize = T::WIDTH
-					.checked_mul(2)
-					.expect("fixed range byte width overflows usize");
-
 				#[inline]
 				fn encode_region(&self, destination: &mut [u8]) -> BinResult<()> {
-					check_region_len(destination.len(), Self::WIDTH)?;
+					let width = const { fixed_width::<Self>() };
+					let half = const { fixed_width::<T>() };
+					check_region_len(destination.len(), width)?;
 					let $s = self;
-					($start).encode_region(&mut destination[..T::WIDTH])?;
-					($end).encode_region(&mut destination[T::WIDTH..])
+					($start).encode_region(&mut destination[..half])?;
+					($end).encode_region(&mut destination[half..])
 				}
 
 				#[inline]
@@ -1130,9 +1114,11 @@ macro_rules! impl_double_bound_range {
 					remaining_depth: u32,
 					par: bool,
 				) -> BinResult<Self::DeserTarget> {
-					check_region_len(bytes.len(), Self::WIDTH)?;
-					let $a = T::decode_region_in(&bytes[..T::WIDTH], budget, remaining_depth, par)?;
-					let $b = T::decode_region_in(&bytes[T::WIDTH..], budget, remaining_depth, par)?;
+					let width = const { fixed_width::<Self>() };
+					let half = const { fixed_width::<T>() };
+					check_region_len(bytes.len(), width)?;
+					let $a = T::decode_region_in(&bytes[..half], budget, remaining_depth, par)?;
+					let $b = T::decode_region_in(&bytes[half..], budget, remaining_depth, par)?;
 					Ok($ctor)
 				}
 			}
@@ -1181,8 +1167,6 @@ macro_rules! impl_single_bound_range {
 			}
 
 			impl<T: FixedWidth> FixedWidth for $ty<T> {
-				const WIDTH: usize = T::WIDTH;
-
 				#[inline]
 				fn encode_region(&self, destination: &mut [u8]) -> BinResult<()> {
 					self.$field.encode_region(destination)
@@ -1237,8 +1221,6 @@ macro_rules! impl_fixed_composite {
 		}
 
 		impl FixedWidth for $ty {
-			const WIDTH: usize = $width;
-
 			#[inline]
 			fn encode_region(&self, destination: &mut [u8]) -> BinResult<()> {
 				check_region_len(destination.len(), $width)?;
@@ -1430,16 +1412,13 @@ macro_rules! impl_tuple {
 		}
 
 		impl<$($name: FixedWidth),+> FixedWidth for ($($name,)+) {
-			const WIDTH: usize = 0usize
-				$(.checked_add($name::WIDTH).expect("fixed tuple byte width overflows usize"))+;
-
 			#[inline]
 			#[allow(unused_assignments)]
 			fn encode_region(&self, destination: &mut [u8]) -> BinResult<()> {
-				check_region_len(destination.len(), Self::WIDTH)?;
+				check_region_len(destination.len(), const { fixed_width::<Self>() })?;
 				let mut offset = 0usize;
 				$(
-					let end = offset + $name::WIDTH;
+					let end = offset + const { fixed_width::<$name>() };
 					self.$idx.encode_region(&mut destination[offset..end])?;
 					offset = end;
 				)+
@@ -1454,10 +1433,10 @@ macro_rules! impl_tuple {
 				remaining_depth: u32,
 				par: bool,
 			) -> BinResult<Self::DeserTarget> {
-				check_region_len(bytes.len(), Self::WIDTH)?;
+				check_region_len(bytes.len(), const { fixed_width::<Self>() })?;
 				let mut offset = 0usize;
 				Ok(($({
-					let end = offset + $name::WIDTH;
+					let end = offset + const { fixed_width::<$name>() };
 					let val = $name::decode_region_in(&bytes[offset..end], budget, remaining_depth, par)?;
 					offset = end;
 					val

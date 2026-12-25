@@ -152,7 +152,7 @@ pub(super) fn expand_field_accessors_impl(
 		let ty = &field.ty;
 
 		if options.fixed {
-			let target_size = quote! { <#ty as #crate_path::FixedWidth>::WIDTH };
+			let target_size = quote! { #crate_path::fixed_width::<#ty>() };
 			let (offset_expr, method_where) = if use_fixed_offset_table {
 				(
 					quote! { Self::__BIN_FIXED_OFFSETS[#current_active_pos] },
@@ -166,7 +166,7 @@ pub(super) fn expand_field_accessors_impl(
 					.collect();
 				let preceding_sizes: Vec<_> = preceding_types
 					.iter()
-					.map(|t| quote! { <#t as #crate_path::FixedWidth>::WIDTH })
+					.map(|t| quote! { #crate_path::fixed_width::<#t>() })
 					.collect();
 				let mut bound_types = preceding_types;
 				bound_types.push(ty);
@@ -278,7 +278,7 @@ pub(super) fn expand_field_accessors_impl(
 			quote! {
 				__bin_offsets[#pos] = __bin_pos;
 				__bin_pos = __bin_pos
-					.checked_add(<#ty as #crate_path::FixedWidth>::WIDTH)
+					.checked_add(#crate_path::fixed_width::<#ty>())
 					.expect("fixed binary offset overflows usize");
 			}
 		});
