@@ -243,11 +243,22 @@ impl<'a> BinReader<'a> {
 		T::deserialize_par(self)
 	}
 
-	/// Reads a collection length prefix and validates it against remaining
-	/// input bytes and zero-width limits for element type `T`.
+	/// Reads a collection length prefix and checks the minimum payload size
+	/// for the sequence layout of element type `T`.
 	#[inline]
 	pub fn read_collection_len<T: BinSerialize>(&mut self) -> BinResult<SafeCount> {
-		self.read_count::<T::DeserTarget>(T::WIRE_WIDTH)
+		let len = read_seq_count(self, T::WIRE_WIDTH.is_zero())?;
+		let needed = T::SequenceAlgorithm::min_column_bytes(len)
+			.ok_or(BinError::LengthOverflow(len as u64))?;
+		crate::format::ensure_len_at(self.rest(), 0, needed)?;
+		Ok(SafeCount::new(
+			len,
+			bounded_capacity_for::<T::DeserTarget>(
+				len,
+				T::WIRE_WIDTH,
+				self.remaining(),
+			),
+		))
 	}
 
 	pub(crate) fn read_count<T>(&mut self, width: WireWidth) -> BinResult<SafeCount> {

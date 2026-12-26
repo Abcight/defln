@@ -686,6 +686,40 @@ fn standard_arrays_use_their_own_layout() {
 }
 
 #[test]
+fn collection_len_uses_the_element_sequence_layout() {
+	fn check<T: BinSerialize>(values: Vec<T>) {
+		let bytes = values.to_bytes();
+		let mut reader = BinReader::new(&bytes);
+		assert_eq!(
+			reader.read_collection_len::<T>().unwrap().len(),
+			values.len()
+		);
+		assert_eq!(reader.rest(), &bytes[1..]);
+	}
+
+	check(vec![true, false]);
+	check(vec![None::<u32>; 9]);
+	check(vec![(true, false); 9]);
+	check(vec![(); 3]);
+	check(Vec::<String>::new());
+	assert!(
+		BinReader::new(&[9, 0])
+			.read_collection_len::<bool>()
+			.is_err()
+	);
+	assert!(
+		BinReader::new(&[2, 0, 0])
+			.read_collection_len::<u16>()
+			.is_err()
+	);
+	let opts = DecodeOptions::DEFAULT.with_max_zero_width_elements(1);
+	assert_eq!(
+		BinReader::with_options(&[2], opts).read_collection_len::<()>(),
+		Err(BinError::ZeroWidthLimitExceeded)
+	);
+}
+
+#[test]
 fn arrays_primitive_vectors_and_region_contracts() {
 	// Byte vector wire format: count followed by raw bytes.
 	let bytes_vec = vec![3u8, 7, 11];
