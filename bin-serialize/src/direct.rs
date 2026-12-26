@@ -7,7 +7,6 @@
 use crate::format::{encode_varint_u64, serialized_len_prefix, write_len};
 
 /// Safe, disjoint slice of output bytes reserved by [`append_reserved_vec`].
-#[doc(hidden)]
 pub struct OutputRegion<'a> {
 	dst: &'a mut [u8],
 }
@@ -38,7 +37,6 @@ impl<'a> OutputRegion<'a> {
 
 /// Extends `buffer` by `len` bytes and invokes `write` with a splittable
 /// [`OutputRegion`] covering the newly reserved suffix.
-#[doc(hidden)]
 #[inline]
 pub fn append_reserved_vec(
 	buffer: &mut Vec<u8>,
@@ -57,8 +55,25 @@ pub fn append_reserved_vec(
 	});
 }
 
+/// Reserves `payload_len` bytes (plus an optional canonical length prefix for
+/// `count`), writes the prefix when `with_len` is `true`, and invokes `write`
+/// with the newly reserved `OutputRegion`.
+#[inline(always)]
+pub fn write_reserved_with_len(
+	buffer: &mut Vec<u8>,
+	count: usize,
+	with_len: bool,
+	payload_len: usize,
+	write: impl FnOnce(OutputRegion<'_>),
+) {
+	if with_len {
+		buffer.reserve(serialized_len_prefix(count) + payload_len);
+		write_len(buffer, count);
+	}
+	append_reserved_vec(buffer, payload_len, write);
+}
+
 /// Exact-sized sequential writer over a reserved [`OutputRegion`].
-#[doc(hidden)]
 #[derive(Default)]
 pub struct SliceWriter<'a> {
 	dst: &'a mut [u8],
@@ -171,7 +186,6 @@ impl<'a> SliceWriter<'a> {
 /// Uses the fast byte/word path whenever byte-aligned (e.g. standalone `bool`
 /// and `Option` columns tiled in multiples of 64) and buffers partial bytes
 /// seamlessly when nested inside `Vec<bool>`, `Option<bool>`, or `Option<Option<T>>`.
-#[doc(hidden)]
 #[derive(Default)]
 pub struct BitWriter<'a> {
 	dst: SliceWriter<'a>,
@@ -245,7 +259,6 @@ impl Finish for BitWriter<'_> {
 
 /// Compile-time classification of how a column participates in direct scatter
 /// encoding.
-#[doc(hidden)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DirectLayout {
 	/// Not eligible for direct tiled scatter; falls back to `serialize_column`.
@@ -270,7 +283,6 @@ impl DirectLayout {
 
 /// Marker trait for typed direct-column writers that verify exact fill in debug
 /// builds.
-#[doc(hidden)]
 pub trait Finish: Default {
 	fn finish(self);
 }
@@ -283,7 +295,6 @@ impl Finish for SliceWriter<'_> {
 }
 
 /// Typed per-column direct encoder owning its measurement state and matching writer.
-#[doc(hidden)]
 pub trait DirectEncode<T>: Default {
 	type Writer<'a>: Finish;
 	const LAYOUT: DirectLayout;
@@ -345,11 +356,7 @@ pub(crate) fn serialize_direct<'a, T, D, I>(
 		}
 	}
 	let payload_len = measure.measured_len(count);
-	if with_len {
-		buffer.reserve(serialized_len_prefix(count) + payload_len);
-		write_len(buffer, count);
-	}
-	append_reserved_vec(buffer, payload_len, |region| {
+	write_reserved_with_len(buffer, count, with_len, payload_len, |region| {
 		let mut writer = measure.init_writer(region, count);
 		D::write_tile(&mut writer, values, count);
 		writer.finish();
@@ -357,7 +364,6 @@ pub(crate) fn serialize_direct<'a, T, D, I>(
 }
 
 /// Zero-sized fallback encoder for columns that do not support direct scatter.
-#[doc(hidden)]
 #[derive(Default)]
 pub struct Fallback;
 
@@ -394,7 +400,6 @@ impl<T> DirectEncode<T> for Fallback {
 
 /// Measurement state for varint-length-prefixed columns (`String`, `Vec<T>`,
 /// large-tag enums).
-#[doc(hidden)]
 #[derive(Default)]
 pub struct Lengths {
 	pub(crate) total: usize,
@@ -446,7 +451,6 @@ impl Lengths {
 }
 
 /// Typed two-stream writer for length-prefixed columns (`lengths` + `data`).
-#[doc(hidden)]
 #[derive(Default)]
 pub struct LengthWriter<'a, W> {
 	pub(crate) lengths: SliceWriter<'a>,
@@ -463,7 +467,6 @@ impl<W: Finish> Finish for LengthWriter<'_, W> {
 }
 
 /// Typed writer for `Option<T>` columns: presence bitmap + inner direct writer.
-#[doc(hidden)]
 #[derive(Default)]
 pub struct OptionWriter<'a, W> {
 	pub(crate) bitmap: BitWriter<'a>,

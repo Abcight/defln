@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use crate::__private::{
 	ColumnCursor, ColumnarSequence, ParColumnCursor, SequenceColumnExt,
-	check_region_len,
+	begin_columnar_fallback, check_region_len,
 };
 use crate::algorithms::{
 	ByteSequenceAlgorithm, ColumnarOptionAlgorithm, ColumnarResultAlgorithm,
@@ -30,11 +30,9 @@ use crate::api::{
 	decode_fixed_or_var, deserialize_column_scanning, fixed_width, read_seq_count,
 	skip_collection, skip_value_checked,
 };
-use crate::direct::{DirectEncode, Finish, append_reserved_vec};
+use crate::direct::{DirectEncode, Finish, write_reserved_with_len};
 use crate::error::{BinError, BinResult};
-use crate::format::{
-	WireWidth, read_len, reserve_with_hint, serialized_len_prefix, write_len,
-};
+use crate::format::{WireWidth, read_len, serialized_len_prefix, write_len};
 use crate::reader::{BinReader, DecodeOptions};
 
 // ---------------------------------------------------------------------------
@@ -1468,34 +1466,33 @@ macro_rules! impl_tuple {
 						}
 					}
 					let total = 0usize $(+ $col.measured_len(count))+;
-					if with_len {
-						buffer.reserve(serialized_len_prefix(count) + total);
-						write_len(buffer, count);
-					}
-					append_reserved_vec(buffer, total, |mut region| {
-						$(
-							let len_col = $col.measured_len(count);
-							let dst = region.take_prefix(len_col);
-							let mut $col = $col.init_writer(dst, count);
-						)+
-						for chunk in values.chunks(64) {
-							let tile_len = chunk.len();
+					write_reserved_with_len(
+						buffer,
+						count,
+						with_len,
+						total,
+						|mut region| {
 							$(
-								<DirectOf<$name> as DirectEncode<$name>>::write_tile(
-									&mut $col,
-									chunk.iter().map(|item| &item.borrow().$idx),
-									tile_len,
-								);
+								let len_col = $col.measured_len(count);
+								let dst = region.take_prefix(len_col);
+								let mut $col = $col.init_writer(dst, count);
 							)+
-						}
-						$($col.finish();)+
-					});
+							for chunk in values.chunks(64) {
+								let tile_len = chunk.len();
+								$(
+									<DirectOf<$name> as DirectEncode<$name>>::write_tile(
+										&mut $col,
+										chunk.iter().map(|item| &item.borrow().$idx),
+										tile_len,
+									);
+								)+
+							}
+							$($col.finish();)+
+						},
+					);
 					return;
 				}
-				let prefix = if with_len { serialized_len_prefix(count) } else { 0 };
-				let min_payload = <Self as ColumnarSequence>::min_column_bytes(count)
-					.unwrap_or(usize::MAX);
-				reserve_with_hint(buffer, prefix, min_payload, || {
+				begin_columnar_fallback::<Self>(buffer, count, with_len, || {
 					0usize $(.saturating_add(
 						<SeqAlg<$name> as SequenceColumnExt<$name>>::column_size_hint(
 							values.iter().map(|item| &item.borrow().$idx),
@@ -1503,9 +1500,6 @@ macro_rules! impl_tuple {
 						)
 					))+
 				});
-				if with_len {
-					write_len(buffer, count);
-				}
 				$(
 					<SeqAlg<$name> as SequenceColumnExt<$name>>::serialize_column(
 						values.iter().map(|item| &item.borrow().$idx),

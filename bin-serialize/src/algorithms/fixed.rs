@@ -41,7 +41,6 @@ fn write_fixed_region<T: FixedWidth>(value: &T, slot: &mut [u8]) {
 	}
 }
 
-#[doc(hidden)]
 #[derive(Default)]
 pub struct FixedDirect;
 
@@ -90,7 +89,6 @@ impl<T: FixedWidth> DirectEncode<T> for FixedDirect {
 	}
 }
 
-#[doc(hidden)]
 pub struct FixedCursor<'a, T> {
 	bytes: &'a [u8],
 	// The nesting guard used to open this column may have since been dropped.
@@ -316,7 +314,6 @@ pub struct ByteSequenceAlgorithm;
 
 impl sealed::Sealed for ByteSequenceAlgorithm {}
 
-#[doc(hidden)]
 #[derive(Default)]
 pub struct ByteDirect;
 
@@ -363,7 +360,6 @@ impl DirectEncode<u8> for ByteDirect {
 	}
 }
 
-#[doc(hidden)]
 pub struct ByteCursor<'a>(&'a [u8]);
 
 impl ColumnCursor for ByteCursor<'_> {
@@ -680,7 +676,6 @@ pub struct PackedBoolSequenceAlgorithm;
 
 impl sealed::Sealed for PackedBoolSequenceAlgorithm {}
 
-#[doc(hidden)]
 #[derive(Default)]
 pub struct BoolDirect;
 
@@ -715,7 +710,6 @@ impl DirectEncode<bool> for BoolDirect {
 	}
 }
 
-#[doc(hidden)]
 pub struct BitmapCursor<'a> {
 	bytes: &'a [u8],
 	bits: Range<usize>,

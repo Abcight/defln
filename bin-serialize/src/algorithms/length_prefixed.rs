@@ -127,7 +127,6 @@ impl sealed::Sealed for StringCollectionAlgorithm {}
 
 /// Validated string column cursor — UTF-8 is validated on construction so
 /// reading from unvalidated bytes is unrepresentable.
-#[doc(hidden)]
 pub struct StringCursor<'a> {
 	lengths: &'a [u8],
 	all_1byte: bool,
@@ -156,7 +155,6 @@ impl ColumnCursor for StringCursor<'_> {
 /// threads and must be converted into [`StringCursor`] via
 /// [`ParColumnCursor::into_cursor`] (which validates UTF-8) before any strings
 /// can be read.
-#[doc(hidden)]
 pub struct RawStringCursor<'a> {
 	lengths: &'a [u8],
 	all_1byte: bool,
@@ -341,11 +339,8 @@ impl SequenceColumnExt<String> for StringCollectionAlgorithm {
 			cursor,
 			count,
 			wire_bytes,
-			|cursor, mid| cursor.split_at(mid, reader),
-			|raw, chunk_len| {
-				raw.into_cursor()?
-					.take_items(chunk_len, &mut reader.child(&[]))
-			},
+			|cursor, mid, reader| cursor.split_at(mid, reader),
+			|raw, chunk_len, reader| raw.into_cursor()?.take_items(chunk_len, reader),
 		)
 	}
 
@@ -415,7 +410,6 @@ impl sealed::Sealed for ColumnarVecAlgorithm {}
 type SeqAlg<T> = <T as BinSerialize>::SequenceAlgorithm;
 type DirectOf<T> = <SeqAlg<T> as SequenceColumnExt<T>>::Direct;
 
-#[doc(hidden)]
 pub struct VecDirect<T: BinSerialize> {
 	lengths: Lengths,
 	inner: DirectOf<T>,
@@ -504,7 +498,6 @@ impl<T: BinSerialize> DirectEncode<Vec<T>> for VecDirect<T> {
 }
 
 /// Unified cursor for `Vec<T>` columns (both validated and splittable).
-#[doc(hidden)]
 pub struct VecCursor<'a, C> {
 	lengths: &'a [u8],
 	all_1byte: bool,

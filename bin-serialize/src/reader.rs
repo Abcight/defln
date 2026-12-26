@@ -393,9 +393,8 @@ impl<'a> BinReader<'a> {
 		self.budget.charge(Quota::Memory, bytes)
 	}
 
-	#[doc(hidden)]
 	#[inline]
-	pub fn charge_array<T>(&self, count: usize) -> BinResult<()> {
+	pub(crate) fn charge_array<T>(&self, count: usize) -> BinResult<()> {
 		if self.is_memory_unlimited() {
 			return size_of::<T>()
 				.checked_mul(count)
@@ -414,9 +413,8 @@ impl<'a> BinReader<'a> {
 	}
 
 	/// Collect an exact number of rows, charging output storage once up front.
-	#[doc(hidden)]
 	#[inline(always)]
-	pub fn collect_rows<T>(
+	pub(crate) fn collect_rows<T>(
 		&mut self,
 		count: usize,
 		mut read: impl FnMut(usize, &mut Self) -> BinResult<T>,
@@ -467,23 +465,19 @@ impl<'a> BinReader<'a> {
 		Ok(out)
 	}
 
-	/// Charge zero-wire-width element work against the shared counter.
-	#[doc(hidden)]
 	#[inline]
-	pub fn charge_zero_width(&self, len: usize) -> BinResult<()> {
+	pub(crate) fn charge_zero_width(&self, len: usize) -> BinResult<()> {
 		self.budget.charge(Quota::ZeroWidth, len)
 	}
 
-	#[doc(hidden)]
 	#[inline]
-	pub fn charge_zero_width_mut(&mut self, len: usize) -> BinResult<()> {
+	pub(crate) fn charge_zero_width_mut(&mut self, len: usize) -> BinResult<()> {
 		self.budget.charge_mut(Quota::ZeroWidth, len)
 	}
 
 	/// Borrow the same storage and work budgets and inherit the current depth.
-	#[doc(hidden)]
 	#[inline(always)]
-	pub fn child<'b>(&'b self, rest: &'b [u8]) -> BinReader<'b> {
+	pub(crate) fn child<'b>(&'b self, rest: &'b [u8]) -> BinReader<'b> {
 		BinReader {
 			rest,
 			remaining_depth: self.remaining_depth,
@@ -497,9 +491,8 @@ impl<'a> BinReader<'a> {
 	/// Snapshot current remaining limits for a read-only pre-scan pass (such as
 	/// parallel struct field range discovery) so over-budget inputs are rejected
 	/// upfront without double-charging the parent counters during decode.
-	#[doc(hidden)]
 	#[inline(always)]
-	pub fn scan_child<'b>(&'b self, rest: &'b [u8]) -> BinReader<'b> {
+	pub(crate) fn scan_child<'b>(&'b self, rest: &'b [u8]) -> BinReader<'b> {
 		let budget = self
 			.budget
 			.counters()
@@ -513,9 +506,8 @@ impl<'a> BinReader<'a> {
 		}
 	}
 
-	#[doc(hidden)]
 	#[inline(always)]
-	pub fn decode_region<T>(
+	pub(crate) fn decode_region<T>(
 		&self,
 		region: &[u8],
 		remaining_depth: u32,

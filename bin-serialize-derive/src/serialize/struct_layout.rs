@@ -48,7 +48,12 @@ pub(crate) fn expand_fixed_struct(
 			);
 			quote! {
 				let __bin_bytes = reader.read_exact(#fixed_total_const)?;
-				reader.decode_region(__bin_bytes, reader.remaining_depth(), |reader| { #body })
+				#crate_path::__private::decode_region(
+					reader,
+					__bin_bytes,
+					reader.remaining_depth(),
+					|reader| { #body },
+				)
 			}
 		} else {
 			quote! {
@@ -147,7 +152,8 @@ fn expand_fixed_region_methods(
 	let par_dispatch = delegate_par_to_deserialize.then(|| {
 		quote! {
 			if par {
-				return budget.decode_region(
+				return #crate_path::__private::decode_region(
+					budget,
 					bytes,
 					remaining_depth,
 					<Self as #crate_path::BinSerialize>::deserialize_par,
@@ -401,7 +407,7 @@ fn expand_parallel_struct_deserialize(
 			type_ident,
 			quote! { #field_name_lit },
 			ty,
-			quote! { &mut __bin_field_reader },
+			quote! { __bin_field_reader },
 			true,
 			debug_print,
 		);
@@ -433,16 +439,14 @@ fn expand_parallel_struct_deserialize(
 				::std::option::Option::None;
 		});
 		let decode_field = quote! {
-			(|| -> #crate_path::BinResult<#ty> {
-				let mut __bin_field_reader = __bin_parent.child(&__bin_bytes[#start..#end]);
-				let value = #deserialize;
-				if !__bin_field_reader.is_empty() {
-					return ::std::result::Result::Err(#crate_path::BinError::TrailingBytes(
-						__bin_field_reader.remaining(),
-					));
-				}
-				::std::result::Result::Ok(value)
-			})()
+			#crate_path::__private::decode_field_slice(
+				__bin_parent,
+				&__bin_bytes[#start..#end],
+				|__bin_field_reader| {
+					let __bin_value = #deserialize;
+					::std::result::Result::Ok(__bin_value)
+				},
+			)
 		};
 		inline_all.push(quote! {
 			#result = ::std::option::Option::Some(#decode_field);
@@ -507,7 +511,7 @@ fn expand_parallel_struct_deserialize(
 			quote! {
 				let __bin_bytes = reader.rest();
 				let __bin_parent = &*reader;
-				let mut __bin_scan = __bin_parent.scan_child(__bin_bytes);
+				let mut __bin_scan = #crate_path::__private::scan_reader(__bin_parent, __bin_bytes);
 				let __bin_total = __bin_scan.remaining();
 				#(#scan_decls)*
 				#(#scan_fixed_fields)*

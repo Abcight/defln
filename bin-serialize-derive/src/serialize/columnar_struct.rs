@@ -167,20 +167,21 @@ fn emit_direct_serialize(crate_path: &Path, cols: &[ColumnField<'_>]) -> TokenSt
 			}
 			let mut __bin_total = 0usize;
 			#(#measured_lens)*
-			if with_len {
-				let __bin_prefix = #crate_path::__private::serialized_len_prefix(__bin_count);
-				buffer.reserve(__bin_prefix + __bin_total);
-				#crate_path::__private::write_len(buffer, __bin_count);
-			}
-			#crate_path::__private::append_reserved_vec(buffer, __bin_total, |mut __bin_region| {
-				#(#writer_decls)*
-				#writer_inits
-				for __bin_chunk in values.chunks(64) {
-					let __bin_tile_len = __bin_chunk.len();
-					#(#tile_writes)*
-				}
-				#(#writer_finishes)*
-			});
+			#crate_path::__private::write_reserved_with_len(
+				buffer,
+				__bin_count,
+				with_len,
+				__bin_total,
+				|mut __bin_region| {
+					#(#writer_decls)*
+					#writer_inits
+					for __bin_chunk in values.chunks(64) {
+						let __bin_tile_len = __bin_chunk.len();
+						#(#tile_writes)*
+					}
+					#(#writer_finishes)*
+				},
+			);
 			return;
 		}
 	}
@@ -227,7 +228,7 @@ fn emit_deserialize_par_body(
 			#(#decls)*
 			#opens
 			#unwraps
-			reader.collect_rows(count, |__bin_row, reader| {
+			#crate_path::__private::collect_rows(reader, count, |__bin_row, reader| {
 				::std::result::Result::Ok(#build_from_cursors)
 			})
 		};
@@ -302,13 +303,13 @@ fn emit_deserialize_par_body(
 			(#(#cursors,)*),
 			count,
 			__bin_wire_bytes,
-			|(#(#cursors,)*), __bin_mid| {
+			|(#(#cursors,)*), __bin_mid, reader| {
 				#(#splits)*
 				::std::result::Result::Ok(((#(#lefts,)*), (#(#rights,)*)))
 			},
-			|(#(#cursors,)*), __bin_n| {
+			|(#(#cursors,)*), __bin_n, reader| {
 				#(#into_cursors)*
-				reader.child(&[]).collect_rows(__bin_n, |__bin_row, reader| {
+				#crate_path::__private::collect_rows(reader, __bin_n, |__bin_row, reader| {
 					::std::result::Result::Ok(#row_expr)
 				})
 			},
@@ -361,7 +362,6 @@ pub(crate) fn expand_reordered_struct_columnar(
 	let build_from_par_vals = construct_self(kind, &par_build_inits);
 
 	let min_bytes = min_column_bytes_expr(crate_path, active.iter().map(|f| f.ty));
-	let direct_ser = emit_direct_serialize(crate_path, &cols);
 	let size_hints = cols.iter().map(|c| {
 		let (ext, map) = (&c.col_ext, &c.borrow_map);
 		quote! {
@@ -418,6 +418,7 @@ pub(crate) fn expand_reordered_struct_columnar(
 			}
 		}
 	} else {
+		let direct_ser = emit_direct_serialize(crate_path, &cols);
 		quote! {
 			let __bin_count = values.len();
 			if __bin_count == 0 {
@@ -427,23 +428,16 @@ pub(crate) fn expand_reordered_struct_columnar(
 				return;
 			}
 			#direct_ser
-			let __bin_prefix = if with_len {
-				#crate_path::__private::serialized_len_prefix(__bin_count)
-			} else {
-				0usize
-			};
-			let __bin_min_needed = __bin_prefix.saturating_add(
-				<Self as #crate_path::__private::ColumnarSequence>::min_column_bytes(__bin_count)
-					.unwrap_or(usize::MAX),
+			#crate_path::__private::begin_columnar_fallback::<Self>(
+				buffer,
+				__bin_count,
+				with_len,
+				|| {
+					let mut __bin_total_hint = 0usize;
+					#(#size_hints)*
+					__bin_total_hint
+				},
 			);
-			if buffer.capacity() - buffer.len() < __bin_min_needed {
-				let mut __bin_total_hint = 0usize;
-				#(#size_hints)*
-				buffer.reserve(__bin_prefix.saturating_add(__bin_total_hint));
-			}
-			if with_len {
-				#crate_path::__private::write_len(buffer, __bin_count);
-			}
 			#fallback_ser
 		}
 	};
@@ -491,9 +485,11 @@ pub(crate) fn expand_reordered_struct_columnar(
 				#(#cursor_decls)*
 				#cursor_opens
 				#cursor_unwraps
-				reader.collect_rows(__bin_range.len(), |__bin_row, reader| {
-					::std::result::Result::Ok(#build_from_cursors)
-				})
+				#crate_path::__private::collect_rows(
+					reader,
+					__bin_range.len(),
+					|__bin_row, reader| ::std::result::Result::Ok(#build_from_cursors),
+				)
 			}
 
 			fn deserialize_column_par(

@@ -340,13 +340,14 @@ pub(super) fn expand_field_accessors_impl(
 			fn __bin_prepare_column(
 				reader: &mut #crate_path::BinReader<'_>,
 			) -> #crate_path::BinResult<usize> {
-				let count = #crate_path::__private::read_len(reader)?;
+				let count = #crate_path::__private::read_seq_count(
+					reader,
+					const { #zero_width },
+				)?;
 				if count == 0 {
 					return ::std::result::Result::Ok(0);
 				}
-				if const { #zero_width } {
-					reader.charge_zero_width_mut(count)?;
-				} else {
+				if const { !(#zero_width) } {
 					let needed = (|| #min_bytes)()
 						.ok_or(#crate_path::BinError::LengthOverflow(count as u64))?;
 					#crate_path::__private::ensure_len_at(reader.rest(), 0, needed)?;

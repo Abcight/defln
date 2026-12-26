@@ -422,20 +422,22 @@ fn emit_enum_direct_serialize(
 			}
 			let mut __bin_total: usize = __bin_tag_len;
 			#(#len_decls)*
-			if with_len {
-				let __bin_prefix = #crate_path::__private::serialized_len_prefix(__bin_count);
-				buffer.reserve(__bin_prefix + __bin_total);
-				#crate_path::__private::write_len(buffer, __bin_count);
-			}
-			#crate_path::__private::append_reserved_vec(buffer, __bin_total, |mut __bin_region| {
-				let mut __bin_tag_writer = __bin_region.take_prefix(__bin_tag_len).into_writer();
-				#(#writer_inits)*
-				for __bin_raw in values {
-					#match_scatter
-				}
-				__bin_tag_writer.finish();
-				#(#writer_finishes)*
-			});
+			#crate_path::__private::write_reserved_with_len(
+				buffer,
+				__bin_count,
+				with_len,
+				__bin_total,
+				|mut __bin_region| {
+					let mut __bin_tag_writer =
+						__bin_region.take_prefix(__bin_tag_len).into_writer();
+					#(#writer_inits)*
+					for __bin_raw in values {
+						#match_scatter
+					}
+					__bin_tag_writer.finish();
+					#(#writer_finishes)*
+				},
+			);
 			return;
 		}
 	}

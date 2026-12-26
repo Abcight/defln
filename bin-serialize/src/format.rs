@@ -228,7 +228,7 @@ pub(crate) fn read_varint_u64_slice(bytes: &mut &[u8]) -> BinResult<u64> {
 }
 
 #[inline(always)]
-pub fn read_len(reader: &mut BinReader<'_>) -> BinResult<usize> {
+pub(crate) fn read_len(reader: &mut BinReader<'_>) -> BinResult<usize> {
 	read_varint_slice(reader.rest_mut())
 }
 

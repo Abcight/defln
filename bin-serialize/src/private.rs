@@ -15,14 +15,69 @@ pub use crate::algorithms::{
 	PackedBoolArrayAlgorithm, PackedBoolSequenceAlgorithm, StringCollectionAlgorithm,
 	UnitEnumSequenceAlgorithm, read_enum_tags_and_tally,
 };
-pub use crate::direct::{
-	DirectEncode, DirectLayout, Finish, OutputRegion, SliceWriter,
-	append_reserved_vec,
-};
+pub use crate::api::read_seq_count;
+pub use crate::direct::{DirectEncode, Finish, write_reserved_with_len};
 pub use crate::format::{
-	ensure_len_at, read_len, read_varint_u32, serialized_len_prefix,
-	serialized_varint_u64_len, write_len, write_varint_u64,
+	ensure_len_at, read_varint_u32, serialized_len_prefix, serialized_varint_u64_len,
+	write_len, write_varint_u64,
 };
+
+#[inline(always)]
+pub fn collect_rows<T>(
+	reader: &mut BinReader<'_>,
+	count: usize,
+	read: impl FnMut(usize, &mut BinReader<'_>) -> BinResult<T>,
+) -> BinResult<Vec<T>> {
+	reader.collect_rows(count, read)
+}
+
+#[inline(always)]
+pub fn scan_reader<'a>(parent: &'a BinReader<'_>, rest: &'a [u8]) -> BinReader<'a> {
+	parent.scan_child(rest)
+}
+
+#[inline(always)]
+pub fn decode_region<T>(
+	reader: &BinReader<'_>,
+	region: &[u8],
+	remaining_depth: u32,
+	decode: impl FnOnce(&mut BinReader<'_>) -> BinResult<T>,
+) -> BinResult<T> {
+	reader.decode_region(region, remaining_depth, decode)
+}
+
+#[inline(always)]
+pub fn decode_field_slice<T>(
+	parent: &BinReader<'_>,
+	slice: &[u8],
+	decode: impl FnOnce(&mut BinReader<'_>) -> BinResult<T>,
+) -> BinResult<T> {
+	let mut reader = parent.child(slice);
+	let value = decode(&mut reader)?;
+	if !reader.is_empty() {
+		return Err(BinError::TrailingBytes(reader.remaining()));
+	}
+	Ok(value)
+}
+
+#[inline]
+pub fn begin_columnar_fallback<T: ColumnarSequence>(
+	buffer: &mut Vec<u8>,
+	count: usize,
+	with_len: bool,
+	hint: impl FnOnce() -> usize,
+) {
+	let prefix = if with_len {
+		serialized_len_prefix(count)
+	} else {
+		0
+	};
+	let min_payload = T::min_column_bytes(count).unwrap_or(usize::MAX);
+	crate::format::reserve_with_hint(buffer, prefix, min_payload, hint);
+	if with_len {
+		write_len(buffer, count);
+	}
+}
 
 #[inline]
 pub fn check_region_len(actual: usize, expected: usize) -> BinResult<()> {
@@ -358,7 +413,7 @@ pub(crate) const PARALLEL_MIN_WIRE_BYTES: usize = 128 * 1024;
 /// the parallelism threshold; otherwise decodes sequentially in a single allocation.
 #[inline]
 pub fn decode_column_cursor_par<C, T, S, D>(
-	reader: &BinReader<'_>,
+	reader: &mut BinReader<'_>,
 	cursor: C,
 	count: usize,
 	wire_bytes: usize,
@@ -368,8 +423,8 @@ pub fn decode_column_cursor_par<C, T, S, D>(
 where
 	C: Send,
 	T: Send,
-	S: Fn(C, usize) -> BinResult<(C, C)> + Sync,
-	D: Fn(C, usize) -> BinResult<Vec<T>> + Sync,
+	S: Fn(C, usize, &BinReader<'_>) -> BinResult<(C, C)> + Sync,
+	D: Fn(C, usize, &mut BinReader<'_>) -> BinResult<Vec<T>> + Sync,
 {
 	#[cfg(feature = "parallel")]
 	if count >= 512 && wire_bytes >= PARALLEL_MIN_WIRE_BYTES {
@@ -386,16 +441,19 @@ where
 				let mut remaining = cursor;
 				let mut rows = count;
 				while rows > chunk_size {
-					let (left, right) = split(remaining, chunk_size)?;
+					let (left, right) = split(remaining, chunk_size, reader)?;
 					chunks.push((left, chunk_size));
 					remaining = right;
 					rows -= chunk_size;
 				}
 				chunks.push((remaining, rows));
 
+				let parent = &*reader;
 				let parts = chunks
 					.into_par_iter()
-					.map(|(chunk, len)| decode_chunk(chunk, len))
+					.map(|(chunk, len)| {
+						decode_chunk(chunk, len, &mut parent.child(&[]))
+					})
 					.collect::<BinResult<Vec<_>>>()?;
 				let mut out = reader.alloc_vec(count)?;
 				for part in parts {
@@ -406,8 +464,8 @@ where
 		}
 	}
 	#[cfg(not(feature = "parallel"))]
-	let _ = (reader, wire_bytes, split);
-	decode_chunk(cursor, count)
+	let _ = (wire_bytes, split);
+	decode_chunk(cursor, count, reader)
 }
 
 pub mod par {

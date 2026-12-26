@@ -203,6 +203,10 @@ pub trait FixedWidth: BinSerialize {
 		Self::decode_region_in(bytes, &reader, reader.remaining_depth(), false)
 	}
 
+	// TODO(release): public API leak — resolve this `#[doc(hidden)]` trait method
+	// before release. Sequence decoding currently relies on it to avoid LLVM SROA
+	// splitting `align == 1` types (e.g. bit-packed `[bool; N]` structs) across
+	// `Result<T, BinError>` when going through `BinReader::decode_region`.
 	/// Decode an already delimited slot with the enclosing reader's limits.
 	/// Derived fixed structs forward this context to each field by offset.
 	#[doc(hidden)]
@@ -340,7 +344,7 @@ pub(crate) fn skip_collection(
 }
 
 #[inline]
-pub(crate) fn read_seq_count(
+pub fn read_seq_count(
 	reader: &mut BinReader<'_>,
 	is_zero_width: bool,
 ) -> BinResult<usize> {
@@ -510,6 +514,8 @@ pub trait BinaryArrayAlgorithm<T: BinSerialize, const N: usize> {
 		encode_fixed_region(destination, expected, |buf| Self::serialize(values, buf))
 	}
 
+	// TODO(release): public API leak — resolve alongside `FixedWidth::decode_region_in`
+	// before release.
 	#[doc(hidden)]
 	#[inline]
 	fn decode_region_in(

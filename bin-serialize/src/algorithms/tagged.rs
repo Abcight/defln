@@ -79,7 +79,6 @@ impl sealed::Sealed for ColumnarOptionAlgorithm {}
 type SeqAlg<T> = <T as BinSerialize>::SequenceAlgorithm;
 type DirectOf<T> = <SeqAlg<T> as SequenceColumnExt<T>>::Direct;
 
-#[doc(hidden)]
 pub struct OptionDirect<T: BinSerialize> {
 	some_count: usize,
 	inner: DirectOf<T>,
@@ -169,7 +168,6 @@ impl<T: BinSerialize> DirectEncode<Option<T>> for OptionDirect<T> {
 }
 
 /// Unified cursor for `Option<T>` columns (both validated and splittable).
-#[doc(hidden)]
 pub struct OptionCursor<'a, C> {
 	bitmap: BitmapCursor<'a>,
 	inner: Option<C>,
@@ -498,7 +496,6 @@ pub struct ColumnarResultAlgorithm;
 impl sealed::Sealed for ColumnarResultAlgorithm {}
 
 /// Unified cursor for `Result<T, E>` columns (both validated and splittable).
-#[doc(hidden)]
 pub struct ResultCursor<'a, OkC, ErrC> {
 	bitmap: BitmapCursor<'a>,
 	ok: Option<OkC>,
@@ -801,7 +798,6 @@ impl<T: BinSerialize, E: BinSerialize> BinarySequenceAlgorithm<Result<T, E>>
 // ---------------------------------------------------------------------------
 
 /// Iterator over a validated enum tag column (`1`-byte fast path or QUIC varints).
-#[doc(hidden)]
 pub struct EnumTagIter<'a, const ALL_1BYTE: bool> {
 	bytes: &'a [u8],
 	remaining: usize,
@@ -849,7 +845,6 @@ fn diagnose_invalid_1byte_tag(
 
 /// Reads and validates `count` enum discriminant tags from `reader`, returning
 /// the raw tag byte slice and per-variant counts.
-#[doc(hidden)]
 #[inline]
 pub fn read_enum_tags_and_tally<'a, const V: usize, const ALL_1BYTE: bool>(
 	reader: &mut BinReader<'a>,
@@ -939,7 +934,6 @@ fn validate_unit_enum_tags<T: UnitEnumColumn>(
 	Ok(slice.len() - tags.len())
 }
 
-#[doc(hidden)]
 pub struct UnitEnumDirect<T: UnitEnumColumn> {
 	extra_bytes: usize,
 	_marker: PhantomData<fn() -> T>,
@@ -1022,7 +1016,6 @@ impl<T: UnitEnumColumn> DirectEncode<T> for UnitEnumDirect<T> {
 }
 
 /// Validated unit-enum column cursor storing exact tag bytes.
-#[doc(hidden)]
 pub struct UnitEnumCursor<'a, T> {
 	tags: &'a [u8],
 	all_1byte: bool,
