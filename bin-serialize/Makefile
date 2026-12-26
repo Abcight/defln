@@ -1,10 +1,19 @@
-.PHONY: bench release perf perf-cache
+.PHONY: bench release perf perf-cache book book-serve book-test
 
 bench:
 	cargo bench
 
 release:
 	cargo build --release
+
+book:
+	mdbook build book
+
+book-serve:
+	mdbook serve book --open
+
+book-test:
+	cargo test --doc --all-features
 
 # Local Linux profiling helpers (require `perf` and `hotspot`).
 perf:

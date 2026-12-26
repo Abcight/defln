@@ -1,0 +1,3 @@
+# Manual Implementations & Algorithms
+
+> **TODO:** Expand this chapter with a complete custom `BinSerialize` example. Discourage the user from manual impls, but show tricks that make it manageable. Explain the contracts and invariants that manual impls should uphold. Explain that breaking a contract isn't `unsafe`, but may introduce silent failures and incorrect deserialization paths into the project.

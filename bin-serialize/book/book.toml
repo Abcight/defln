@@ -1,0 +1,15 @@
+[book]
+title = "The bin-serialize Book"
+authors = ["Igor Bunar"]
+language = "en"
+src = "src"
+
+[build]
+build-dir = "book"
+
+[rust]
+edition = "2024"
+
+[output.html]
+git-repository-url = "https://maws.gay/abcight/defln"
+edit-url-template = "https://maws.gay/abcight/defln/src/branch/master/bin-serialize/book/{path}"

@@ -156,3 +156,7 @@ pub use reader::{
 #[doc(hidden)]
 #[path = "private.rs"]
 pub mod __private;
+
+#[cfg(doctest)]
+#[path = "../book/doctests.rs"]
+mod book_doctests;
