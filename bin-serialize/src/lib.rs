@@ -47,9 +47,10 @@
 //!   canonical encodings on decode.
 //! - **Enums**: single values and `Vec<Enum>` sequences both encode each
 //!   variant's discriminant tag as a canonical QUIC varint (`1` byte for tags
-//!   `0..=63`). Adding new variants never changes the tag encoding of
-//!   previously written variants, making `Vec<VersionedEnum>` naturally
-//!   forward-compatible.
+//!   `0..=63`). A sequence groups payload columns by variant in declaration
+//!   order. To read historical bytes, preserve existing tags, field layouts
+//!   and the relative order of payload variants, even with explicit tags.
+//!   Appending new variants preserves those properties.
 //! - **Columnar sequences**: `Vec<String>`, `Vec<Option<T>>`, `Vec<Result<T, E>>`,
 //!   `Vec<Vec<T>>`, and derived non-fixed struct/enum/tuple sequences store
 //!   fields in contiguous columns for cache-friendly encoding/decoding and

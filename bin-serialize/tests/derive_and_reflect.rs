@@ -303,6 +303,39 @@ fn struct_layouts_fixed_reordered_skipped_and_accessors() {
 }
 
 #[test]
+fn enum_payload_columns_follow_declaration_order_even_with_explicit_tags() {
+	#[derive(Debug, PartialEq, BinSerialize)]
+	#[repr(u8)]
+	enum Old {
+		A(u8) = 2,
+		B(u8) = 1,
+	}
+	#[derive(Debug, PartialEq, BinSerialize)]
+	#[repr(u8)]
+	enum Extended {
+		A(u8) = 2,
+		Added(u16) = 64,
+		B(u8) = 1,
+	}
+	#[derive(Debug, PartialEq, BinSerialize)]
+	#[repr(u8)]
+	enum Reordered {
+		B(u8) = 1,
+		A(u8) = 2,
+	}
+
+	let historical = [2, 2, 1, 7, 9];
+	assert_eq!(vec![Old::A(7), Old::B(9)].to_bytes(), historical);
+	let extended = vec![Extended::A(7), Extended::B(9)];
+	assert_eq!(extended.to_bytes(), historical);
+	assert_eq!(Vec::<Extended>::from_bytes(&historical), Ok(extended));
+	assert_eq!(
+		vec![Reordered::A(7), Reordered::B(9)].to_bytes(),
+		[2, 2, 1, 9, 7]
+	);
+}
+
+#[test]
 fn enums_unit_columns_versioning_and_forward_compatibility() {
 	// Explicit & auto-incrementing discriminants + invalid tag rejection.
 	#[repr(u32)]

@@ -27,6 +27,8 @@ use syn::{DeriveInput, parse_macro_input};
 /// - **Enums**: serialize a canonical QUIC varint discriminant tag (`1` byte
 ///   for tags `0..=63`, starting at `0` and honoring explicit `u32`
 ///   discriminants) followed by variant fields in declaration order.
+///   Sequences group payload columns in variant declaration order. Preserve
+///   that order as well as existing tags when evolving a schema.
 ///
 /// # Attributes
 ///
