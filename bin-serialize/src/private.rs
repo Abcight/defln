@@ -31,9 +31,31 @@ pub fn collect_rows<T>(
 	reader.collect_rows(count, read)
 }
 
-#[inline(always)]
-pub fn scan_reader<'a>(parent: &'a BinReader<'_>, rest: &'a [u8]) -> BinReader<'a> {
-	parent.scan_child(rest)
+/// Field discovery can skip values on a budget snapshot. Materialization
+/// must use a child of the original reader to share cumulative charges.
+///
+/// ```compile_fail,E0599
+/// use bin_serialize::{BinReader, __private::Scan};
+/// let parent = BinReader::new(&[1, 65]);
+/// Scan::new(&parent).read::<String>().unwrap();
+/// ```
+pub struct Scan<'a>(BinReader<'a>);
+
+impl<'a> Scan<'a> {
+	#[inline(always)]
+	pub fn new(parent: &'a BinReader<'_>) -> Self {
+		Self(parent.scan_child())
+	}
+
+	#[inline(always)]
+	pub fn remaining(&self) -> usize {
+		self.0.remaining()
+	}
+
+	#[inline(always)]
+	pub fn skip<T: BinSerialize>(&mut self) -> BinResult<()> {
+		T::skip(&mut self.0)
+	}
 }
 
 #[inline(always)]

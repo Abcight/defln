@@ -4,7 +4,7 @@ use syn::{Data, DeriveInput, Fields, Type};
 use crate::attrs::{SerializeTypeOptions, serialize_field_options};
 use crate::bounds::{add_accessor_bounds, fixed_accessor_method_where};
 
-use super::columnar_struct::{fields_zero_width, min_column_bytes_expr};
+use super::columnar_struct::{min_column_bytes_expr, reordered_wire_width};
 use super::{field_is_fixed, fixed_width_expr};
 
 fn vis_path_segments(path: &syn::Path) -> Vec<String> {
@@ -293,8 +293,8 @@ pub(super) fn expand_field_accessors_impl(
 			};
 		}
 	} else if !options.fixed {
-		let zero_width =
-			fields_zero_width(crate_path, active_fields.iter().map(|(_, ty)| *ty));
+		let width =
+			reordered_wire_width(crate_path, active_fields.iter().map(|(_, ty)| *ty));
 		let min_bytes = min_column_bytes_expr(
 			crate_path,
 			active_fields.iter().map(|(_, ty)| *ty),
@@ -340,14 +340,12 @@ pub(super) fn expand_field_accessors_impl(
 			fn __bin_prepare_column(
 				reader: &mut #crate_path::BinReader<'_>,
 			) -> #crate_path::BinResult<usize> {
-				let count = #crate_path::__private::read_seq_count(
-					reader,
-					const { #zero_width },
-				)?;
+				let width = const { #width };
+				let count = #crate_path::__private::read_seq_count(reader, width)?;
 				if count == 0 {
 					return ::std::result::Result::Ok(0);
 				}
-				if const { !(#zero_width) } {
+				if !width.is_zero() {
 					let needed = (|| #min_bytes)()
 						.ok_or(#crate_path::BinError::LengthOverflow(count as u64))?;
 					#crate_path::__private::ensure_len_at(reader.rest(), 0, needed)?;

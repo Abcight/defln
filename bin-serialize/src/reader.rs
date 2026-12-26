@@ -300,6 +300,15 @@ impl SafeCount {
 ///
 /// Restores the reader's remaining depth automatically on drop (including early
 /// `?` returns).
+///
+/// ```compile_fail,unused_must_use
+/// #![deny(unused_must_use)]
+/// use bin_serialize::BinReader;
+/// let mut reader = BinReader::with_max_depth(&[0], 1);
+/// reader.enter_nested().unwrap();
+/// reader.read::<Vec<u8>>().unwrap();
+/// ```
+#[must_use = "decode through the guard to retain the nested depth"]
 pub struct DepthGuard<'r, 'a> {
 	reader: &'r mut BinReader<'a>,
 }
@@ -495,7 +504,7 @@ impl<'a> BinReader<'a> {
 	/// parallel struct field range discovery) so over-budget inputs are rejected
 	/// upfront without double-charging the parent counters during decode.
 	#[inline(always)]
-	pub(crate) fn scan_child<'b>(&'b self, rest: &'b [u8]) -> BinReader<'b> {
+	pub(crate) fn scan_child(&self) -> BinReader<'_> {
 		let budget = self
 			.budget
 			.counters()
@@ -503,7 +512,7 @@ impl<'a> BinReader<'a> {
 				Budget::Local(counters.snapshot())
 			});
 		BinReader {
-			rest,
+			rest: self.rest,
 			remaining_depth: self.remaining_depth,
 			budget,
 		}

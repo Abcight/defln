@@ -247,7 +247,7 @@ impl<'a> BinReader<'a> {
 	/// for the sequence layout of element type `T`.
 	#[inline]
 	pub fn read_collection_len<T: BinSerialize>(&mut self) -> BinResult<SafeCount> {
-		let len = read_seq_count(self, T::WIRE_WIDTH.is_zero())?;
+		let len = read_seq_count(self, T::WIRE_WIDTH)?;
 		let needed = T::SequenceAlgorithm::min_column_bytes(len)
 			.ok_or(BinError::LengthOverflow(len as u64))?;
 		crate::format::ensure_len_at(self.rest(), 0, needed)?;
@@ -262,7 +262,7 @@ impl<'a> BinReader<'a> {
 	}
 
 	pub(crate) fn read_count<T>(&mut self, width: WireWidth) -> BinResult<SafeCount> {
-		let len = read_seq_count(self, width.is_zero())?;
+		let len = read_seq_count(self, width)?;
 		ensure_min_wire_bytes(self.rest(), len, width)?;
 		Ok(SafeCount::new(
 			len,
@@ -352,17 +352,23 @@ pub(crate) fn skip_collection(
 	skip: impl Fn(&mut BinReader<'_>) -> BinResult<()>,
 ) -> BinResult<()> {
 	let mut reader = reader.enter_nested()?;
-	let count = read_seq_count(&mut reader, width.is_zero())?;
+	let count = read_seq_count(&mut reader, width)?;
 	skip_items(&mut reader, count, width, skip)
 }
 
+/// Charge zero-width work from the same layout used to decode elements.
+///
+/// ```compile_fail,E0308
+/// use bin_serialize::{BinReader, __private::read_seq_count};
+/// read_seq_count(&mut BinReader::new(&[2]), false).unwrap();
+/// ```
 #[inline]
 pub fn read_seq_count(
 	reader: &mut BinReader<'_>,
-	is_zero_width: bool,
+	width: WireWidth,
 ) -> BinResult<usize> {
 	let count = read_len(reader)?;
-	if is_zero_width {
+	if width.is_zero() {
 		reader.charge_zero_width_mut(count)?;
 	}
 	Ok(count)
@@ -430,21 +436,21 @@ pub trait BinarySequenceAlgorithm<T: BinSerialize>: SequenceColumnExt<T> {
 	#[inline]
 	fn skip(reader: &mut BinReader<'_>) -> BinResult<()> {
 		let mut reader = reader.enter_nested()?;
-		let count = read_seq_count(&mut reader, const { T::WIRE_WIDTH.is_zero() })?;
+		let count = read_seq_count(&mut reader, T::WIRE_WIDTH)?;
 		Self::skip_column(&mut reader, count)
 	}
 
 	#[inline]
 	fn deserialize(reader: &mut BinReader<'_>) -> BinResult<Vec<T::DeserTarget>> {
 		let mut reader = reader.enter_nested()?;
-		let count = read_seq_count(&mut reader, const { T::WIRE_WIDTH.is_zero() })?;
+		let count = read_seq_count(&mut reader, T::WIRE_WIDTH)?;
 		Self::deserialize_column(&mut reader, count)
 	}
 
 	#[inline]
 	fn deserialize_par(reader: &mut BinReader<'_>) -> BinResult<Vec<T::DeserTarget>> {
 		let mut reader = reader.enter_nested()?;
-		let count = read_seq_count(&mut reader, const { T::WIRE_WIDTH.is_zero() })?;
+		let count = read_seq_count(&mut reader, T::WIRE_WIDTH)?;
 		Self::deserialize_column_par(&mut reader, count)
 	}
 
@@ -461,7 +467,7 @@ pub trait BinarySequenceAlgorithm<T: BinSerialize>: SequenceColumnExt<T> {
 	) -> BinResult<T::DeserTarget> {
 		let mut reader = BinReader::with_options(bytes, options);
 		let mut reader = reader.enter_nested()?;
-		let count = read_seq_count(&mut reader, const { T::WIRE_WIDTH.is_zero() })?;
+		let count = read_seq_count(&mut reader, T::WIRE_WIDTH)?;
 		if index >= count {
 			return Err(BinError::IndexOutOfBounds { index, len: count });
 		}

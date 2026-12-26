@@ -944,7 +944,7 @@ impl_seq_collection!(
 	where [T: BinSerialize]
 	deserialize = |reader, par| {
 		let mut reader = reader.enter_nested()?;
-		let count = read_seq_count(&mut reader, const { T::WIRE_WIDTH.is_zero() })?;
+		let count = read_seq_count(&mut reader, T::WIRE_WIDTH)?;
 		deserialize_column_scanning::<T>(&mut reader, count, par).map(VecDeque::from)
 	}
 );

@@ -10,18 +10,24 @@ use super::{
 	StructField, StructKind, construct_self, emit_wire_order, field_is_fixed,
 };
 
-/// Evaluates whether every active field has `BinSerialize::WIRE_WIDTH.is_zero()`.
+/// Classifies the scalar width of a reordered struct.
 ///
 /// Computed over active field types rather than `<Self as BinSerialize>` so
 /// accessors work even when skipped fields do not implement `Default`.
-pub(super) fn fields_zero_width<'a>(
+pub(super) fn reordered_wire_width<'a>(
 	crate_path: &Path,
 	fields: impl Iterator<Item = &'a Type>,
 ) -> TokenStream {
 	let checks = fields.map(
 		|ty| quote! { <#ty as #crate_path::BinSerialize>::WIRE_WIDTH.is_zero() },
 	);
-	quote! { true #(&& #checks)* }
+	quote! {
+		if true #(&& #checks)* {
+			#crate_path::WireWidth::Zero
+		} else {
+			#crate_path::WireWidth::Variable
+		}
+	}
 }
 
 /// Computes the checked minimum wire bytes for `count` rows across active columns.

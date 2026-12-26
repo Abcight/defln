@@ -82,7 +82,9 @@
 //! [`BinError::MaxDepthExceeded`], [`BinError::MemoryLimitExceeded`], or
 //! [`BinError::ZeroWidthLimitExceeded`], distinct from corrupt wire data.
 //! Parallel workers and nested readers share the same counters, and reusing a
-//! [`BinReader`] reuses its budgets.
+//! [`BinReader`] reuses its budgets. In a manual decoder, read nested values
+//! through the supplied reader. Calling `from_bytes_prefix` on its remaining
+//! bytes creates a separate budget.
 //!
 //! ```
 //! use bin_serialize::{BinSerialize, BinError, DecodeOptions};

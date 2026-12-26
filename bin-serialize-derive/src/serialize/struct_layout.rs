@@ -1,7 +1,9 @@
 use quote::{format_ident, quote};
 use syn::{Fields, Path, Type};
 
-use super::columnar_struct::{expand_reordered_struct_columnar, fields_zero_width};
+use super::columnar_struct::{
+	expand_reordered_struct_columnar, reordered_wire_width,
+};
 use super::{
 	SerializeMethods, StructField, StructKind, construct_self,
 	deserialize_field_expr, emit_wire_order, field_is_fixed, fixed_width_expr,
@@ -263,17 +265,9 @@ pub(crate) fn expand_reordered_struct(
 		parallel_struct_enabled,
 	);
 
-	let zero_width =
-		fields_zero_width(crate_path, active.iter().map(|field| field.ty));
 	Ok(SerializeMethods {
 		sequence_algorithm: quote! { #crate_path::__private::ColumnarSequenceAlgorithm },
-		wire_width: quote! {
-			if #zero_width {
-				#crate_path::WireWidth::Zero
-			} else {
-				#crate_path::WireWidth::Variable
-			}
-		},
+		wire_width: reordered_wire_width(crate_path, active.iter().map(|f| f.ty)),
 		serialize,
 		serialized_len,
 		skip,
@@ -427,7 +421,7 @@ fn expand_parallel_struct_deserialize(
 			let fixed = field_is_fixed(crate_path, ty);
 			let scan_step = quote! {
 				#start = __bin_total - __bin_scan.remaining();
-				<#ty as #crate_path::BinSerialize>::skip(&mut __bin_scan)?;
+				__bin_scan.skip::<#ty>()?;
 				#end = __bin_total - __bin_scan.remaining();
 			};
 			scan_fixed_fields.push(quote! { if #fixed { #scan_step } });
@@ -511,7 +505,7 @@ fn expand_parallel_struct_deserialize(
 			quote! {
 				let __bin_bytes = reader.rest();
 				let __bin_parent = &*reader;
-				let mut __bin_scan = #crate_path::__private::scan_reader(__bin_parent, __bin_bytes);
+				let mut __bin_scan = #crate_path::__private::Scan::new(__bin_parent);
 				let __bin_total = __bin_scan.remaining();
 				#(#scan_decls)*
 				#(#scan_fixed_fields)*
