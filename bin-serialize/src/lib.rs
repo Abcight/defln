@@ -69,7 +69,7 @@
 //!
 //! Serialization is infallible and unbounded, whereas default decoding entry
 //! points enforce: 128 levels of decoder recursion,
-//! 256 MiB of cumulative decoded storage, and [`MAX_ZERO_WIDTH_ELEMENTS`]
+//! 256 MiB of cumulative storage charges, and [`MAX_ZERO_WIDTH_ELEMENTS`]
 //! cumulative zero-wire-width elements. Policy limits return
 //! [`BinError::MaxDepthExceeded`], [`BinError::MemoryLimitExceeded`], or
 //! [`BinError::ZeroWidthLimitExceeded`], distinct from corrupt wire data.
@@ -92,7 +92,10 @@
 //!
 //! The decoder charges element storage, container bookkeeping for standard
 //! collections, owned payloads, and temporary column buffers before
-//! allocation. Charges accumulate and are not refunded. Parallel decoding can
+//! allocation. This budget measures decoder charges. Standard collection
+//! charges model node and table costs and can differ from heap usage due to
+//! alignment, occupancy and implementation-specific layouts.
+//! Charges accumulate and are never refunded. Parallel decoding can
 //! require more storage than sequential decoding. The budget excludes input,
 //! stack, allocator fragmentation, and arbitrary user code such as
 //! skipped-field `Default` implementations. Custom implementations should use

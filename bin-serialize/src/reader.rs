@@ -21,7 +21,10 @@ pub enum DecodeOptions {
 		/// [`DEFAULT_MAX_MEMORY_BYTES`].
 		///
 		/// Includes collection elements, container bookkeeping, owned payloads
-		/// and temporary column buffers. Charges are not refunded. Excludes
+		/// and temporary column buffers. Container charges use a cost model
+		/// independent of the allocator. Padding, table capacity and node
+		/// occupancy can make actual heap usage higher or lower than the
+		/// charged amount. Charges are cumulative and never refunded. Excludes
 		/// input, stack, allocator fragmentation and allocations outside the
 		/// reader (such as skipped-field `Default` implementations).
 		max_memory_bytes: usize,
