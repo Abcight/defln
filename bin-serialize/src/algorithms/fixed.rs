@@ -12,7 +12,7 @@ use crate::api::{
 };
 use crate::direct::{
 	BitWriter, DirectEncode, DirectLayout, Finish, OutputRegion, SliceWriter,
-	append_reserved_vec, serialize_direct,
+	append_reserved_vec,
 };
 use crate::error::{BinError, BinResult};
 use crate::format::{WireWidth, serialized_len_prefix, write_len};
@@ -267,15 +267,6 @@ impl<T: FixedWidth> SequenceColumnExt<T> for FixedSequenceAlgorithm {
 	}
 
 	#[inline]
-	fn serialize_column<'a, I>(values: I, count: usize, buffer: &mut Vec<u8>)
-	where
-		T: 'a,
-		I: Iterator<Item = &'a T> + Clone,
-	{
-		serialize_direct::<T, FixedDirect, _>(values, count, false, buffer);
-	}
-
-	#[inline]
 	fn column_serialized_len<'a, I>(_values: I, count: usize) -> usize
 	where
 		T: 'a,
@@ -290,17 +281,7 @@ impl<T: FixedWidth> SequenceColumnExt<T> for FixedSequenceAlgorithm {
 	}
 }
 
-impl<T: FixedWidth> BinarySequenceAlgorithm<T> for FixedSequenceAlgorithm {
-	#[inline]
-	fn serialize(values: &[T], buffer: &mut Vec<u8>) {
-		serialize_direct::<T, FixedDirect, _>(
-			values.iter(),
-			values.len(),
-			true,
-			buffer,
-		);
-	}
-}
+impl<T: FixedWidth> BinarySequenceAlgorithm<T> for FixedSequenceAlgorithm {}
 
 // ---------------------------------------------------------------------------
 // ByteSequenceAlgorithm
@@ -859,14 +840,6 @@ impl SequenceColumnExt<bool> for PackedBoolSequenceAlgorithm {
 		let bitmap = reader.read_exact(count.div_ceil(8))?;
 		validate_bitmap_padding(bitmap, count, std::any::type_name::<[bool]>())?;
 		Ok(BitmapCursor::new(bitmap, range))
-	}
-
-	fn serialize_column<'a, I>(values: I, count: usize, buffer: &mut Vec<u8>)
-	where
-		bool: 'a,
-		I: Iterator<Item = &'a bool> + Clone,
-	{
-		write_bitmask_iter(values.copied(), count, buffer);
 	}
 
 	#[inline]

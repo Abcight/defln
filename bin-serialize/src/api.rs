@@ -4,10 +4,11 @@ use std::ops::Range;
 use std::sync::{Arc, mpsc};
 
 use crate::__private::{SequenceColumnExt, check_region_len};
+use crate::direct::{DirectEncode, serialize_direct};
 use crate::error::{BinError, BinReflectError, BinResult};
 use crate::format::{
 	WireWidth, bounded_capacity_for, ensure_min_wire_bytes, read_len,
-	serialized_len_prefix, write_len,
+	reserve_with_hint, serialized_len_prefix, write_len,
 };
 use crate::reader::{BinReader, DecodeOptions, SafeCount};
 
@@ -355,6 +356,41 @@ pub fn read_seq_count(
 	Ok(count)
 }
 
+#[inline]
+pub(crate) fn serialize_sequence_with_hint<T, A>(values: &[T], buffer: &mut Vec<u8>)
+where
+	T: BinSerialize,
+	A: SequenceColumnExt<T> + ?Sized,
+{
+	let count = values.len();
+	reserve_with_hint(
+		buffer,
+		serialized_len_prefix(count),
+		A::min_column_bytes(count).unwrap_or(usize::MAX),
+		|| A::column_size_hint(values.iter(), count),
+	);
+	write_len(buffer, count);
+	A::serialize_column(values.iter(), count, buffer);
+}
+
+#[inline]
+pub(crate) fn serialize_sequence_default<T, A>(values: &[T], buffer: &mut Vec<u8>)
+where
+	T: BinSerialize,
+	A: SequenceColumnExt<T> + ?Sized,
+{
+	if const { A::Direct::LAYOUT.supported() } {
+		serialize_direct::<T, A::Direct, _>(
+			values.iter(),
+			values.len(),
+			true,
+			buffer,
+		);
+		return;
+	}
+	serialize_sequence_with_hint::<T, A>(values, buffer);
+}
+
 /// Selects how a `Vec<T>` or `[T]` is encoded and decoded.
 ///
 /// This trait is sealed. Manual [`BinSerialize`] implementations should pick
@@ -364,8 +400,7 @@ pub fn read_seq_count(
 pub trait BinarySequenceAlgorithm<T: BinSerialize>: SequenceColumnExt<T> {
 	#[inline]
 	fn serialize(values: &[T], buffer: &mut Vec<u8>) {
-		write_len(buffer, values.len());
-		Self::serialize_column(values.iter(), values.len(), buffer);
+		serialize_sequence_default::<T, Self>(values, buffer);
 	}
 
 	#[inline]

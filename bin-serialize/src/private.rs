@@ -244,11 +244,17 @@ pub trait SequenceColumnExt<T: BinSerialize>: sealed::Sealed {
 		range: Range<usize>,
 	) -> BinResult<Self::Cursor<'a>>;
 
-	fn serialize_column<'a, I>(values: I, _count: usize, buffer: &mut Vec<u8>)
+	fn serialize_column<'a, I>(values: I, count: usize, buffer: &mut Vec<u8>)
 	where
 		T: 'a,
 		I: Iterator<Item = &'a T> + Clone,
 	{
+		if const { Self::Direct::LAYOUT.supported() } {
+			crate::direct::serialize_direct::<T, Self::Direct, _>(
+				values, count, false, buffer,
+			);
+			return;
+		}
 		for value in values {
 			value.serialize(buffer);
 		}

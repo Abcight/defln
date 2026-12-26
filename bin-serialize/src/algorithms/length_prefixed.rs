@@ -6,7 +6,10 @@ use crate::__private::{
 	ColumnCursor, ParColumnCursor, SequenceColumnExt, collect_cursor,
 	decode_column_cursor_par, sealed,
 };
-use crate::api::{BinSerialize, BinaryArrayAlgorithm, BinarySequenceAlgorithm};
+use crate::api::{
+	BinSerialize, BinaryArrayAlgorithm, BinarySequenceAlgorithm,
+	serialize_sequence_with_hint,
+};
 use crate::direct::{
 	DirectEncode, DirectLayout, LengthWriter, Lengths, OutputRegion, SliceWriter,
 	serialize_direct,
@@ -14,7 +17,7 @@ use crate::direct::{
 use crate::error::{BinError, BinResult};
 use crate::format::{
 	WireWidth, ensure_len_at, read_table_varint, read_varint_slice,
-	reserve_with_hint, serialized_len_prefix, write_len,
+	serialized_len_prefix, write_len,
 };
 use crate::reader::BinReader;
 
@@ -306,14 +309,6 @@ impl SequenceColumnExt<String> for StringCollectionAlgorithm {
 		})
 	}
 
-	fn serialize_column<'a, I>(values: I, count: usize, buffer: &mut Vec<u8>)
-	where
-		String: 'a,
-		I: Iterator<Item = &'a String> + Clone,
-	{
-		serialize_direct::<String, Lengths, _>(values, count, false, buffer);
-	}
-
 	fn column_serialized_len<'a, I>(values: I, count: usize) -> usize
 	where
 		String: 'a,
@@ -353,16 +348,7 @@ impl SequenceColumnExt<String> for StringCollectionAlgorithm {
 	}
 }
 
-impl BinarySequenceAlgorithm<String> for StringCollectionAlgorithm {
-	fn serialize(values: &[String], buffer: &mut Vec<u8>) {
-		serialize_direct::<String, Lengths, _>(
-			values.iter(),
-			values.len(),
-			true,
-			buffer,
-		);
-	}
-}
+impl BinarySequenceAlgorithm<String> for StringCollectionAlgorithm {}
 
 impl<const N: usize> BinaryArrayAlgorithm<String, N> for StringCollectionAlgorithm {
 	const WIRE_WIDTH: WireWidth = if N == 0 {
@@ -773,18 +759,6 @@ impl<T: BinSerialize> BinarySequenceAlgorithm<Vec<T>> for ColumnarVecAlgorithm {
 			buffer.resize(buffer.len() + values.len(), 0);
 			return;
 		}
-		let count = values.len();
-		reserve_with_hint(buffer, serialized_len_prefix(count), count, || {
-			<Self as SequenceColumnExt<Vec<T>>>::column_size_hint(
-				values.iter(),
-				count,
-			)
-		});
-		write_len(buffer, count);
-		<Self as SequenceColumnExt<Vec<T>>>::serialize_column(
-			values.iter(),
-			count,
-			buffer,
-		);
+		serialize_sequence_with_hint::<Vec<T>, Self>(values, buffer);
 	}
 }

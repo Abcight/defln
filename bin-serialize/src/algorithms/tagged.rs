@@ -8,15 +8,15 @@ use crate::__private::{
 	ColumnCursor, ParColumnCursor, SequenceColumnExt, UnitEnumColumn, collect_cursor,
 	sealed,
 };
-use crate::api::{BinSerialize, BinarySequenceAlgorithm};
+use crate::api::{BinSerialize, BinarySequenceAlgorithm, serialize_sequence_default};
 use crate::direct::{
 	BitWriter, DirectEncode, DirectLayout, Fallback, OptionWriter, OutputRegion,
 	SliceWriter, serialize_direct,
 };
 use crate::error::{BinError, BinResult};
 use crate::format::{
-	ensure_len_at, read_table_varint, read_varint_slice, reserve_with_hint,
-	serialized_len_prefix, serialized_varint_u64_len, write_len,
+	ensure_len_at, read_table_varint, read_varint_slice, serialized_len_prefix,
+	serialized_varint_u64_len, write_len,
 };
 use crate::reader::BinReader;
 
@@ -449,40 +449,15 @@ impl<T: BinSerialize> SequenceColumnExt<Option<T>> for ColumnarOptionAlgorithm {
 
 impl<T: BinSerialize> BinarySequenceAlgorithm<Option<T>> for ColumnarOptionAlgorithm {
 	fn serialize(values: &[Option<T>], buffer: &mut Vec<u8>) {
-		let count = values.len();
 		// With no payload, the presence bitmap is the complete column.
 		if const { T::WIRE_WIDTH.is_zero() } {
+			let count = values.len();
 			buffer.reserve(serialized_len_prefix(count) + count.div_ceil(8));
 			write_len(buffer, count);
 			buffer.extend(super::fixed::packed_bits(values, Option::is_some));
 			return;
 		}
-		if const { OptionDirect::<T>::LAYOUT.supported() } {
-			serialize_direct::<Option<T>, OptionDirect<T>, _>(
-				values.iter(),
-				count,
-				true,
-				buffer,
-			);
-			return;
-		}
-		reserve_with_hint(
-			buffer,
-			serialized_len_prefix(count),
-			count.div_ceil(8),
-			|| {
-				<Self as SequenceColumnExt<Option<T>>>::column_size_hint(
-					values.iter(),
-					count,
-				)
-			},
-		);
-		write_len(buffer, count);
-		<Self as SequenceColumnExt<Option<T>>>::serialize_column(
-			values.iter(),
-			count,
-			buffer,
-		);
+		serialize_sequence_default::<Option<T>, Self>(values, buffer);
 	}
 }
 
@@ -779,18 +754,6 @@ impl<T: BinSerialize, E: BinSerialize> SequenceColumnExt<Result<T, E>>
 impl<T: BinSerialize, E: BinSerialize> BinarySequenceAlgorithm<Result<T, E>>
 	for ColumnarResultAlgorithm
 {
-	fn serialize(values: &[Result<T, E>], buffer: &mut Vec<u8>) {
-		buffer.reserve(
-			serialized_len_prefix(values.len())
-				.saturating_add(values.len().div_ceil(8)),
-		);
-		write_len(buffer, values.len());
-		<Self as SequenceColumnExt<Result<T, E>>>::serialize_column(
-			values.iter(),
-			values.len(),
-			buffer,
-		);
-	}
 }
 
 // ---------------------------------------------------------------------------
@@ -1155,15 +1118,6 @@ impl<T: UnitEnumColumn> SequenceColumnExt<T> for UnitEnumSequenceAlgorithm {
 	}
 
 	#[inline]
-	fn serialize_column<'a, I>(values: I, count: usize, buffer: &mut Vec<u8>)
-	where
-		T: 'a,
-		I: Iterator<Item = &'a T> + Clone,
-	{
-		serialize_direct::<T, UnitEnumDirect<T>, _>(values, count, false, buffer);
-	}
-
-	#[inline]
 	fn column_serialized_len<'a, I>(values: I, count: usize) -> usize
 	where
 		T: 'a,
@@ -1200,14 +1154,4 @@ impl<T: UnitEnumColumn> SequenceColumnExt<T> for UnitEnumSequenceAlgorithm {
 	}
 }
 
-impl<T: UnitEnumColumn> BinarySequenceAlgorithm<T> for UnitEnumSequenceAlgorithm {
-	#[inline]
-	fn serialize(values: &[T], buffer: &mut Vec<u8>) {
-		serialize_direct::<T, UnitEnumDirect<T>, _>(
-			values.iter(),
-			values.len(),
-			true,
-			buffer,
-		);
-	}
-}
+impl<T: UnitEnumColumn> BinarySequenceAlgorithm<T> for UnitEnumSequenceAlgorithm {}
