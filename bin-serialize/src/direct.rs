@@ -178,8 +178,17 @@ impl<'a> SliceWriter<'a> {
 	}
 
 	#[inline(always)]
-	pub fn finish(self) {
-		debug_assert_eq!(self.pos, self.dst.len());
+	pub fn finish(self) {}
+}
+
+// Check every reservation, including writers dropped without calling finish.
+// A pending bitmap tail leaves its final destination byte unwritten.
+#[cfg(debug_assertions)]
+impl Drop for SliceWriter<'_> {
+	fn drop(&mut self) {
+		if self.pos != self.dst.len() && !std::thread::panicking() {
+			panic!("incomplete direct column write");
+		}
 	}
 }
 
@@ -345,6 +354,9 @@ pub(crate) fn serialize_direct<'a, T, D, I>(
 		D::LAYOUT.supported(),
 		"serialize_direct requires a supported DirectEncode"
 	);
+	// Filtered and flattened columns supply a count separately. A short
+	// iterator can otherwise leave zero-filled slots in a full reservation.
+	debug_assert_eq!(values.clone().count(), count, "direct column item count");
 	if count == 0 {
 		if with_len {
 			write_len(buffer, 0);
@@ -480,5 +492,30 @@ impl<W: Finish> Finish for OptionWriter<'_, W> {
 	fn finish(self) {
 		self.bitmap.finish();
 		self.inner.finish();
+	}
+}
+
+#[cfg(all(test, debug_assertions))]
+mod tests {
+	use super::*;
+
+	#[test]
+	#[should_panic(expected = "incomplete direct column write")]
+	fn unfinished_bitmap_tail_is_detected() {
+		append_reserved_vec(&mut Vec::new(), 1, |region| {
+			let mut writer = BitWriter::new(region);
+			writer.write_bit(true);
+		});
+	}
+
+	#[test]
+	#[should_panic(expected = "direct column item count")]
+	fn direct_columns_reject_short_iterators() {
+		use crate::__private::SequenceColumnExt;
+		<crate::FixedSequenceAlgorithm as SequenceColumnExt<u16>>::serialize_column(
+			[7u16].iter(),
+			2,
+			&mut Vec::new(),
+		);
 	}
 }
