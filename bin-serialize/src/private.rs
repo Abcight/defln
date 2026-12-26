@@ -105,6 +105,9 @@ pub trait ColumnCursor: Sized {
 
 	/// Read rows of a fresh column in order, starting at zero. The row loop
 	/// supplies the position so bitmap columns can share its counter.
+	/// Call exactly once per consecutive row. Do not mix with next_item
+	/// or take_items on this cursor. An option column indexes its bitmap
+	/// by row while consuming present payloads sequentially.
 	#[inline(always)]
 	fn next_row(
 		&mut self,
