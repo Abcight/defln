@@ -181,7 +181,7 @@ macro_rules! impl_fixed_via {
 				#[inline]
 				fn serialize(&self, buffer: &mut Vec<u8>) {
 					let $s = self;
-					($to_wire).serialize(buffer);
+					<$wire as BinSerialize>::serialize(&$to_wire, buffer);
 				}
 
 				#[inline]
@@ -195,7 +195,7 @@ macro_rules! impl_fixed_via {
 				#[inline]
 				fn encode_region(&self, destination: &mut [u8]) -> BinResult<()> {
 					let $s = self;
-					($to_wire).encode_region(destination)
+					<$wire as FixedWidth>::encode_region(&$to_wire, destination)
 				}
 
 				#[inline]
@@ -327,13 +327,13 @@ macro_rules! impl_delegate_bin_serialize {
 			#[inline]
 			fn serialize(&self, buffer: &mut Vec<u8>) {
 				let $s = self;
-				($as_inner).serialize(buffer);
+				<$inner as BinSerialize>::serialize($as_inner, buffer);
 			}
 
 			#[inline]
 			fn serialized_len(&self) -> usize {
 				let $s = self;
-				($as_inner).serialized_len()
+				<$inner as BinSerialize>::serialized_len($as_inner)
 			}
 
 			#[inline]
