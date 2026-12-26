@@ -668,6 +668,24 @@ fn strings_utf8_boundaries_and_columnar_string_collections() {
 }
 
 #[test]
+fn standard_arrays_use_their_own_layout() {
+	type A = StandardArrayAlgorithm;
+	let mut bytes = Vec::new();
+	A::serialize(&[true, false], &mut bytes);
+	assert_eq!(bytes, [1, 0]);
+	assert_eq!([true, false].to_bytes(), [1]);
+
+	for decode in [
+		<A as BinaryArrayAlgorithm<bool, 2>>::deserialize,
+		<A as BinaryArrayAlgorithm<bool, 2>>::deserialize_par,
+	] {
+		let mut reader = BinReader::new(&bytes);
+		assert_eq!(decode(&mut reader), Ok([true, false]));
+		assert!(reader.is_empty());
+	}
+}
+
+#[test]
 fn arrays_primitive_vectors_and_region_contracts() {
 	// Byte vector wire format: count followed by raw bytes.
 	let bytes_vec = vec![3u8, 7, 11];

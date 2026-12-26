@@ -1372,7 +1372,7 @@ macro_rules! impl_tuple {
 			fn deserialize(
 				reader: &mut BinReader<'_>,
 			) -> BinResult<Self::DeserTarget> {
-				decode_fixed_or_var::<Self>(reader, |sub| {
+				decode_fixed_or_var(Self::WIRE_WIDTH, reader, |sub| {
 					Ok(($($name::deserialize(sub)?,)+))
 				})
 			}
@@ -1381,7 +1381,7 @@ macro_rules! impl_tuple {
 			fn deserialize_par(
 				reader: &mut BinReader<'_>,
 			) -> BinResult<Self::DeserTarget> {
-				decode_fixed_or_var::<Self>(reader, |sub| {
+				decode_fixed_or_var(Self::WIRE_WIDTH, reader, |sub| {
 					Ok(($($name::deserialize_par(sub)?,)+))
 				})
 			}

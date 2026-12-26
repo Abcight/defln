@@ -298,11 +298,12 @@ fn undeclared_zero_width<T: ?Sized>() -> BinError {
 }
 
 #[inline(always)]
-pub(crate) fn decode_fixed_or_var<T: BinSerialize>(
+pub(crate) fn decode_fixed_or_var<T>(
+	width: WireWidth,
 	reader: &mut BinReader<'_>,
-	decode: impl FnOnce(&mut BinReader<'_>) -> BinResult<T::DeserTarget>,
-) -> BinResult<T::DeserTarget> {
-	if let Some(width) = const { T::WIRE_WIDTH.as_fixed() } {
+	decode: impl FnOnce(&mut BinReader<'_>) -> BinResult<T>,
+) -> BinResult<T> {
+	if let Some(width) = width.as_fixed() {
 		let region = reader.read_exact(width)?;
 		reader.decode_region(region, reader.remaining_depth(), decode)
 	} else {

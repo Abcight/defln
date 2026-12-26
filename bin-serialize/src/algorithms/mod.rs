@@ -223,7 +223,8 @@ fn deserialize_array_with<T: BinSerialize, const N: usize>(
 	if const { T::WIRE_WIDTH.is_zero() && N > 1 } {
 		reader.charge_zero_width_mut(N)?;
 	}
-	decode_fixed_or_var::<[T; N]>(reader, |sub| try_init_array(|_| decode(sub)))
+	let width = <StandardArrayAlgorithm as BinaryArrayAlgorithm<T, N>>::WIRE_WIDTH;
+	decode_fixed_or_var(width, reader, |sub| try_init_array(|_| decode(sub)))
 }
 
 /// The default fixed-length array algorithm.
