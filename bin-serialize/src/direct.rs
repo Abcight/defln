@@ -4,7 +4,9 @@
 //! and matching typed writer (`DirectEncode::Writer<'a>`), eliminating untyped
 //! slot-machine structs and runtime unsupported errors.
 
-use crate::format::{encode_varint_u64, serialized_len_prefix, write_len};
+use crate::format::{
+	MAX_1BYTE_VARINT, encode_varint_u64, serialized_len_prefix, write_len,
+};
 
 /// Safe, disjoint slice of output bytes reserved by [`append_reserved_vec`].
 pub struct OutputRegion<'a> {
@@ -419,7 +421,7 @@ impl Lengths {
 	#[inline(always)]
 	pub(crate) fn add(&mut self, len: usize) {
 		self.total += len;
-		if len > 0x3f {
+		if len > usize::from(MAX_1BYTE_VARINT) {
 			self.extra += serialized_len_prefix(len) - 1;
 		}
 	}

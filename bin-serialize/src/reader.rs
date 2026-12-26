@@ -171,8 +171,8 @@ impl LimitCounter {
 
 #[derive(Clone, Copy)]
 enum Quota {
-	Memory = 0,
-	ZeroWidth = 1,
+	Memory,
+	ZeroWidth,
 }
 
 impl Quota {
@@ -185,27 +185,42 @@ impl Quota {
 	}
 }
 
-struct Counters([LimitCounter; 2]);
+struct Counters {
+	memory: LimitCounter,
+	zero_width: LimitCounter,
+}
 
 impl Counters {
 	#[inline(always)]
 	fn new(memory: usize, zero_width: usize) -> Self {
-		Self([LimitCounter::new(memory), LimitCounter::new(zero_width)])
+		Self {
+			memory: LimitCounter::new(memory),
+			zero_width: LimitCounter::new(zero_width),
+		}
 	}
 
 	#[inline(always)]
 	fn get(&self, quota: Quota) -> &LimitCounter {
-		&self.0[quota as usize]
+		match quota {
+			Quota::Memory => &self.memory,
+			Quota::ZeroWidth => &self.zero_width,
+		}
 	}
 
 	#[inline(always)]
 	fn get_mut(&mut self, quota: Quota) -> &mut LimitCounter {
-		&mut self.0[quota as usize]
+		match quota {
+			Quota::Memory => &mut self.memory,
+			Quota::ZeroWidth => &mut self.zero_width,
+		}
 	}
 
 	#[inline(always)]
 	fn snapshot(&self) -> Self {
-		Self([self.0[0].snapshot(), self.0[1].snapshot()])
+		Self {
+			memory: self.memory.snapshot(),
+			zero_width: self.zero_width.snapshot(),
+		}
 	}
 }
 

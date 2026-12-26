@@ -81,9 +81,12 @@ impl WireWidth {
 	}
 }
 
+pub(crate) const MAX_1BYTE_VARINT: u8 = 0x3f;
+const MAX_2BYTE_VARINT: u64 = 0x3fff;
+const MAX_4BYTE_VARINT: u64 = 0x3fff_ffff;
 /// Largest value encoded in 8 bytes before the 9-byte full-`u64` escape (`0xff`).
 pub(crate) const MAX_8BYTE_VARINT: u64 = 0x3eff_ffff_ffff_ffff;
-pub(crate) const MIN_9BYTE_VARINT: u64 = 0x3f00_0000_0000_0000;
+pub(crate) const MIN_9BYTE_VARINT: u64 = MAX_8BYTE_VARINT + 1;
 pub(crate) const MAX_PREALLOC_BYTES: usize = 1024 * 1024;
 /// Default cumulative element work limit for zero-wire-width collections and
 /// arrays (such as `Vec<()>`).
@@ -165,11 +168,11 @@ pub fn write_len(buffer: &mut Vec<u8>, len: usize) {
 
 #[inline(always)]
 pub(crate) fn encode_varint_u64(value: u64, mut write: impl FnMut(&[u8])) {
-	if value <= 0x3f {
+	if value <= MAX_1BYTE_VARINT as u64 {
 		write(&[value as u8]);
-	} else if value <= 0x3fff {
+	} else if value <= MAX_2BYTE_VARINT {
 		write(&((value as u16) | (0b01 << 14)).to_be_bytes());
-	} else if value <= 0x3fff_ffff {
+	} else if value <= MAX_4BYTE_VARINT {
 		write(&((value as u32) | (0b10 << 30)).to_be_bytes());
 	} else if value <= MAX_8BYTE_VARINT {
 		write(&(value | (0b11 << 62)).to_be_bytes());
@@ -191,11 +194,11 @@ pub const fn serialized_len_prefix(len: usize) -> usize {
 
 #[inline]
 pub const fn serialized_varint_u64_len(value: u64) -> usize {
-	if value <= 0x3f {
+	if value <= MAX_1BYTE_VARINT as u64 {
 		1
-	} else if value <= 0x3fff {
+	} else if value <= MAX_2BYTE_VARINT {
 		2
-	} else if value <= 0x3fff_ffff {
+	} else if value <= MAX_4BYTE_VARINT {
 		4
 	} else if value <= MAX_8BYTE_VARINT {
 		8
@@ -209,7 +212,7 @@ pub(crate) fn read_varint_u64_slice(bytes: &mut &[u8]) -> BinResult<u64> {
 	let Some((&first, tail)) = bytes.split_first() else {
 		return Err(unexpected_eof(1, 0));
 	};
-	if first < 0x40 {
+	if first <= MAX_1BYTE_VARINT {
 		*bytes = tail;
 		return Ok(u64::from(first));
 	}
@@ -218,7 +221,7 @@ pub(crate) fn read_varint_u64_slice(bytes: &mut &[u8]) -> BinResult<u64> {
 			return Err(unexpected_eof(1, 0));
 		};
 		let value = (u64::from(first & 0x3f) << 8) | u64::from(second);
-		if value < 0x40 {
+		if value <= u64::from(MAX_1BYTE_VARINT) {
 			return Err(non_canonical_length(value));
 		}
 		*bytes = rest;
@@ -287,8 +290,12 @@ fn read_varint_u64_multibyte_slice<'a>(
 	for &byte in head {
 		value = (value << 8) | u64::from(byte);
 	}
-	let minimum = if tag == 2 { 0x4000 } else { 0x4000_0000 };
-	if value < minimum {
+	let previous_max = if tag == 2 {
+		MAX_2BYTE_VARINT
+	} else {
+		MAX_4BYTE_VARINT
+	};
+	if value <= previous_max {
 		return Err(non_canonical_length(value));
 	}
 	*bytes = rest;

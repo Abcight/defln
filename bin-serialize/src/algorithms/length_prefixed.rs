@@ -16,7 +16,7 @@ use crate::direct::{
 };
 use crate::error::{BinError, BinResult};
 use crate::format::{
-	WireWidth, ensure_len_at, read_table_varint, read_varint_slice,
+	MAX_1BYTE_VARINT, WireWidth, ensure_len_at, read_table_varint, read_varint_slice,
 	serialized_len_prefix, write_len,
 };
 use crate::reader::BinReader;
@@ -54,7 +54,8 @@ fn scan_lengths_range<'a>(
 	let candidate = &bytes[..count];
 	// A vectorizable maximum proves each length fits in one byte. Bound
 	// the sum separately because lengths describe data outside the table.
-	if candidate.iter().copied().max().unwrap_or(0) < 0x40 && count <= usize::MAX / 64
+	if candidate.iter().copied().max().unwrap_or(0) <= MAX_1BYTE_VARINT
+		&& count <= usize::MAX / (usize::from(MAX_1BYTE_VARINT) + 1)
 	{
 		let sum = |slice: &[u8]| -> usize {
 			slice.iter().map(|&byte| usize::from(byte)).sum()
@@ -251,7 +252,7 @@ impl DirectEncode<String> for Lengths {
 	#[inline(always)]
 	fn write_one(writer: &mut Self::Writer<'_>, value: &String) {
 		let bytes = value.as_bytes();
-		if writer.all_1byte || bytes.len() <= 0x3f {
+		if writer.all_1byte || bytes.len() <= usize::from(MAX_1BYTE_VARINT) {
 			writer.lengths.write_u8(bytes.len() as u8);
 			writer.data.write_short_bytes(bytes);
 		} else {

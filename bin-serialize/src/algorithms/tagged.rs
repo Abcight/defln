@@ -15,8 +15,8 @@ use crate::direct::{
 };
 use crate::error::{BinError, BinResult};
 use crate::format::{
-	ensure_len_at, read_table_varint, read_varint_slice, serialized_len_prefix,
-	serialized_varint_u64_len, write_len,
+	MAX_1BYTE_VARINT, ensure_len_at, read_table_varint, read_varint_slice,
+	serialized_len_prefix, serialized_varint_u64_len, write_len,
 };
 use crate::reader::BinReader;
 
@@ -825,7 +825,7 @@ pub fn read_enum_tags_and_tally<'a, const V: usize, const ALL_1BYTE: bool>(
 	let mut counts = [0usize; V];
 	if ALL_1BYTE {
 		for &byte in &bytes[..count] {
-			if byte >= 0x40 {
+			if byte > MAX_1BYTE_VARINT {
 				return Err(diagnose_invalid_1byte_tag(
 					bytes, count, type_name, map_tag,
 				));
@@ -880,7 +880,7 @@ fn validate_unit_enum_tags<T: UnitEnumColumn>(
 			bytes.iter().fold(0u8, |acc, &byte| acc.max(byte)) > T::MAX_TAG as u8
 		} else {
 			bytes.iter().any(|&byte| {
-				byte >= 0x40 || T::from_wire_tag(u32::from(byte)).is_none()
+				byte > MAX_1BYTE_VARINT || T::from_wire_tag(u32::from(byte)).is_none()
 			})
 		};
 		if invalid {
@@ -930,7 +930,7 @@ impl<T: UnitEnumColumn> DirectEncode<T> for UnitEnumDirect<T> {
 	fn measure(&mut self, value: &T) {
 		if !T::ALL_TAGS_1BYTE {
 			let tag = value.to_wire_tag();
-			if tag > 0x3f {
+			if tag > u32::from(MAX_1BYTE_VARINT) {
 				self.extra_bytes += serialized_varint_u64_len(u64::from(tag)) - 1;
 			}
 		}

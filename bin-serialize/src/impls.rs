@@ -526,6 +526,9 @@ fn invalid_tag<T>(tag: u8) -> BinError {
 	}
 }
 
+const NONE_TAG: u8 = 0;
+const SOME_TAG: u8 = 1;
+
 impl<T: BinSerialize> BinSerialize for Option<T> {
 	type DeserTarget = Option<T::DeserTarget>;
 	type ArrayAlgorithm<const N: usize> = StandardArrayAlgorithm;
@@ -536,10 +539,10 @@ impl<T: BinSerialize> BinSerialize for Option<T> {
 	fn serialize(&self, buffer: &mut Vec<u8>) {
 		match self {
 			Some(value) => {
-				buffer.push(1);
+				buffer.push(SOME_TAG);
 				value.serialize(buffer);
 			}
-			None => buffer.push(0),
+			None => buffer.push(NONE_TAG),
 		}
 	}
 
@@ -554,8 +557,8 @@ impl<T: BinSerialize> BinSerialize for Option<T> {
 	#[inline]
 	fn skip(reader: &mut BinReader<'_>) -> BinResult<()> {
 		match reader.read_u8()? {
-			0 => Ok(()),
-			1 => T::skip(reader),
+			NONE_TAG => Ok(()),
+			SOME_TAG => T::skip(reader),
 			value => Err(invalid_tag::<Self>(value)),
 		}
 	}
@@ -563,8 +566,8 @@ impl<T: BinSerialize> BinSerialize for Option<T> {
 	#[inline]
 	fn deserialize(reader: &mut BinReader<'_>) -> BinResult<Self::DeserTarget> {
 		match reader.read_u8()? {
-			0 => Ok(None),
-			1 => Ok(Some(T::deserialize(reader)?)),
+			NONE_TAG => Ok(None),
+			SOME_TAG => Ok(Some(T::deserialize(reader)?)),
 			value => Err(invalid_tag::<Self>(value)),
 		}
 	}
@@ -572,12 +575,15 @@ impl<T: BinSerialize> BinSerialize for Option<T> {
 	#[inline]
 	fn deserialize_par(reader: &mut BinReader<'_>) -> BinResult<Self::DeserTarget> {
 		match reader.read_u8()? {
-			0 => Ok(None),
-			1 => Ok(Some(T::deserialize_par(reader)?)),
+			NONE_TAG => Ok(None),
+			SOME_TAG => Ok(Some(T::deserialize_par(reader)?)),
 			value => Err(invalid_tag::<Self>(value)),
 		}
 	}
 }
+
+const OK_TAG: u8 = 0;
+const ERR_TAG: u8 = 1;
 
 impl<T: BinSerialize, E: BinSerialize> BinSerialize for Result<T, E> {
 	type DeserTarget = Result<T::DeserTarget, E::DeserTarget>;
@@ -589,11 +595,11 @@ impl<T: BinSerialize, E: BinSerialize> BinSerialize for Result<T, E> {
 	fn serialize(&self, buffer: &mut Vec<u8>) {
 		match self {
 			Ok(value) => {
-				buffer.push(0);
+				buffer.push(OK_TAG);
 				value.serialize(buffer);
 			}
 			Err(error) => {
-				buffer.push(1);
+				buffer.push(ERR_TAG);
 				error.serialize(buffer);
 			}
 		}
@@ -610,8 +616,8 @@ impl<T: BinSerialize, E: BinSerialize> BinSerialize for Result<T, E> {
 	#[inline]
 	fn skip(reader: &mut BinReader<'_>) -> BinResult<()> {
 		match reader.read_u8()? {
-			0 => T::skip(reader),
-			1 => E::skip(reader),
+			OK_TAG => T::skip(reader),
+			ERR_TAG => E::skip(reader),
 			value => Err(invalid_tag::<Self>(value)),
 		}
 	}
@@ -619,8 +625,8 @@ impl<T: BinSerialize, E: BinSerialize> BinSerialize for Result<T, E> {
 	#[inline]
 	fn deserialize(reader: &mut BinReader<'_>) -> BinResult<Self::DeserTarget> {
 		match reader.read_u8()? {
-			0 => Ok(Ok(T::deserialize(reader)?)),
-			1 => Ok(Err(E::deserialize(reader)?)),
+			OK_TAG => Ok(Ok(T::deserialize(reader)?)),
+			ERR_TAG => Ok(Err(E::deserialize(reader)?)),
 			value => Err(invalid_tag::<Self>(value)),
 		}
 	}
@@ -628,8 +634,8 @@ impl<T: BinSerialize, E: BinSerialize> BinSerialize for Result<T, E> {
 	#[inline]
 	fn deserialize_par(reader: &mut BinReader<'_>) -> BinResult<Self::DeserTarget> {
 		match reader.read_u8()? {
-			0 => Ok(Ok(T::deserialize_par(reader)?)),
-			1 => Ok(Err(E::deserialize_par(reader)?)),
+			OK_TAG => Ok(Ok(T::deserialize_par(reader)?)),
+			ERR_TAG => Ok(Err(E::deserialize_par(reader)?)),
 			value => Err(invalid_tag::<Self>(value)),
 		}
 	}
@@ -1269,6 +1275,9 @@ impl_fixed_via!(
 	),
 );
 
+const V4_TAG: u8 = 0;
+const V6_TAG: u8 = 1;
+
 macro_rules! impl_v4_v6_enum {
 	($($ty:ident => ($v4:ty, $v6:ty)),* $(,)?) => {
 		$(
@@ -1282,11 +1291,11 @@ macro_rules! impl_v4_v6_enum {
 				fn serialize(&self, buffer: &mut Vec<u8>) {
 					match self {
 						Self::V4(addr) => {
-							buffer.push(0);
+							buffer.push(V4_TAG);
 							addr.serialize(buffer);
 						}
 						Self::V6(addr) => {
-							buffer.push(1);
+							buffer.push(V6_TAG);
 							addr.serialize(buffer);
 						}
 					}
@@ -1303,8 +1312,8 @@ macro_rules! impl_v4_v6_enum {
 				#[inline]
 				fn skip(reader: &mut BinReader<'_>) -> BinResult<()> {
 					match reader.read_u8()? {
-						0 => reader.skip(const { fixed_width::<$v4>() }),
-						1 => reader.skip(const { fixed_width::<$v6>() }),
+						V4_TAG => reader.skip(const { fixed_width::<$v4>() }),
+						V6_TAG => reader.skip(const { fixed_width::<$v6>() }),
 						value => Err(invalid_tag::<Self>(value)),
 					}
 				}
@@ -1312,8 +1321,8 @@ macro_rules! impl_v4_v6_enum {
 				#[inline]
 				fn deserialize(reader: &mut BinReader<'_>) -> BinResult<Self> {
 					match reader.read_u8()? {
-						0 => Ok(Self::V4(<$v4>::deserialize(reader)?)),
-						1 => Ok(Self::V6(<$v6>::deserialize(reader)?)),
+						V4_TAG => Ok(Self::V4(<$v4>::deserialize(reader)?)),
+						V6_TAG => Ok(Self::V6(<$v6>::deserialize(reader)?)),
 						value => Err(invalid_tag::<Self>(value)),
 					}
 				}
