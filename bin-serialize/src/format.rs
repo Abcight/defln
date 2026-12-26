@@ -290,12 +290,12 @@ fn read_varint_u64_multibyte_slice<'a>(
 	for &byte in head {
 		value = (value << 8) | u64::from(byte);
 	}
-	let previous_max = if tag == 2 {
-		MAX_2BYTE_VARINT
+	let minimum = if tag == 2 {
+		MAX_2BYTE_VARINT + 1
 	} else {
-		MAX_4BYTE_VARINT
+		MAX_4BYTE_VARINT + 1
 	};
-	if value <= previous_max {
+	if value < minimum {
 		return Err(non_canonical_length(value));
 	}
 	*bytes = rest;

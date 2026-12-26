@@ -390,7 +390,16 @@ fn emit_enum_direct_serialize(
 				let (d, w, bind) = (&f.direct_ext, &f.writer, &f.bind);
 				quote! { #d::write_one(&mut #w, #bind); }
 			});
-			quote! { #pat => { __bin_tag_writer.write_quic_len(#tag); #(#writes)* } }
+			quote! {
+				#pat => {
+					if const { #all_tags_1byte } {
+						__bin_tag_writer.write_u8(#tag as u8);
+					} else {
+						__bin_tag_writer.write_quic_len(#tag);
+					}
+					#(#writes)*
+				}
+			}
 		})
 		.collect();
 	let writer_finishes = all_fields.iter().map(|f| {

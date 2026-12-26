@@ -328,6 +328,10 @@ fn enum_payload_columns_follow_declaration_order_even_with_explicit_tags() {
 	assert_eq!(vec![Old::A(7), Old::B(9)].to_bytes(), historical);
 	let extended = vec![Extended::A(7), Extended::B(9)];
 	assert_eq!(extended.to_bytes(), historical);
+	assert_eq!(
+		vec![Extended::B(9), Extended::Added(0x1234)].to_bytes(),
+		[2, 1, 0x40, 0x40, 0x34, 0x12, 9]
+	);
 	assert_eq!(Vec::<Extended>::from_bytes(&historical), Ok(extended));
 	assert_eq!(
 		vec![Reordered::A(7), Reordered::B(9)].to_bytes(),
