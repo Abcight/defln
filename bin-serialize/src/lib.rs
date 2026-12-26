@@ -33,6 +33,14 @@
 //! assert_eq!(from_bytes::<u32>(&stream[used..]), Ok(99));
 //! ```
 //!
+//! # Choosing a decoder
+//!
+//! The caller supplies the schema and framing. Bytes carry no schema or
+//! algorithm identifier. Use the same sequence algorithm on both ends.
+//! For example, `Row::deserialize_id` reads one row and
+//! `Row::deserialize_column_id` reads the ID column of a serialized
+//! `Vec<Row>`. A mismatched decoder can succeed with unrelated values.
+//!
 //! # Wire Format
 //!
 //! - **Fixed-width types ([`FixedWidth`])**: little-endian primitives, `usize` /

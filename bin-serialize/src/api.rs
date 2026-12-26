@@ -405,6 +405,10 @@ where
 
 /// Selects how a `Vec<T>` or `[T]` is encoded and decoded.
 ///
+/// Explicit callers must use the same algorithm for writing, reading,
+/// skipping and projection. Ordinary vector operations select
+/// [`BinSerialize::SequenceAlgorithm`] automatically.
+///
 /// This trait is sealed. Manual [`BinSerialize`] implementations should pick
 /// [`FixedSequenceAlgorithm`](crate::FixedSequenceAlgorithm) for [`FixedWidth`]
 /// types or [`ScanningSequenceAlgorithm`](crate::ScanningSequenceAlgorithm) for
