@@ -761,6 +761,11 @@ impl<T: BinSerialize, E: BinSerialize> BinarySequenceAlgorithm<Result<T, E>>
 // ---------------------------------------------------------------------------
 
 /// Iterator over a validated enum tag column (`1`-byte fast path or QUIC varints).
+///
+/// ```compile_fail,E0624
+/// use bin_serialize::__private::EnumTagIter;
+/// let tags = EnumTagIter::<true>::new(&[0x40, 0x41], 1);
+/// ```
 pub struct EnumTagIter<'a, const ALL_1BYTE: bool> {
 	bytes: &'a [u8],
 	remaining: usize,
@@ -768,7 +773,7 @@ pub struct EnumTagIter<'a, const ALL_1BYTE: bool> {
 
 impl<'a, const ALL_1BYTE: bool> EnumTagIter<'a, ALL_1BYTE> {
 	#[inline(always)]
-	pub fn new(bytes: &'a [u8], count: usize) -> Self {
+	fn new(bytes: &'a [u8], count: usize) -> Self {
 		Self {
 			bytes,
 			remaining: count,
@@ -807,14 +812,14 @@ fn diagnose_invalid_1byte_tag(
 }
 
 /// Reads and validates `count` enum discriminant tags from `reader`, returning
-/// the raw tag byte slice and per-variant counts.
+/// the corresponding iterator and per-variant counts.
 #[inline]
 pub fn read_enum_tags_and_tally<'a, const V: usize, const ALL_1BYTE: bool>(
 	reader: &mut BinReader<'a>,
 	count: usize,
 	type_name: &'static str,
 	map_tag: impl Fn(u32) -> Option<usize>,
-) -> BinResult<(&'a [u8], [usize; V])> {
+) -> BinResult<(EnumTagIter<'a, ALL_1BYTE>, [usize; V])> {
 	let bytes = reader.rest();
 	ensure_len_at(bytes, 0, count)?;
 	let mut counts = [0usize; V];
@@ -833,7 +838,7 @@ pub fn read_enum_tags_and_tally<'a, const V: usize, const ALL_1BYTE: bool>(
 			};
 			counts[idx] += 1;
 		}
-		return Ok((reader.read_exact(count)?, counts));
+		return Ok((EnumTagIter::new(reader.read_exact(count)?, count), counts));
 	}
 	let mut tags = bytes;
 	for _ in 0..count {
@@ -843,7 +848,8 @@ pub fn read_enum_tags_and_tally<'a, const V: usize, const ALL_1BYTE: bool>(
 		};
 		counts[idx] += 1;
 	}
-	Ok((reader.read_exact(bytes.len() - tags.len())?, counts))
+	let encoded = reader.read_exact(bytes.len() - tags.len())?;
+	Ok((EnumTagIter::new(encoded, count), counts))
 }
 
 /// Stable columnar sequence algorithm for unit-only derived enums.

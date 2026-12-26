@@ -465,14 +465,12 @@ fn emit_enum_deserialize_body(
 	});
 	quote! {
 		let __bin_map_tag = #map_tag_fn;
-		let (__bin_tag_bytes, __bin_counts) =
+		let (mut __bin_tags, __bin_counts) =
 			#crate_path::__private::read_enum_tags_and_tally::<#variant_count, #all_tags_1byte>(
 				reader, count, ::std::any::type_name::<Self>(), __bin_map_tag,
 			)?;
 		#(#field_desers)*
 		let mut __bin_out = reader.alloc_vec(count)?;
-		let mut __bin_tags =
-			#crate_path::__private::EnumTagIter::<#all_tags_1byte>::new(__bin_tag_bytes, count);
 		while let ::std::option::Option::Some(__bin_wire_tag) = __bin_tags.next_tag()? {
 			let __bin_tag = __bin_map_tag(__bin_wire_tag).ok_or(
 				#crate_path::BinError::InvalidEnumTag {
@@ -732,14 +730,12 @@ fn expand_enum_columnar(
 				range: ::std::ops::Range<usize>,
 			) -> #crate_path::BinResult<::std::vec::Vec<Self>> {
 				let __bin_map_tag = #map_tag_fn;
-				let (__bin_tag_bytes, __bin_counts) =
+				let (mut __bin_tags, __bin_counts) =
 					#crate_path::__private::read_enum_tags_and_tally::<#variant_count, #all_tags_1byte>(
 						reader, count, ::std::any::type_name::<Self>(), __bin_map_tag,
 					)?;
 				let mut __bin_ranges = [const { 0usize..0usize }; #variant_count];
 				let mut __bin_selected_tags = reader.alloc_vec(range.len())?;
-				let mut __bin_tags =
-					#crate_path::__private::EnumTagIter::<#all_tags_1byte>::new(__bin_tag_bytes, count);
 				let mut __bin_row = 0usize;
 				while let ::std::option::Option::Some(__bin_wire_tag) = __bin_tags.next_tag()? {
 					if __bin_row == range.end {
