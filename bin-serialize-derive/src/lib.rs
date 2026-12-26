@@ -105,9 +105,10 @@ pub fn derive_bin_format(input: TokenStream) -> TokenStream {
 
 /// Derives `BinVersioned` for versioned single-field tuple enums.
 ///
-/// Requires `#[bin_versioned(latest = TargetType)]` and chains `From`
-/// conversions sequentially from each earlier variant through later variants
-/// into `TargetType`. Supports `#[bin_versioned(bound = "...")]` and
+/// The last variant's payload supplies the latest type. Each earlier payload
+/// upgrades via sequential `From` conversions in declaration order. An explicit
+/// `#[bin_versioned(latest = TargetType)]` remains supported.
+/// Supports `#[bin_versioned(bound = "...")]` and
 /// `#[bin_versioned(crate = path)]`.
 ///
 /// # Batch / Sequence Versioning

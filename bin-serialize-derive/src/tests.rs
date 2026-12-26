@@ -217,9 +217,7 @@ fn rejects_duplicate_and_overflowing_enum_discriminants() {
 #[test]
 fn rejects_invalid_and_duplicate_bin_versioned_attributes() {
 	assert_versioned_err(parse_quote! {
-		enum MissingAttr {
-			V1(V1),
-		}
+		enum NoVersions {}
 	});
 	assert_versioned_err(parse_quote! {
 		#[bin_versioned()]

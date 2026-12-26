@@ -671,8 +671,21 @@ impl<T> BinFormat for T where T: BinSerialize + BinReflect {}
 
 /// Trait for versioned enums that upgrade any historical variant to `Latest`.
 ///
-/// Usually derived via `#[derive(BinVersioned)]` with
-/// `#[bin_versioned(latest = TargetType)]`.
+/// The derive uses the last variant's payload as the latest schema.
+///
+/// ```
+/// use bin_serialize::BinVersioned;
+/// #[derive(BinVersioned)]
+/// enum History { V1(u8), V2(u16), V3(u32) }
+/// assert_eq!(History::V1(7).latest(), 7u32);
+/// ```
+///
+/// ```compile_fail
+/// use bin_serialize::BinVersioned;
+/// #[derive(BinVersioned)]
+/// #[bin_versioned(latest = u8)]
+/// enum History { V1(u8), V2(u16) }
+/// ```
 pub trait BinVersioned {
 	/// Target latest schema type.
 	type Latest;

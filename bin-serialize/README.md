@@ -76,7 +76,7 @@ assert_eq!(from_bytes::<u32>(&stream[used..]), Ok(99));
 | `#[bin_serialize(accessor = "name")]` | Struct field | Rename generated accessors |
 | `#[bin_serialize(debug_print)]` | Struct / Enum | Print per-field deserialization timing diagnostics |
 | `#[bin_reflect(skip)]` | Struct field | Omit from `BinReflect` metadata and field access |
-| `#[bin_versioned(latest = T)]` | Enum | Chain sequential `From` upgrades from older variants into `T` |
+| `#[bin_versioned(latest = T)]` | Enum | Optional explicit target for sequential `From` upgrades. Defaults to the last variant's payload |
 | `#[bin_*(bound = "...")]` | Struct / Enum | Replace auto-inferred `where` bounds |
 | `#[bin_*(crate = path)]` | Struct / Enum | Override the path to `bin_serialize` (default: `::bin_serialize`) |
 

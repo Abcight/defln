@@ -10,7 +10,6 @@ pub(crate) fn expand_bin_versioned(
 	let ident = &input.ident;
 	let options = parse_versioned_options(input)?;
 	let crate_path = &options.crate_path;
-	let latest_ty = &options.latest;
 	let data = match &input.data {
 		Data::Enum(data) => data,
 		_ => {
@@ -23,12 +22,6 @@ pub(crate) fn expand_bin_versioned(
 
 	let generics = add_version_bounds(input, data, &options)?;
 	let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
-	if data.variants.is_empty() {
-		return Err(syn::Error::new_spanned(
-			input,
-			"BinVersioned requires at least one variant",
-		));
-	}
 
 	let mut arms = Vec::new();
 	let version_types = data
@@ -36,6 +29,13 @@ pub(crate) fn expand_bin_versioned(
 		.iter()
 		.map(single_unnamed_field_type)
 		.collect::<syn::Result<Vec<_>>>()?;
+	let Some(&last) = version_types.last() else {
+		return Err(syn::Error::new_spanned(
+			input,
+			"BinVersioned requires at least one variant",
+		));
+	};
+	let latest_ty = options.latest.as_ref().unwrap_or(last);
 	for (variant_index, variant) in data.variants.iter().enumerate() {
 		let variant_ident = &variant.ident;
 		let bindings = quote! { value };

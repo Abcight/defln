@@ -877,7 +877,7 @@ fn hygiene_shadowed_prelude_raw_idents_and_accessor_attributes() {
 		}
 		#[derive(Debug, Clone, PartialEq, Eq, BinSerialize, BinVersioned)]
 		#[bin_serialize(crate = custom_bin)]
-		#[bin_versioned(latest = RawIdentRecord, crate = custom_bin)]
+		#[bin_versioned(crate = custom_bin)]
 		pub(super) enum RawVersioned {
 			V1(RawIdentRecord),
 		}
@@ -1388,7 +1388,6 @@ fn generic_bounds_visibility_non_send_recursive_and_custom_bounds() {
 		}
 	}
 	#[derive(Debug, Clone, PartialEq, Eq, BinSerialize, BinVersioned)]
-	#[bin_versioned(latest = VerV2<T>)]
 	enum GenericVersioned<T> {
 		V1(VerV1<T>),
 		V2(VerV2<T>),

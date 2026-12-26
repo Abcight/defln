@@ -14,7 +14,7 @@ pub(crate) struct ReflectTypeOptions {
 }
 
 pub(crate) struct VersionedTypeOptions {
-	pub(crate) latest: Type,
+	pub(crate) latest: Option<Type>,
 	pub(crate) custom_bounds: Option<Vec<syn::WherePredicate>>,
 	pub(crate) crate_path: syn::Path,
 }
@@ -346,9 +346,6 @@ pub(crate) fn parse_versioned_options(
 			}
 		},
 	)?;
-	let latest = latest.ok_or_else(|| {
-		syn::Error::new_spanned(input, "missing #[bin_versioned(latest = Type)]")
-	})?;
 	Ok(VersionedTypeOptions {
 		latest,
 		custom_bounds,
