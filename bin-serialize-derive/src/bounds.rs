@@ -242,6 +242,39 @@ fn is_std_root(ident: &str) -> bool {
 	matches!(ident, "std" | "core" | "alloc")
 }
 
+fn is_known_std_submod(ident: &str) -> bool {
+	matches!(
+		ident,
+		"sync"
+			| "cell"
+			| "collections"
+			| "num"
+			| "ops"
+			| "rc"
+			| "marker"
+			| "boxed"
+			| "vec"
+			| "string"
+			| "borrow"
+			| "mem"
+			| "cmp"
+			| "task"
+			| "pin"
+			| "net"
+			| "time"
+	)
+}
+
+fn is_zero_len_expr(expr: &syn::Expr) -> bool {
+	matches!(
+		expr,
+		syn::Expr::Lit(syn::ExprLit {
+			lit: syn::Lit::Int(lit),
+			..
+		}) if lit.base10_parse::<usize>().ok() == Some(0)
+	)
+}
+
 fn is_known_std_type_name(name: &str) -> bool {
 	const STD_NAMES: &[&str] = &[
 		"bool",
@@ -321,12 +354,16 @@ fn is_unconditional_std_default(ty: &Type) -> bool {
 	let Some(last) = type_path.path.segments.last() else {
 		return false;
 	};
-	let is_std_path =
-		type_path.path.segments.len() == 1 || is_std_root(&first.ident.to_string());
+	let name = last.ident.to_string();
+	let is_std_path = type_path.path.segments.len() == 1
+		|| is_std_root(&first.ident.to_string())
+		|| (type_path.path.segments.len() == 2
+			&& type_path.path.leading_colon.is_none()
+			&& is_known_std_submod(&first.ident.to_string())
+			&& is_known_std_type_name(&name));
 	if !is_std_path {
 		return false;
 	}
-	let name = last.ident.to_string();
 	if matches!(
 		name.as_str(),
 		"Option"
@@ -368,11 +405,21 @@ fn type_uses_only_std_or_param_paths(root: &Type, params: &HashSet<String>) -> b
 				return false;
 			};
 			let first_name = first.ident.to_string();
+			let last_name = type_path
+				.path
+				.segments
+				.last()
+				.map(|seg| seg.ident.to_string());
 			let allowed = if type_path.path.segments.len() == 1
 				&& type_path.path.leading_colon.is_none()
 			{
 				params.contains(&first_name) || is_known_std_type_name(&first_name)
-			} else if is_std_root(&first_name) {
+			} else if is_std_root(&first_name)
+				|| (type_path.path.segments.len() == 2
+					&& type_path.path.leading_colon.is_none()
+					&& is_known_std_submod(&first_name)
+					&& last_name.as_deref().is_some_and(is_known_std_type_name))
+			{
 				true
 			} else {
 				type_path.path.leading_colon.is_none() && params.contains(&first_name)
@@ -407,7 +454,11 @@ fn collect_skipped_default_targets(
 			Type::Group(group) => stack.push(&group.elem),
 			Type::Paren(paren) => stack.push(&paren.elem),
 			Type::Tuple(tuple) => stack.extend(tuple.elems.iter().rev()),
-			Type::Array(array) => stack.push(&array.elem),
+			Type::Array(array) => {
+				if !is_zero_len_expr(&array.len) {
+					stack.push(&array.elem);
+				}
+			}
 			Type::Path(type_path) => {
 				if !type_mentions_param(ty, params)
 					|| type_references_self_type(ty, self_ident)
@@ -431,14 +482,14 @@ fn collect_skipped_default_targets(
 	}
 }
 
-struct SkippedField {
+struct FieldInfo {
 	ty: Type,
 	vis_covers: bool,
 }
 
 struct FieldTypes {
-	active: Vec<Type>,
-	skipped: Vec<SkippedField>,
+	active: Vec<FieldInfo>,
+	skipped: Vec<FieldInfo>,
 }
 
 fn split_field_types(
@@ -450,22 +501,24 @@ fn split_field_types(
 	match &input.data {
 		Data::Struct(data) => {
 			for field in &data.fields {
+				let info = FieldInfo {
+					ty: field.ty.clone(),
+					vis_covers: vis_covers_struct(&field.vis, &input.vis),
+				};
 				if is_skipped(field)? {
-					skipped.push(SkippedField {
-						ty: field.ty.clone(),
-						vis_covers: vis_covers_struct(&field.vis, &input.vis),
-					});
+					skipped.push(info);
 				} else {
-					active.push(field.ty.clone());
+					active.push(info);
 				}
 			}
 		}
 		Data::Enum(data) => {
-			active.extend(
-				data.variants
-					.iter()
-					.flat_map(|v| v.fields.iter().map(|f| f.ty.clone())),
-			);
+			active.extend(data.variants.iter().flat_map(|v| {
+				v.fields.iter().map(|f| FieldInfo {
+					ty: f.ty.clone(),
+					vis_covers: true,
+				})
+			}));
 		}
 		Data::Union(_) => {}
 	}
@@ -476,8 +529,8 @@ fn apply_bounds(
 	input: &DeriveInput,
 	crate_path: &syn::Path,
 	custom_bounds: &Option<Vec<syn::WherePredicate>>,
-	field_types: &[Type],
-	skipped_types: &[SkippedField],
+	field_types: &[FieldInfo],
+	skipped_types: &[FieldInfo],
 	add_fixed: bool,
 	add_send: bool,
 ) -> syn::Generics {
@@ -490,8 +543,20 @@ fn apply_bounds(
 		return generics;
 	}
 	let mut targets = Vec::new();
-	for ty in field_types {
-		collect_bound_targets(ty, &type_params, &mut targets);
+	let mut send_targets = Vec::new();
+	for field in field_types {
+		let start = targets.len();
+		collect_bound_targets(&field.ty, &type_params, &mut targets);
+		if add_send && type_mentions_param(&field.ty, &type_params) {
+			if !type_references_self_type(&field.ty, &input.ident)
+				&& (field.vis_covers
+					|| type_uses_only_std_or_param_paths(&field.ty, &type_params))
+			{
+				send_targets.push(field.ty.clone());
+			} else {
+				send_targets.extend(targets[start..].iter().cloned());
+			}
+		}
 	}
 	let mut skipped_targets = Vec::new();
 	for skipped in skipped_types {
@@ -503,7 +568,7 @@ fn apply_bounds(
 			&mut skipped_targets,
 		);
 	}
-	if targets.is_empty() && skipped_targets.is_empty() {
+	if targets.is_empty() && send_targets.is_empty() && skipped_targets.is_empty() {
 		return generics;
 	}
 	let mut seen = existing_where_keys(&generics);
@@ -521,13 +586,13 @@ fn apply_bounds(
 				syn::parse_quote! { #target: #crate_path::FixedWidth },
 			);
 		}
-		if add_send {
-			push_unique_predicate(
-				predicates,
-				&mut seen,
-				syn::parse_quote! { #target: ::std::marker::Send },
-			);
-		}
+	}
+	for target in &send_targets {
+		push_unique_predicate(
+			predicates,
+			&mut seen,
+			syn::parse_quote! { #target: ::std::marker::Send },
+		);
 	}
 	for target in &skipped_targets {
 		push_unique_predicate(
@@ -575,7 +640,7 @@ pub(crate) fn add_accessor_bounds(
 	if fields
 		.active
 		.iter()
-		.any(|ty| type_references_self_type(ty, &input.ident))
+		.any(|field| type_references_self_type(&field.ty, &input.ident))
 	{
 		// Accessors invoke `<FieldTy as BinSerialize>::skip`, which for
 		// self-referential fields depends on `Self: BinSerialize` and its full bounds.

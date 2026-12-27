@@ -432,15 +432,15 @@ impl Lengths {
 
 	#[inline(always)]
 	pub(crate) fn add(&mut self, len: usize) {
-		self.total += len;
+		self.total = self.total.saturating_add(len);
 		if len > usize::from(MAX_1BYTE_VARINT) {
-			self.extra += serialized_len_prefix(len) - 1;
+			self.extra = self.extra.saturating_add(serialized_len_prefix(len) - 1);
 		}
 	}
 
 	#[inline(always)]
 	pub(crate) fn prefix_bytes(&self, count: usize) -> usize {
-		count + self.extra
+		count.saturating_add(self.extra)
 	}
 
 	#[inline(always)]

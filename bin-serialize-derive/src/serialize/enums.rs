@@ -457,18 +457,26 @@ fn emit_enum_deserialize_body(
 	all_tags_1byte: &TokenStream,
 	map_tag_fn: &TokenStream,
 	build_reconstruct_val: &TokenStream,
-	method: TokenStream,
+	use_par: bool,
 ) -> TokenStream {
 	let variant_count = variants.len();
 	let field_desers = variants.iter().flat_map(|v| &v.fields).map(|f| {
 		let (ext, col_iter, v_idx) = (&f.col_ext, &f.col_iter, f.v_idx);
+		let open_expr = if use_par {
+			quote! {
+				#crate_path::__private::ParColumnCursor::into_cursor(
+					#ext::open_par_cursor(reader, __bin_counts[#v_idx])?,
+				)?
+			}
+		} else {
+			quote! { #ext::open_cursor(reader, __bin_counts[#v_idx])? }
+		};
 		quote! {
 			let mut #col_iter = if __bin_counts[#v_idx] > 0 {
-				#ext::#method(reader, __bin_counts[#v_idx])?
+				::std::option::Option::Some(#open_expr)
 			} else {
-				::std::vec::Vec::new()
-			}
-			.into_iter();
+				::std::option::Option::None
+			};
 		}
 	});
 	quote! {
@@ -543,10 +551,15 @@ fn expand_enum_columnar(
 			.map(|f| {
 				let col_iter = &f.col_iter;
 				let next_val = quote! {
-					#col_iter.next().ok_or(#crate_path::BinError::UnexpectedEof {
-						needed: 1,
-						remaining: 0,
-					})?
+					#crate_path::__private::ColumnCursor::next_item(
+						#col_iter.as_mut().ok_or(
+							#crate_path::BinError::UnexpectedEof {
+								needed: 1,
+								remaining: 0,
+							},
+						)?,
+						reader,
+					)?
 				};
 				match &f.field.ident {
 					Some(id) => quote! { #id: #next_val },
@@ -619,9 +632,18 @@ fn expand_enum_columnar(
 	let range_fields = variants.iter().flat_map(|v| &v.fields).map(|f| {
 		let (ext, col_iter, v_idx) = (&f.col_ext, &f.col_iter, f.v_idx);
 		quote! {
-			let mut #col_iter = #ext::read_column_range(
-				reader, __bin_counts[#v_idx], __bin_ranges[#v_idx].clone(),
-			)?.into_iter();
+			let mut #col_iter = if __bin_counts[#v_idx] == 0 {
+				::std::option::Option::None
+			} else if __bin_ranges[#v_idx].is_empty() {
+				#ext::skip_column(reader, __bin_counts[#v_idx])?;
+				::std::option::Option::None
+			} else {
+				::std::option::Option::Some(#ext::open_cursor_range(
+					reader,
+					__bin_counts[#v_idx],
+					__bin_ranges[#v_idx].clone(),
+				)?)
+			};
 		}
 	});
 	let deser_col_body = emit_enum_deserialize_body(
@@ -630,7 +652,7 @@ fn expand_enum_columnar(
 		&all_tags_1byte,
 		&map_tag_fn,
 		&build_reconstruct_val,
-		quote! { deserialize_column },
+		false,
 	);
 	let deser_col_par_body = emit_enum_deserialize_body(
 		crate_path,
@@ -638,7 +660,7 @@ fn expand_enum_columnar(
 		&all_tags_1byte,
 		&map_tag_fn,
 		&build_reconstruct_val,
-		quote! { deserialize_column_par },
+		true,
 	);
 
 	let match_raw_vidx_and_tag = match_ref(

@@ -806,9 +806,9 @@ fn serialized_len_iter<I: ExactSizeIterator>(
 }
 
 #[inline]
-fn hash_table_bytes<E>(len: usize) -> BinResult<usize> {
+fn hash_table_bytes<E>(len: usize) -> Option<usize> {
 	if len == 0 {
-		return Ok(0);
+		return Some(0);
 	}
 	// Hashbrown uses ~7/8 max load factor rounded up to a power of two,
 	// with 1 control byte per bucket plus element storage.
@@ -817,55 +817,41 @@ fn hash_table_bytes<E>(len: usize) -> BinResult<usize> {
 	} else {
 		len.checked_mul(8)
 			.and_then(|scaled| scaled.checked_div(7))
-			.and_then(usize::checked_next_power_of_two)
-			.ok_or(BinError::MemoryLimitExceeded)?
+			.and_then(usize::checked_next_power_of_two)?
 	};
-	let stride = size_of::<E>()
-		.checked_add(1)
-		.ok_or(BinError::MemoryLimitExceeded)?;
-	buckets
-		.checked_mul(stride)
-		.ok_or(BinError::MemoryLimitExceeded)
+	let stride = size_of::<E>().checked_add(1)?;
+	buckets.checked_mul(stride)
 }
 
 #[inline]
-fn btree_bytes<E>(len: usize) -> BinResult<usize> {
+fn btree_bytes<E>(len: usize) -> Option<usize> {
 	if len == 0 {
-		return Ok(0);
+		return Some(0);
 	}
 	// Rust std BTree uses B = 6 (11 entries per node, 2-word header, plus
 	// 12 child pointers per internal node).
 	const CAP: usize = 11;
 	let leaf_node = CAP
 		.checked_mul(size_of::<E>())
-		.and_then(|bytes| bytes.checked_add(2 * size_of::<usize>()))
-		.ok_or(BinError::MemoryLimitExceeded)?;
+		.and_then(|bytes| bytes.checked_add(2 * size_of::<usize>()))?;
 	let nodes = len.div_ceil(CAP);
-	let leaf_bytes = nodes
-		.checked_mul(leaf_node)
-		.ok_or(BinError::MemoryLimitExceeded)?;
+	let leaf_bytes = nodes.checked_mul(leaf_node)?;
 	let internal_nodes = if nodes > 1 { nodes.div_ceil(6) } else { 0 };
-	let internal_extra = internal_nodes
-		.checked_mul(12 * size_of::<usize>())
-		.ok_or(BinError::MemoryLimitExceeded)?;
-	leaf_bytes
-		.checked_add(internal_extra)
-		.ok_or(BinError::MemoryLimitExceeded)
+	let internal_extra = internal_nodes.checked_mul(12 * size_of::<usize>())?;
+	leaf_bytes.checked_add(internal_extra)
 }
 
 #[inline]
-fn linked_list_bytes<T>(len: usize) -> BinResult<usize> {
-	let stride = size_of::<T>()
-		.checked_add(2 * size_of::<usize>())
-		.ok_or(BinError::MemoryLimitExceeded)?;
-	len.checked_mul(stride).ok_or(BinError::MemoryLimitExceeded)
+fn linked_list_bytes<T>(len: usize) -> Option<usize> {
+	let stride = size_of::<T>().checked_add(2 * size_of::<usize>())?;
+	len.checked_mul(stride)
 }
 
 #[inline(always)]
 fn deserialize_collection<T, C>(
 	reader: &mut BinReader<'_>,
 	width: WireWidth,
-	bytes_for: impl FnOnce(usize) -> BinResult<usize>,
+	bytes_for: impl FnOnce(usize) -> Option<usize>,
 	mut items: C,
 	mut try_reserve: impl FnMut(&mut C, usize) -> BinResult<()>,
 	read: impl Fn(&mut BinReader<'_>) -> BinResult<T>,
@@ -877,7 +863,7 @@ fn deserialize_collection<T, C>(
 	if len == 0 {
 		return Ok(items);
 	}
-	reader.charge_memory_mut(bytes_for(len)?)?;
+	reader.charge_computed_memory_mut(|| bytes_for(len))?;
 	let mut reserved = count.initial_capacity().max(1);
 	try_reserve(&mut items, reserved)?;
 	for index in 0..len {
@@ -1112,7 +1098,7 @@ macro_rules! impl_double_bound_range {
 			impl<T: BinSerialize> BinSerialize for $ty<T> {
 				type DeserTarget = $ty<T::DeserTarget>;
 				type ArrayAlgorithm<const N: usize> = StandardArrayAlgorithm;
-				type SequenceAlgorithm = ScanningSequenceAlgorithm;
+				type SequenceAlgorithm = ColumnarSequenceAlgorithm;
 				const WIRE_WIDTH: WireWidth = <(T, T) as BinSerialize>::WIRE_WIDTH;
 
 				#[inline]
@@ -1183,6 +1169,195 @@ macro_rules! impl_double_bound_range {
 					Ok($ctor)
 				}
 			}
+
+			impl<T: BinSerialize> ColumnarSequence for $ty<T> {
+				#[inline]
+				fn min_column_bytes(count: usize) -> Option<usize> {
+					let col =
+						<SeqAlg<T> as SequenceColumnExt<T>>::min_column_bytes(count)?;
+					col.checked_add(col)
+				}
+
+				fn serialize_column_items<S: Borrow<Self>>(
+					values: &[S],
+					with_len: bool,
+					buffer: &mut Vec<u8>,
+				) {
+					let count = values.len();
+					if count == 0 {
+						if with_len {
+							write_len(buffer, 0);
+						}
+						return;
+					}
+					if const { DirectOf::<T>::LAYOUT.supported() } {
+						let mut col_start = DirectOf::<T>::default();
+						let mut col_end = DirectOf::<T>::default();
+						if const { DirectOf::<T>::LAYOUT.needs_measure() } {
+							for item in values {
+								let $s = item.borrow();
+								let (start, end) = ($start, $end);
+								col_start.measure(start);
+								col_end.measure(end);
+							}
+						}
+						let len_start = col_start.measured_len(count);
+						let len_end = col_end.measured_len(count);
+						write_reserved_with_len(
+							buffer,
+							count,
+							with_len,
+							len_start + len_end,
+							|mut region| {
+								let start_dst = region.take_prefix(len_start);
+								let mut start_w =
+									col_start.init_writer(start_dst, count);
+								let end_dst = region.take_prefix(len_end);
+								let mut end_w =
+									col_end.init_writer(end_dst, count);
+								for chunk in values.chunks(64) {
+									let tile_len = chunk.len();
+									<DirectOf<T> as DirectEncode<T>>::write_tile(
+										&mut start_w,
+										chunk.iter().map(|item| {
+											let $s = item.borrow();
+											$start
+										}),
+										tile_len,
+									);
+									<DirectOf<T> as DirectEncode<T>>::write_tile(
+										&mut end_w,
+										chunk.iter().map(|item| {
+											let $s = item.borrow();
+											$end
+										}),
+										tile_len,
+									);
+								}
+								start_w.finish();
+								end_w.finish();
+							},
+						);
+						return;
+					}
+					begin_columnar_fallback::<Self>(buffer, count, with_len, || {
+						let start_hint =
+							<SeqAlg<T> as SequenceColumnExt<T>>::column_size_hint(
+								values.iter().map(|item| {
+									let $s = item.borrow();
+									$start
+								}),
+								count,
+							);
+						let end_hint =
+							<SeqAlg<T> as SequenceColumnExt<T>>::column_size_hint(
+								values.iter().map(|item| {
+									let $s = item.borrow();
+									$end
+								}),
+								count,
+							);
+						start_hint.saturating_add(end_hint)
+					});
+					<SeqAlg<T> as SequenceColumnExt<T>>::serialize_column(
+						values.iter().map(|item| {
+							let $s = item.borrow();
+							$start
+						}),
+						count,
+						buffer,
+					);
+					<SeqAlg<T> as SequenceColumnExt<T>>::serialize_column(
+						values.iter().map(|item| {
+							let $s = item.borrow();
+							$end
+						}),
+						count,
+						buffer,
+					);
+				}
+
+				fn column_serialized_len<'a, Iter>(
+					values: Iter,
+					count: usize,
+				) -> usize
+				where
+					Self: 'a,
+					Iter: Iterator<Item = &'a Self> + Clone,
+				{
+					let start_len =
+						<SeqAlg<T> as SequenceColumnExt<T>>::column_serialized_len(
+							values.clone().map(|$s| $start),
+							count,
+						);
+					let end_len =
+						<SeqAlg<T> as SequenceColumnExt<T>>::column_serialized_len(
+							values.map(|$s| $end),
+							count,
+						);
+					start_len + end_len
+				}
+
+				fn skip_column(
+					reader: &mut BinReader<'_>,
+					count: usize,
+				) -> BinResult<()> {
+					<SeqAlg<T> as SequenceColumnExt<T>>::skip_column(reader, count)?;
+					<SeqAlg<T> as SequenceColumnExt<T>>::skip_column(reader, count)
+				}
+
+				fn deserialize_column_range(
+					reader: &mut BinReader<'_>,
+					count: usize,
+					range: Range<usize>,
+				) -> BinResult<Vec<Self::DeserTarget>> {
+					let (mut col_start, mut col_end) = if range.len() == count {
+						(
+							<SeqAlg<T>>::open_cursor(reader, count)?,
+							<SeqAlg<T>>::open_cursor(reader, count)?,
+						)
+					} else {
+						(
+							<SeqAlg<T>>::open_cursor_range(
+								reader,
+								count,
+								range.clone(),
+							)?,
+							<SeqAlg<T>>::open_cursor_range(
+								reader,
+								count,
+								range.clone(),
+							)?,
+						)
+					};
+					reader.collect_rows(range.len(), |row, reader| {
+						let $a = col_start.next_row(row, reader)?;
+						let $b = col_end.next_row(row, reader)?;
+						Ok($ctor)
+					})
+				}
+
+				fn deserialize_column_par(
+					reader: &mut BinReader<'_>,
+					count: usize,
+				) -> BinResult<Vec<Self::DeserTarget>> {
+					let mut col_start =
+						<SeqAlg<T> as SequenceColumnExt<T>>::open_par_cursor(
+							reader, count,
+						)?
+						.into_cursor()?;
+					let mut col_end =
+						<SeqAlg<T> as SequenceColumnExt<T>>::open_par_cursor(
+							reader, count,
+						)?
+						.into_cursor()?;
+					reader.collect_rows(count, |row, reader| {
+						let $a = col_start.next_row(row, reader)?;
+						let $b = col_end.next_row(row, reader)?;
+						Ok($ctor)
+					})
+				}
+			}
 		)*
 	};
 }
@@ -1204,7 +1379,7 @@ macro_rules! impl_single_bound_range {
 			impl<T: BinSerialize> BinSerialize for $ty<T> {
 				type DeserTarget = $ty<T::DeserTarget>;
 				type ArrayAlgorithm<const N: usize> = StandardArrayAlgorithm;
-				type SequenceAlgorithm = ScanningSequenceAlgorithm;
+				type SequenceAlgorithm = ColumnarSequenceAlgorithm;
 				const WIRE_WIDTH: WireWidth = T::WIRE_WIDTH;
 
 				#[inline]
@@ -1259,6 +1434,122 @@ macro_rules! impl_single_bound_range {
 							remaining_depth,
 							par,
 						)?,
+					})
+				}
+			}
+
+			impl<T: BinSerialize> ColumnarSequence for $ty<T> {
+				#[inline]
+				fn min_column_bytes(count: usize) -> Option<usize> {
+					<SeqAlg<T> as SequenceColumnExt<T>>::min_column_bytes(count)
+				}
+
+				fn serialize_column_items<S: Borrow<Self>>(
+					values: &[S],
+					with_len: bool,
+					buffer: &mut Vec<u8>,
+				) {
+					let count = values.len();
+					if count == 0 {
+						if with_len {
+							write_len(buffer, 0);
+						}
+						return;
+					}
+					if const { DirectOf::<T>::LAYOUT.supported() } {
+						let mut col = DirectOf::<T>::default();
+						if const { DirectOf::<T>::LAYOUT.needs_measure() } {
+							for item in values {
+								col.measure(&item.borrow().$field);
+							}
+						}
+						let len_col = col.measured_len(count);
+						write_reserved_with_len(
+							buffer,
+							count,
+							with_len,
+							len_col,
+							|region| {
+								let mut writer = col.init_writer(region, count);
+								for chunk in values.chunks(64) {
+									let vals = chunk
+										.iter()
+										.map(|item| &item.borrow().$field);
+									<DirectOf<T> as DirectEncode<T>>::write_tile(
+										&mut writer,
+										vals,
+										chunk.len(),
+									);
+								}
+								writer.finish();
+							},
+						);
+						return;
+					}
+					begin_columnar_fallback::<Self>(buffer, count, with_len, || {
+						<SeqAlg<T> as SequenceColumnExt<T>>::column_size_hint(
+							values.iter().map(|item| &item.borrow().$field),
+							count,
+						)
+					});
+					<SeqAlg<T> as SequenceColumnExt<T>>::serialize_column(
+						values.iter().map(|item| &item.borrow().$field),
+						count,
+						buffer,
+					);
+				}
+
+				fn column_serialized_len<'a, Iter>(
+					values: Iter,
+					count: usize,
+				) -> usize
+				where
+					Self: 'a,
+					Iter: Iterator<Item = &'a Self> + Clone,
+				{
+					<SeqAlg<T> as SequenceColumnExt<T>>::column_serialized_len(
+						values.map(|item| &item.$field),
+						count,
+					)
+				}
+
+				fn skip_column(
+					reader: &mut BinReader<'_>,
+					count: usize,
+				) -> BinResult<()> {
+					<SeqAlg<T> as SequenceColumnExt<T>>::skip_column(reader, count)
+				}
+
+				fn deserialize_column_range(
+					reader: &mut BinReader<'_>,
+					count: usize,
+					range: Range<usize>,
+				) -> BinResult<Vec<Self::DeserTarget>> {
+					let mut col = if range.len() == count {
+						<SeqAlg<T>>::open_cursor(reader, count)?
+					} else {
+						<SeqAlg<T>>::open_cursor_range(reader, count, range.clone())?
+					};
+					reader.collect_rows(range.len(), |row, reader| {
+						Ok($ty {
+							$field: col.next_row(row, reader)?,
+						})
+					})
+				}
+
+				fn deserialize_column_par(
+					reader: &mut BinReader<'_>,
+					count: usize,
+				) -> BinResult<Vec<Self::DeserTarget>> {
+					let mut col =
+						<SeqAlg<T> as SequenceColumnExt<T>>::open_par_cursor(
+							reader, count,
+						)?
+						.into_cursor()?;
+					reader.collect_rows(count, |row, reader| {
+						Ok($ty {
+							$field: col.next_row(row, reader)?,
+						})
 					})
 				}
 			}

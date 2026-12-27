@@ -500,6 +500,13 @@ pub(crate) fn deserialize_column_scanning<T: BinSerialize>(
 		}
 		return Ok(items);
 	}
+	if const { matches!(T::WIRE_WIDTH, WireWidth::Fixed(_)) } {
+		let mut items = reader.alloc_vec_mut::<T::DeserTarget>(count)?;
+		for _ in 0..count {
+			items.push(reader.read_element::<T>(par)?);
+		}
+		return Ok(items);
+	}
 	let initial_cap = bounded_capacity_for::<T::DeserTarget>(
 		count,
 		T::WIRE_WIDTH,
@@ -512,10 +519,7 @@ pub(crate) fn deserialize_column_scanning<T: BinSerialize>(
 		if items.len() == reserved {
 			let next = reserved.saturating_mul(2).min(count);
 			let add = next - reserved;
-			let extra_bytes = add
-				.checked_mul(elem_size)
-				.ok_or(BinError::MemoryLimitExceeded)?;
-			reader.charge_memory_mut(extra_bytes)?;
+			reader.charge_computed_memory_mut(|| add.checked_mul(elem_size))?;
 			items
 				.try_reserve_exact(add)
 				.map_err(|_| BinError::AllocationFailed)?;
@@ -934,10 +938,12 @@ where
 		return BinDeserializePromise { receiver };
 	}
 	if range.end > bytes.len() {
-		let _ = sender.send(Err(BinError::UnexpectedEof {
-			needed: range.end - range.start,
-			remaining: bytes.len().saturating_sub(range.start),
-		}));
+		let (needed, remaining) = if range.start > bytes.len() {
+			(range.end, bytes.len())
+		} else {
+			(range.end - range.start, bytes.len() - range.start)
+		};
+		let _ = sender.send(Err(BinError::UnexpectedEof { needed, remaining }));
 		return BinDeserializePromise { receiver };
 	}
 	rayon::spawn(move || {

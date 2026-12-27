@@ -216,6 +216,26 @@ fn emit_deserialize_par_body(
 ) -> TokenStream {
 	let unwraps = emit_unwrap_cursors(crate_path, cols);
 	if !parallel_struct_enabled {
+		let single_par_fast_path = if cols.len() == 1 {
+			let col = &cols[0];
+			let (ext, val) = (&col.col_ext, &col.val);
+			quote! {
+				if const { #ext::HAS_PARALLEL_COLUMN_DECODE }
+					&& #crate_path::__private::parallel_column_eligible(
+						reader.remaining(),
+					)
+				{
+					let __bin_vals = #ext::deserialize_column_par(reader, count)?;
+					let mut __bin_out = reader.alloc_vec(count)?;
+					for #val in __bin_vals {
+						__bin_out.push(#build_from_par_vals);
+					}
+					return ::std::result::Result::Ok(__bin_out);
+				}
+			}
+		} else {
+			quote! {}
+		};
 		let decls = cols.iter().map(|c| {
 			let (cur, ext) = (&c.cursor, &c.col_ext);
 			quote! { let mut #cur: ::std::option::Option<#ext::Cursor<'_>> = ::std::option::Option::None; }
@@ -231,6 +251,7 @@ fn emit_deserialize_par_body(
 			}
 		});
 		return quote! {
+			#single_par_fast_path
 			#(#decls)*
 			#opens
 			#unwraps
@@ -276,25 +297,73 @@ fn emit_deserialize_par_body(
 		quote! { let mut #cur = #crate_path::__private::ParColumnCursor::into_cursor(#cur)?; }
 	});
 
-	let row_expr = if has_skipped {
+	let decode_call = if has_skipped {
 		let next_rows = cols.iter().map(|c| {
 			let cur = &c.cursor;
 			quote! { #crate_path::__private::ColumnCursor::next_row(&mut #cur, __bin_row, reader)? }
 		});
-		quote! { (#(#next_rows,)*) }
-	} else {
-		build_from_cursors.clone()
-	};
-	let finish_rows = if has_skipped {
+		let chunk_row_expr = quote! { (#(#next_rows,)*) };
+		let into_cursors_seq = into_cursors.clone();
 		let vals: Vec<&Ident> = cols.iter().map(|c| &c.val).collect();
 		quote! {
-			let __bin_rows = __bin_rows?;
-			let mut __bin_out = reader.alloc_vec(count)?;
-			__bin_out.extend(__bin_rows.into_iter().map(|(#(#vals,)*)| #build_from_par_vals));
-			::std::result::Result::Ok(__bin_out)
+			if let ::std::option::Option::Some(__bin_chunk_size) =
+				#crate_path::__private::parallel_chunk_size(count, __bin_wire_bytes)
+			{
+				#crate_path::__private::decode_column_chunks_par(
+					reader,
+					(#(#cursors,)*),
+					count,
+					__bin_chunk_size,
+					|(#(#cursors,)*), __bin_mid, reader| {
+						#(#splits)*
+						::std::result::Result::Ok(((#(#lefts,)*), (#(#rights,)*)))
+					},
+					|(#(#cursors,)*), __bin_n, reader| {
+						#(#into_cursors)*
+						#crate_path::__private::collect_rows(
+							reader,
+							__bin_n,
+							|__bin_row, reader| {
+								::std::result::Result::Ok(#chunk_row_expr)
+							},
+						)
+					},
+					|(#(#vals,)*)| #build_from_par_vals,
+				)
+			} else {
+				#(#into_cursors_seq)*
+				#crate_path::__private::collect_rows(
+					reader,
+					count,
+					|__bin_row, reader| {
+						::std::result::Result::Ok(#build_from_cursors)
+					},
+				)
+			}
 		}
 	} else {
-		quote! { __bin_rows }
+		quote! {
+			#crate_path::__private::decode_column_cursor_par(
+				reader,
+				(#(#cursors,)*),
+				count,
+				__bin_wire_bytes,
+				|(#(#cursors,)*), __bin_mid, reader| {
+					#(#splits)*
+					::std::result::Result::Ok(((#(#lefts,)*), (#(#rights,)*)))
+				},
+				|(#(#cursors,)*), __bin_n, reader| {
+					#(#into_cursors)*
+					#crate_path::__private::collect_rows(
+						reader,
+						__bin_n,
+						|__bin_row, reader| {
+							::std::result::Result::Ok(#build_from_cursors)
+						},
+					)
+				},
+			)
+		}
 	};
 
 	quote! {
@@ -304,23 +373,7 @@ fn emit_deserialize_par_body(
 		#opens
 		let __bin_wire_bytes = __bin_start_rem - reader.remaining();
 		#unwraps
-		let __bin_rows = #crate_path::__private::decode_column_cursor_par(
-			reader,
-			(#(#cursors,)*),
-			count,
-			__bin_wire_bytes,
-			|(#(#cursors,)*), __bin_mid, reader| {
-				#(#splits)*
-				::std::result::Result::Ok(((#(#lefts,)*), (#(#rights,)*)))
-			},
-			|(#(#cursors,)*), __bin_n, reader| {
-				#(#into_cursors)*
-				#crate_path::__private::collect_rows(reader, __bin_n, |__bin_row, reader| {
-					::std::result::Result::Ok(#row_expr)
-				})
-			},
-		);
-		#finish_rows
+		#decode_call
 	}
 }
 

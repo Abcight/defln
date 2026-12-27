@@ -407,6 +407,21 @@ fn duration_networking_ranges_and_tuples() {
 	assert_roundtrip(&(String::from("a")..=String::from("z")));
 	assert_eq!(<Box<u32>>::WIRE_WIDTH, WireWidth::Variable);
 
+	// Columnar range sequences (fixed & variable bounds) + partial deserialization.
+	assert_eq!(
+		assert_partial_deser(vec![1u16..10, 2..20]),
+		[2, 1, 0, 2, 0, 10, 0, 20, 0]
+	);
+	assert_partial_deser(vec![1u32..=5, 6..=10, 11..=15]);
+	assert_partial_deser(vec![
+		String::from("a")..String::from("z"),
+		String::from("k")..String::from("m"),
+	]);
+	assert_partial_deser(vec![10u16.., 20.., 30..]);
+	assert_partial_deser(vec![..10u16, ..20, ..30]);
+	assert_partial_deser(vec![..=10u8, ..=20, ..=30]);
+	assert_partial_deser(vec![String::from("p").., String::from("q")..]);
+
 	assert_fixed_roundtrip((42u32,), 4);
 	assert_fixed_roundtrip((1u8, 2u16, 3u32, 4u64, 5i8, 6i16, 7i32, 8i64, 9u8), 31);
 	assert_roundtrip(&(

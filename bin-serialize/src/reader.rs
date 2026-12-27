@@ -406,7 +406,7 @@ impl<'a> BinReader<'a> {
 	}
 
 	#[inline(always)]
-	fn is_memory_unlimited(&self) -> bool {
+	pub(crate) fn is_memory_unlimited(&self) -> bool {
 		self.budget
 			.counters()
 			.is_none_or(|counters| counters.get(Quota::Memory).is_unlimited())
@@ -416,6 +416,18 @@ impl<'a> BinReader<'a> {
 	#[inline]
 	pub(crate) fn charge_memory_mut(&mut self, bytes: usize) -> BinResult<()> {
 		self.budget.charge_mut(Quota::Memory, bytes)
+	}
+
+	#[inline]
+	pub(crate) fn charge_computed_memory_mut(
+		&mut self,
+		bytes: impl FnOnce() -> Option<usize>,
+	) -> BinResult<()> {
+		if self.is_memory_unlimited() {
+			return bytes().map(|_| ()).ok_or(BinError::AllocationFailed);
+		}
+		let amount = bytes().ok_or(BinError::MemoryLimitExceeded)?;
+		self.charge_memory_mut(amount)
 	}
 
 	/// Charge storage before allocating it in a custom deserializer.

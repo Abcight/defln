@@ -24,7 +24,8 @@ Here is what changes when each feature is enabled:
        active fields).
     2. Parallel row-chunk decoding for `Vec<T>` when `T` is a `#[bin_serialize(par)]`
        struct (with at least 2 active fields) or `String` (as well as columnar
-       `Option`, `Result`, and `Vec` wrappers containing `String`).
+       `Option`, `Result`, `Vec`, and single-field struct wrappers containing
+       `String`).
     3. Background range decoding APIs: `spawn_deserialize_range`,
        `spawn_deserialize_range_with`, and `BinDeserializePromise`.
   - Default `from_bytes` / `from_bytes_with` calls remain sequential even when

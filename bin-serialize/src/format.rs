@@ -304,8 +304,11 @@ fn read_varint_u64_multibyte_slice<'a>(
 
 #[inline]
 pub fn ensure_len_at(bytes: &[u8], offset: usize, len: usize) -> BinResult<()> {
-	let remaining = bytes.len().saturating_sub(offset);
-	if offset > bytes.len() || remaining < len {
+	if offset > bytes.len() {
+		return Err(unexpected_eof(offset.saturating_add(len), bytes.len()));
+	}
+	let remaining = bytes.len() - offset;
+	if remaining < len {
 		return Err(unexpected_eof(len, remaining));
 	}
 	Ok(())

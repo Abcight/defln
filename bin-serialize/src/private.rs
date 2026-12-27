@@ -533,6 +533,92 @@ pub fn assert_send<T: Send>() {}
 #[cfg(feature = "parallel")]
 pub(crate) const PARALLEL_MIN_WIRE_BYTES: usize = 128 * 1024;
 
+#[inline]
+pub fn parallel_column_eligible(wire_bytes: usize) -> bool {
+	#[cfg(feature = "parallel")]
+	{
+		wire_bytes >= PARALLEL_MIN_WIRE_BYTES && rayon::current_num_threads() > 1
+	}
+	#[cfg(not(feature = "parallel"))]
+	{
+		let _ = wire_bytes;
+		false
+	}
+}
+
+#[inline]
+pub fn parallel_chunk_size(count: usize, wire_bytes: usize) -> Option<usize> {
+	#[cfg(feature = "parallel")]
+	if count >= 512 && wire_bytes >= PARALLEL_MIN_WIRE_BYTES {
+		let threads = rayon::current_num_threads();
+		if threads > 1 {
+			// Round to whole bitmap words, with at least four words per chunk.
+			let chunk_size = (count / threads).div_ceil(64).max(4) * 64;
+			if chunk_size < count {
+				return Some(chunk_size);
+			}
+		}
+	}
+	#[cfg(not(feature = "parallel"))]
+	let _ = (count, wire_bytes);
+	None
+}
+
+#[inline]
+pub fn decode_column_chunks_par<C, ChunkRow, OutRow, S, D, M>(
+	reader: &mut BinReader<'_>,
+	cursor: C,
+	count: usize,
+	chunk_size: usize,
+	split: S,
+	decode_chunk: D,
+	mut map_row: M,
+) -> BinResult<Vec<OutRow>>
+where
+	C: Send,
+	ChunkRow: Send,
+	S: Fn(C, usize, &BinReader<'_>) -> BinResult<(C, C)> + Sync,
+	D: Fn(C, usize, &mut BinReader<'_>) -> BinResult<Vec<ChunkRow>> + Sync,
+	M: FnMut(ChunkRow) -> OutRow,
+{
+	#[cfg(feature = "parallel")]
+	{
+		use rayon::prelude::*;
+
+		let num_chunks = count.div_ceil(chunk_size);
+		let mut chunks = reader.alloc_vec(num_chunks)?;
+		reader.charge_array::<Vec<ChunkRow>>(num_chunks)?;
+		let mut remaining = cursor;
+		let mut rows = count;
+		while rows > chunk_size {
+			let (left, right) = split(remaining, chunk_size, reader)?;
+			chunks.push((left, chunk_size));
+			remaining = right;
+			rows -= chunk_size;
+		}
+		chunks.push((remaining, rows));
+
+		let parent = &*reader;
+		let parts = chunks
+			.into_par_iter()
+			.map(|(chunk, len)| decode_chunk(chunk, len, &mut parent.child(&[])))
+			.collect::<BinResult<Vec<_>>>()?;
+		let mut out = reader.alloc_vec(count)?;
+		for part in parts {
+			out.extend(part.into_iter().map(&mut map_row));
+		}
+		Ok(out)
+	}
+	#[cfg(not(feature = "parallel"))]
+	{
+		let _ = (chunk_size, split);
+		let rows = decode_chunk(cursor, count, reader)?;
+		let mut out = reader.alloc_vec(count)?;
+		out.extend(rows.into_iter().map(&mut map_row));
+		Ok(out)
+	}
+}
+
 /// Iteratively splits a parallel column cursor into row chunks and decodes them
 /// in parallel when the `parallel` feature is enabled and the workload exceeds
 /// the parallelism threshold; otherwise decodes sequentially in a single allocation.
@@ -551,45 +637,17 @@ where
 	S: Fn(C, usize, &BinReader<'_>) -> BinResult<(C, C)> + Sync,
 	D: Fn(C, usize, &mut BinReader<'_>) -> BinResult<Vec<T>> + Sync,
 {
-	#[cfg(feature = "parallel")]
-	if count >= 512 && wire_bytes >= PARALLEL_MIN_WIRE_BYTES {
-		let threads = rayon::current_num_threads();
-		if threads > 1 {
-			// Round to whole bitmap words, with at least four words per chunk.
-			let chunk_size = (count / threads).div_ceil(64).max(4) * 64;
-			if chunk_size < count {
-				use rayon::prelude::*;
-
-				let num_chunks = count.div_ceil(chunk_size);
-				let mut chunks = reader.alloc_vec(num_chunks)?;
-				reader.charge_array::<Vec<T>>(num_chunks)?;
-				let mut remaining = cursor;
-				let mut rows = count;
-				while rows > chunk_size {
-					let (left, right) = split(remaining, chunk_size, reader)?;
-					chunks.push((left, chunk_size));
-					remaining = right;
-					rows -= chunk_size;
-				}
-				chunks.push((remaining, rows));
-
-				let parent = &*reader;
-				let parts = chunks
-					.into_par_iter()
-					.map(|(chunk, len)| {
-						decode_chunk(chunk, len, &mut parent.child(&[]))
-					})
-					.collect::<BinResult<Vec<_>>>()?;
-				let mut out = reader.alloc_vec(count)?;
-				for part in parts {
-					out.extend(part);
-				}
-				return Ok(out);
-			}
-		}
+	if let Some(chunk_size) = parallel_chunk_size(count, wire_bytes) {
+		return decode_column_chunks_par(
+			reader,
+			cursor,
+			count,
+			chunk_size,
+			split,
+			decode_chunk,
+			|row| row,
+		);
 	}
-	#[cfg(not(feature = "parallel"))]
-	let _ = (wire_bytes, split);
 	decode_chunk(cursor, count, reader)
 }
 

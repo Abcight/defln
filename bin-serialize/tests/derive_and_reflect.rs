@@ -12,7 +12,7 @@ use std::hash::RandomState;
 use std::marker::PhantomData;
 use std::num::NonZeroU32;
 use std::rc::Rc;
-use std::sync::{Arc, Mutex};
+use std::sync::{self, Arc, Mutex};
 use std::time::Duration;
 
 use bin_serialize::{
@@ -208,6 +208,28 @@ fn struct_layouts_fixed_reordered_skipped_and_accessors() {
 		from_bytes::<AllSkippedFixed>(&[]),
 		Ok(AllSkippedFixed {
 			data: BigSkipped([0; 32]),
+		})
+	);
+
+	#[derive(Debug, Clone, PartialEq, Eq, BinSerialize)]
+	#[bin_serialize(fixed)]
+	struct FixedTrailingUnit {
+		head: u32,
+		unit: (),
+		tail: u16,
+	}
+	assert_eq!(
+		FixedTrailingUnit::deserialize_unit(&[]),
+		Err(BinError::UnexpectedEof {
+			needed: 4,
+			remaining: 0,
+		})
+	);
+	assert_eq!(
+		FixedTrailingUnit::deserialize_tail(&[0, 0]),
+		Err(BinError::UnexpectedEof {
+			needed: 6,
+			remaining: 2,
 		})
 	);
 
@@ -1032,9 +1054,22 @@ pub struct PublicSkippedStdWrappers<T, U, S = RandomState> {
 	#[bin_serialize(skip)]
 	shared: Arc<Mutex<T>>,
 	#[bin_serialize(skip)]
+	submod_mutex: sync::Mutex<T>,
+	#[bin_serialize(skip)]
+	empty_arr: [U; 0],
+	#[bin_serialize(skip)]
 	map_default_hasher: HashMap<U, u32>,
 	#[bin_serialize(skip)]
 	map_custom_hasher: HashMap<U, u32, S>,
+}
+
+#[derive(Debug, PartialEq, Eq, BinSerialize)]
+#[bin_serialize(par)]
+pub struct ParGenericArcAndBorrow<'a, T> {
+	pub id: u64,
+	pub shared: Arc<T>,
+	pub slice: Arc<[T]>,
+	pub marker: PhantomData<&'a T>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, BinSerialize)]
@@ -1281,6 +1316,8 @@ fn generic_bounds_visibility_non_send_recursive_and_custom_bounds() {
 			boxed: Box::new(99),
 			boxed_slice: Box::new([NonDefaultNonSerialize]),
 			shared: Arc::new(Mutex::new(55)),
+			submod_mutex: sync::Mutex::new(11),
+			empty_arr: [],
 			map_default_hasher: HashMap::new(),
 			map_custom_hasher: HashMap::new(),
 		};
@@ -1296,10 +1333,22 @@ fn generic_bounds_visibility_non_send_recursive_and_custom_bounds() {
 			*decoded.boxed,
 			decoded.boxed_slice.is_empty(),
 			*decoded.shared.lock().unwrap(),
+			*decoded.submod_mutex.lock().unwrap(),
+			decoded.empty_arr.len(),
 			decoded.map_default_hasher.is_empty(),
 			decoded.map_custom_hasher.is_empty(),
 		),
-		(7, 0, true, 0, true, true)
+		(7, 0, true, 0, 0, 0, true, true)
+	);
+	let par_arc = ParGenericArcAndBorrow {
+		id: 42,
+		shared: Arc::new(String::from("arc")),
+		slice: Arc::from([String::from("x"), String::from("y")]),
+		marker: PhantomData,
+	};
+	assert_eq!(
+		from_bytes_par::<ParGenericArcAndBorrow<'_, String>>(&to_bytes(&par_arc)),
+		Ok(par_arc)
 	);
 	assert_eq!(
 		PublicSkippedStdWrappers::<

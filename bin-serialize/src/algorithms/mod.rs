@@ -90,15 +90,11 @@ where
 	A: SequenceColumnExt<T>,
 	C: ColumnCursor<Item = T::DeserTarget>,
 {
-	#[cfg(feature = "parallel")]
 	if const { A::HAS_PARALLEL_COLUMN_DECODE }
-		&& reader.remaining() >= crate::__private::PARALLEL_MIN_WIRE_BYTES
-		&& rayon::current_num_threads() > 1
+		&& crate::__private::parallel_column_eligible(reader.remaining())
 	{
 		return open_par(reader, count)?.take_items(count, reader);
 	}
-	#[cfg(not(feature = "parallel"))]
-	let _ = open_par;
 	A::open_par_cursor(reader, count)?
 		.into_cursor()?
 		.take_items(count, reader)

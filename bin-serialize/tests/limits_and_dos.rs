@@ -194,6 +194,36 @@ fn trusted_options_keep_wire_validation_and_builders_compose() {
 		reader.charge_memory(usize::MAX).unwrap();
 		reader.charge_memory(1).unwrap();
 	}
+
+	// Overflowing collection cost estimates under Trusted return AllocationFailed,
+	// never MemoryLimitExceeded.
+	let huge_count: Vec<u8> = if usize::BITS <= 32 {
+		((0b11u64 << 62) | (usize::MAX as u64))
+			.to_be_bytes()
+			.to_vec()
+	} else {
+		vec![0xffu8; 9]
+	};
+	assert_eq!(
+		from_bytes_with::<HashSet<()>>(&huge_count, DecodeOptions::Trusted),
+		Err(BinError::AllocationFailed)
+	);
+	assert_eq!(
+		from_bytes_with::<BTreeSet<()>>(&huge_count, DecodeOptions::Trusted),
+		Err(BinError::AllocationFailed)
+	);
+	assert_eq!(
+		from_bytes_with::<LinkedList<()>>(&huge_count, DecodeOptions::Trusted),
+		Err(BinError::AllocationFailed)
+	);
+	assert_eq!(
+		from_bytes_with::<HashMap<(), ()>>(&huge_count, DecodeOptions::Trusted),
+		Err(BinError::AllocationFailed)
+	);
+	assert_eq!(
+		from_bytes_with::<BTreeMap<(), ()>>(&huge_count, DecodeOptions::Trusted),
+		Err(BinError::AllocationFailed)
+	);
 }
 
 #[test]
@@ -256,6 +286,45 @@ fn memory_budget_enforcement_and_preservation_on_error() {
 	assert_enforced(HashMap::from([(1u32, 2u32)]), 7);
 	assert_enforced(BTreeSet::from([1u32]), 3);
 	assert_enforced(BTreeMap::from([(1u32, 2u32)]), 7);
+
+	// Columnar payload enums stream from cursors without double-charging temporary
+	// field Vecs.
+	#[derive(Debug, Clone, PartialEq, Eq, BinSerialize)]
+	enum StreamedEnum {
+		A { x: u64, y: u64, label: String },
+		B(u64),
+	}
+	let enum_rows: Vec<StreamedEnum> = (0..16u64)
+		.map(|i| StreamedEnum::A {
+			x: i,
+			y: i * 2,
+			label: String::from("abcd"),
+		})
+		.collect();
+	let enum_wire = enum_rows.to_bytes();
+	let exact_enum_bytes =
+		enum_rows.len() * std::mem::size_of::<StreamedEnum>() + enum_rows.len() * 4;
+	assert_eq!(
+		from_bytes_with::<Vec<StreamedEnum>>(
+			&enum_wire,
+			mem_budget(exact_enum_bytes - 1),
+		),
+		Err(BinError::MemoryLimitExceeded)
+	);
+	assert_eq!(
+		from_bytes_with::<Vec<StreamedEnum>>(
+			&enum_wire,
+			mem_budget(exact_enum_bytes),
+		),
+		Ok(enum_rows.clone())
+	);
+	assert_eq!(
+		from_bytes_par_with::<Vec<StreamedEnum>>(
+			&enum_wire,
+			mem_budget(exact_enum_bytes),
+		),
+		Ok(enum_rows)
+	);
 
 	// Skipped large inline fields cannot bypass memory budgets on invalid inputs.
 	#[derive(Debug, Clone, PartialEq, Eq)]
@@ -676,6 +745,14 @@ fn zero_width_limits_undeclared_zero_width_and_non_capping() {
 
 	// Wrapped zero-width types propagate WireWidth::Zero; >u32::MAX limit stays
 	// finite.
+	let half_max = usize::MAX / 2 + 1;
+	let huge_zst_nested = vec![vec![(); half_max], vec![(); half_max]];
+	let huge_zst_wire = huge_zst_nested.to_bytes();
+	assert_eq!(huge_zst_nested.serialized_len(), huge_zst_wire.len());
+	assert_eq!(
+		from_bytes::<Vec<Vec<()>>>(&huge_zst_wire),
+		Err(BinError::LengthOverflow(half_max as u64))
+	);
 	assert_eq!(
 		<(Rc<()>, Arc<UnitVar>, std::ops::Range<()>)>::WIRE_WIDTH,
 		WireWidth::Zero

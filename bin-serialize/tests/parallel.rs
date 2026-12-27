@@ -389,6 +389,56 @@ fn shared_memory_budget_across_parallel_fields_chunks_and_repeated_reads() {
 	reader.read_par::<Record>().unwrap();
 	assert_eq!(reader.read::<Record>(), Err(BinError::MemoryLimitExceeded));
 
+	// Below the parallel threshold (or without `parallel`), a #[bin_serialize(par)]
+	// struct with skipped fields uses a single output allocation.
+	#[derive(Debug, Clone, PartialEq, Eq, BinSerialize)]
+	#[bin_serialize(par)]
+	struct ParWithSkipBudget {
+		a: u64,
+		b: u64,
+		#[bin_serialize(skip)]
+		cached: u64,
+	}
+	let skip_rows: Vec<_> = (0..16u64)
+		.map(|i| ParWithSkipBudget {
+			a: i,
+			b: i + 1,
+			cached: 0,
+		})
+		.collect();
+	let skip_wire = skip_rows.to_bytes();
+	let exact_skip_budget =
+		skip_rows.len() * std::mem::size_of::<ParWithSkipBudget>();
+	assert_eq!(
+		from_bytes_par_with::<Vec<ParWithSkipBudget>>(
+			&skip_wire,
+			budget(exact_skip_budget),
+		),
+		Ok(skip_rows)
+	);
+
+	// Single-field structs wrapping parallel-capable columns decode cleanly and
+	// share the reader's memory budget.
+	#[derive(Debug, Clone, PartialEq, Eq, BinSerialize)]
+	#[bin_serialize(par)]
+	struct SingleFieldParStrings {
+		text: String,
+	}
+	let single_rows: Vec<_> = (0..1024)
+		.map(|i| SingleFieldParStrings {
+			text: format!("row-{i:04}-{}", "x".repeat(160)),
+		})
+		.collect();
+	let single_wire = single_rows.to_bytes();
+	assert_eq!(
+		from_bytes_par::<Vec<SingleFieldParStrings>>(&single_wire),
+		Ok(single_rows)
+	);
+	assert_eq!(
+		from_bytes_par_with::<Vec<SingleFieldParStrings>>(&single_wire, budget(64)),
+		Err(BinError::MemoryLimitExceeded)
+	);
+
 	#[cfg(feature = "parallel")]
 	{
 		let pool = rayon::ThreadPoolBuilder::new()
@@ -489,10 +539,17 @@ fn spawn_deserialize_range_wait_try_take_options_errors_and_no_deadlock() {
 		Err(BinError::IndexOutOfBounds { index: 4, len: 2 })
 	);
 	assert_eq!(
-		spawn_deserialize_range::<u32>(u32_arc, 2..10).wait(),
+		spawn_deserialize_range::<u32>(Arc::clone(&u32_arc), 2..10).wait(),
 		Err(BinError::UnexpectedEof {
 			needed: 8,
 			remaining: 2,
+		})
+	);
+	assert_eq!(
+		spawn_deserialize_range::<()>(u32_arc, 10..10).wait(),
+		Err(BinError::UnexpectedEof {
+			needed: 10,
+			remaining: 4,
 		})
 	);
 

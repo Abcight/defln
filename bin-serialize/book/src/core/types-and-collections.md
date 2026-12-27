@@ -154,8 +154,9 @@ storing just the length prefix followed by the packed tag stream.
   (`0 = Ok`, `1 = Err`, zero-padded high bits) + `Ok` column + `Err` column.
 - **`Vec<Vec<T>>` (flattened columnar):** outer count + table of inner lengths +
   flattened columnar encoding of all inner elements.
-- **`Vec<Struct>` (non-fixed) and `Vec<(A, B, ...)>` (columnar):** row count + one
-  column per active field (in wire order for structs, tuple order for tuples).
+- **`Vec<Struct>` (non-fixed), `Vec<(A, B, ...)>`, and `Vec<Range*<T>>` (columnar):**
+  row count + one column per active field or bound (in wire order for structs,
+  element order for tuples, and `(start, end)` order for double-bound ranges).
 
 ```rust
 use bin_serialize::{from_bytes, to_bytes};
