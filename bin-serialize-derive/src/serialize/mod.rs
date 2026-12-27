@@ -7,7 +7,7 @@ use quote::quote;
 use syn::{Data, DeriveInput, Fields, Path, Type};
 
 use crate::attrs::{
-	active_serialize_field_count, field_skip_serialize, serialize_type_options,
+	SerializeFieldOptions, serialize_field_options, serialize_type_options,
 };
 use crate::bounds::add_serialize_bounds;
 
@@ -33,11 +33,16 @@ pub(crate) enum StructKind {
 pub(crate) struct StructField<'a> {
 	pub(crate) index: usize,
 	pub(crate) ident: Option<&'a syn::Ident>,
+	pub(crate) vis: &'a syn::Visibility,
 	pub(crate) ty: &'a Type,
-	pub(crate) skipped: bool,
+	pub(crate) options: SerializeFieldOptions,
 }
 
 impl StructField<'_> {
+	pub(crate) fn is_skipped(&self) -> bool {
+		self.options.skip
+	}
+
 	pub(crate) fn label(&self) -> String {
 		match self.ident {
 			Some(ident) => ident.to_string(),
@@ -69,24 +74,33 @@ impl StructField<'_> {
 	}
 }
 
-pub(crate) fn parse_struct_fields(
-	fields: &Fields,
-) -> syn::Result<(StructKind, Vec<StructField<'_>>)> {
-	let kind = match fields {
-		Fields::Named(_) => StructKind::Named,
-		Fields::Unnamed(_) => StructKind::Unnamed,
-		Fields::Unit => StructKind::Unit,
-	};
-	let mut parsed = Vec::with_capacity(fields.len());
-	for (index, field) in fields.iter().enumerate() {
-		parsed.push(StructField {
-			index,
-			ident: field.ident.as_ref(),
-			ty: &field.ty,
-			skipped: field_skip_serialize(field)?,
-		});
+pub(crate) struct ParsedStruct<'a> {
+	pub(crate) kind: StructKind,
+	pub(crate) fields: Vec<StructField<'a>>,
+}
+
+impl<'a> ParsedStruct<'a> {
+	fn parse(fields: &'a Fields) -> syn::Result<Self> {
+		let kind = match fields {
+			Fields::Named(_) => StructKind::Named,
+			Fields::Unnamed(_) => StructKind::Unnamed,
+			Fields::Unit => StructKind::Unit,
+		};
+		let mut parsed = Vec::with_capacity(fields.len());
+		for (index, field) in fields.iter().enumerate() {
+			parsed.push(StructField {
+				index,
+				ident: field.ident.as_ref(),
+				vis: &field.vis,
+				ty: &field.ty,
+				options: serialize_field_options(field)?,
+			});
+		}
+		Ok(Self {
+			kind,
+			fields: parsed,
+		})
 	}
-	Ok((kind, parsed))
 }
 
 pub(crate) fn construct_self(
@@ -195,39 +209,51 @@ pub(crate) fn expand_bin_serialize(
 			"#[bin_serialize(par)] only supports structs",
 		));
 	}
+	let parsed_struct = match &input.data {
+		Data::Struct(data) => Some(ParsedStruct::parse(&data.fields)?),
+		Data::Enum(_) | Data::Union(_) => None,
+	};
 	let parallel_struct_enabled = options.par
-		&& match &input.data {
-			Data::Struct(data) => active_serialize_field_count(&data.fields)? >= 2,
-			Data::Enum(_) | Data::Union(_) => false,
-		};
-	let generics = add_serialize_bounds(input, &options, parallel_struct_enabled)?;
+		&& parsed_struct.as_ref().is_some_and(|parsed| {
+			parsed.fields.iter().filter(|f| !f.is_skipped()).count() >= 2
+		});
+	let generics = add_serialize_bounds(
+		input,
+		&options,
+		parallel_struct_enabled,
+		parsed_struct
+			.as_ref()
+			.map(|parsed| parsed.fields.as_slice()),
+	);
 	let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
 
-	let methods = match &input.data {
-		Data::Struct(data) if options.fixed => struct_layout::expand_fixed_struct(
+	let methods = match (&input.data, parsed_struct.as_ref()) {
+		(Data::Struct(_), Some(parsed)) if options.fixed => {
+			struct_layout::expand_fixed_struct(
+				crate_path,
+				ident,
+				&generics,
+				parsed,
+				options.debug_print,
+				parallel_struct_enabled,
+			)
+		}
+		(Data::Struct(_), Some(parsed)) => struct_layout::expand_reordered_struct(
 			crate_path,
 			ident,
 			&generics,
-			&data.fields,
+			parsed,
 			options.debug_print,
 			parallel_struct_enabled,
-		)?,
-		Data::Struct(data) => struct_layout::expand_reordered_struct(
-			crate_path,
-			ident,
-			&generics,
-			&data.fields,
-			options.debug_print,
-			parallel_struct_enabled,
-		)?,
-		Data::Enum(data) => enums::expand_enum_serialize(
+		),
+		(Data::Enum(data), None) => enums::expand_enum_serialize(
 			crate_path,
 			ident,
 			&generics,
 			data,
 			options.debug_print,
 		)?,
-		Data::Union(_) => {
+		(Data::Union(_), _) | (Data::Struct(_), None) | (Data::Enum(_), Some(_)) => {
 			return Err(syn::Error::new_spanned(
 				input,
 				"BinSerialize derive does not support unions",
@@ -235,8 +261,15 @@ pub(crate) fn expand_bin_serialize(
 		}
 	};
 
-	let accessors_impl =
-		expand_field_accessors_impl(input, &options, parallel_struct_enabled)?;
+	let accessors_impl = match parsed_struct.as_ref() {
+		Some(parsed) => expand_field_accessors_impl(
+			input,
+			&options,
+			parsed,
+			parallel_struct_enabled,
+		)?,
+		None => quote! {},
+	};
 	let sequence_algorithm = methods.sequence_algorithm;
 	let wire_width = methods.wire_width;
 	let serialize_body = methods.serialize;

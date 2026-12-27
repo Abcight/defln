@@ -3,13 +3,9 @@ use syn::{Data, DeriveInput, Fields, Path, Type};
 
 use crate::attrs::{
 	field_skip_reflect, reflect_type_options, reject_enum_field_attrs,
+	strip_raw_ident,
 };
 use crate::bounds::add_reflect_bounds;
-
-fn strip_raw_ident(ident: &syn::Ident) -> String {
-	let raw = ident.to_string();
-	raw.strip_prefix("r#").unwrap_or(&raw).to_owned()
-}
 
 struct ReflectArms {
 	field_name: Vec<proc_macro2::TokenStream>,

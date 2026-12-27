@@ -8,8 +8,9 @@ use syn::{
 
 use crate::attrs::{
 	ReflectTypeOptions, SerializeTypeOptions, VersionedTypeOptions,
-	field_skip_reflect, field_skip_serialize, single_unnamed_field_type,
+	field_skip_reflect, single_unnamed_field_type,
 };
+use crate::serialize::StructField;
 
 fn type_param_names(generics: &syn::Generics) -> HashSet<String> {
 	generics
@@ -473,23 +474,45 @@ struct FieldTypes {
 	skipped: Vec<FieldInfo>,
 }
 
-fn split_field_types(
+fn serialize_field_types(
 	input: &DeriveInput,
-	is_skipped: fn(&syn::Field) -> syn::Result<bool>,
-) -> syn::Result<FieldTypes> {
+	struct_fields: Option<&[StructField<'_>]>,
+) -> FieldTypes {
 	let mut active = Vec::new();
 	let mut skipped = Vec::new();
+	if let Some(fields) = struct_fields {
+		for field in fields {
+			let info = FieldInfo {
+				ty: field.ty.clone(),
+				vis_covers: vis_covers_struct(field.vis, &input.vis),
+			};
+			if field.is_skipped() {
+				skipped.push(info);
+			} else {
+				active.push(info);
+			}
+		}
+	} else if let Data::Enum(data) = &input.data {
+		active.extend(data.variants.iter().flat_map(|v| {
+			v.fields.iter().map(|f| FieldInfo {
+				ty: f.ty.clone(),
+				vis_covers: true,
+			})
+		}));
+	}
+	FieldTypes { active, skipped }
+}
+
+fn reflect_field_types(input: &DeriveInput) -> syn::Result<Vec<FieldInfo>> {
+	let mut active = Vec::new();
 	match &input.data {
 		Data::Struct(data) => {
 			for field in &data.fields {
-				let info = FieldInfo {
-					ty: field.ty.clone(),
-					vis_covers: vis_covers_struct(&field.vis, &input.vis),
-				};
-				if is_skipped(field)? {
-					skipped.push(info);
-				} else {
-					active.push(info);
+				if !field_skip_reflect(field)? {
+					active.push(FieldInfo {
+						ty: field.ty.clone(),
+						vis_covers: vis_covers_struct(&field.vis, &input.vis),
+					});
 				}
 			}
 		}
@@ -503,7 +526,7 @@ fn split_field_types(
 		}
 		Data::Union(_) => {}
 	}
-	Ok(FieldTypes { active, skipped })
+	Ok(active)
 }
 
 fn apply_bounds(
@@ -589,16 +612,17 @@ pub(crate) fn add_serialize_bounds(
 	input: &DeriveInput,
 	options: &SerializeTypeOptions,
 	parallel_struct_enabled: bool,
-) -> syn::Result<syn::Generics> {
+	struct_fields: Option<&[StructField<'_>]>,
+) -> syn::Generics {
 	let fields = if options.custom_bounds.is_some() {
 		FieldTypes {
 			active: Vec::new(),
 			skipped: Vec::new(),
 		}
 	} else {
-		split_field_types(input, field_skip_serialize)?
+		serialize_field_types(input, struct_fields)
 	};
-	Ok(apply_bounds(
+	apply_bounds(
 		input,
 		&options.crate_path,
 		&options.custom_bounds,
@@ -606,18 +630,19 @@ pub(crate) fn add_serialize_bounds(
 		&fields.skipped,
 		options.fixed,
 		parallel_struct_enabled,
-	))
+	)
 }
 
 pub(crate) fn add_accessor_bounds(
 	input: &DeriveInput,
 	options: &SerializeTypeOptions,
 	parallel_struct_enabled: bool,
-) -> syn::Result<syn::Generics> {
+	struct_fields: &[StructField<'_>],
+) -> syn::Generics {
 	if let Some(custom) = &options.custom_bounds {
-		return Ok(apply_custom_bounds(input.generics.clone(), custom));
+		return apply_custom_bounds(input.generics.clone(), custom);
 	}
-	let fields = split_field_types(input, field_skip_serialize)?;
+	let fields = serialize_field_types(input, Some(struct_fields));
 	if fields
 		.active
 		.iter()
@@ -625,9 +650,14 @@ pub(crate) fn add_accessor_bounds(
 	{
 		// Accessors invoke `<FieldTy as BinSerialize>::skip`, which for
 		// self-referential fields depends on `Self: BinSerialize` and its full bounds.
-		return add_serialize_bounds(input, options, parallel_struct_enabled);
+		return add_serialize_bounds(
+			input,
+			options,
+			parallel_struct_enabled,
+			Some(struct_fields),
+		);
 	}
-	Ok(apply_bounds(
+	apply_bounds(
 		input,
 		&options.crate_path,
 		&None,
@@ -635,7 +665,7 @@ pub(crate) fn add_accessor_bounds(
 		&[],
 		false,
 		false,
-	))
+	)
 }
 
 /// Builds a per-method `where` clause for a `#[bin_serialize(fixed)]` field accessor,
@@ -680,7 +710,7 @@ pub(crate) fn add_reflect_bounds(
 	let fields = if options.custom_bounds.is_some() {
 		Vec::new()
 	} else {
-		split_field_types(input, field_skip_reflect)?.active
+		reflect_field_types(input)?
 	};
 	Ok(apply_bounds(
 		input,

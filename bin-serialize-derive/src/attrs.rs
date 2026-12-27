@@ -1,5 +1,10 @@
 use syn::{DeriveInput, Fields, Meta, Type, parse_quote};
 
+pub(crate) fn strip_raw_ident(ident: &syn::Ident) -> String {
+	let raw = ident.to_string();
+	raw.strip_prefix("r#").unwrap_or(&raw).to_owned()
+}
+
 pub(crate) struct SerializeTypeOptions {
 	pub(crate) debug_print: bool,
 	pub(crate) fixed: bool,
@@ -211,20 +216,6 @@ pub(crate) fn serialize_field_options(
 		}
 	}
 	Ok(options)
-}
-
-pub(crate) fn field_skip_serialize(field: &syn::Field) -> syn::Result<bool> {
-	Ok(serialize_field_options(field)?.skip)
-}
-
-pub(crate) fn active_serialize_field_count(fields: &Fields) -> syn::Result<usize> {
-	let mut count = 0usize;
-	for field in fields {
-		if !field_skip_serialize(field)? {
-			count += 1;
-		}
-	}
-	Ok(count)
 }
 
 pub(crate) fn parse_where_predicates_lit(

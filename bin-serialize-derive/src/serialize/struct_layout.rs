@@ -1,27 +1,28 @@
 use quote::{format_ident, quote};
-use syn::{Fields, Path, Type};
+use syn::{Path, Type};
 
 use super::columnar_struct::{
 	expand_reordered_struct_columnar, reordered_wire_width,
 };
 use super::{
-	SerializeMethods, StructField, StructKind, construct_self,
+	ParsedStruct, SerializeMethods, StructField, StructKind, construct_self,
 	deserialize_field_expr, emit_wire_order, field_is_fixed, fixed_width_expr,
-	parse_struct_fields, skip_field_stmt,
+	skip_field_stmt,
 };
 
 pub(crate) fn expand_fixed_struct(
 	crate_path: &Path,
 	type_ident: &syn::Ident,
 	generics: &syn::Generics,
-	fields: &Fields,
+	parsed: &ParsedStruct<'_>,
 	debug_print: bool,
 	parallel_struct_enabled: bool,
-) -> syn::Result<SerializeMethods> {
+) -> SerializeMethods {
 	let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
-	let (kind, parsed) = parse_struct_fields(fields)?;
+	let kind = &parsed.kind;
+	let fields = &parsed.fields;
 	let active: Vec<&StructField<'_>> =
-		parsed.iter().filter(|f| !f.skipped).collect();
+		fields.iter().filter(|f| !f.is_skipped()).collect();
 	let active_types: Vec<&Type> = active.iter().map(|f| f.ty).collect();
 	let fixed_sizes: Vec<proc_macro2::TokenStream> = active_types
 		.iter()
@@ -46,7 +47,7 @@ pub(crate) fn expand_fixed_struct(
 	let make_fixed_deser = |par: bool| {
 		if debug_print {
 			let body = expand_declaration_order_deserialize(
-				crate_path, type_ident, &kind, &parsed, par, true,
+				crate_path, type_ident, kind, fields, par, true,
 			);
 			quote! {
 				let __bin_bytes = reader.read_exact(#fixed_total_const)?;
@@ -74,8 +75,8 @@ pub(crate) fn expand_fixed_struct(
 		expand_parallel_struct_deserialize(
 			crate_path,
 			type_ident,
-			&kind,
-			&parsed,
+			kind,
+			fields,
 			debug_print,
 			Some(&fixed_total_const),
 		)
@@ -85,8 +86,8 @@ pub(crate) fn expand_fixed_struct(
 	let (encode_region_method, decode_region_fast_method) =
 		expand_fixed_region_methods(
 			crate_path,
-			&kind,
-			&parsed,
+			kind,
+			fields,
 			&fixed_total_const,
 			parallel_struct_enabled || debug_print,
 		);
@@ -102,7 +103,7 @@ pub(crate) fn expand_fixed_struct(
 		}
 	};
 
-	Ok(SerializeMethods {
+	SerializeMethods {
 		sequence_algorithm: quote! { #crate_path::__private::FixedRegionSequenceAlgorithm },
 		wire_width: quote! { #crate_path::WireWidth::fixed(#fixed_total) },
 		serialize,
@@ -111,7 +112,7 @@ pub(crate) fn expand_fixed_struct(
 		deserialize,
 		deserialize_par,
 		extra_impls: fixed_impl,
-	})
+	}
 }
 
 fn expand_fixed_region_methods(
@@ -130,7 +131,7 @@ fn expand_fixed_region_methods(
 	let mut decode_inits = Vec::new();
 
 	for field in fields {
-		if field.skipped {
+		if field.is_skipped() {
 			decode_inits
 				.push(field.init(quote! { ::std::default::Default::default() }));
 			continue;
@@ -218,13 +219,14 @@ pub(crate) fn expand_reordered_struct(
 	crate_path: &Path,
 	type_ident: &syn::Ident,
 	generics: &syn::Generics,
-	fields: &Fields,
+	parsed: &ParsedStruct<'_>,
 	debug_print: bool,
 	parallel_struct_enabled: bool,
-) -> syn::Result<SerializeMethods> {
-	let (kind, parsed) = parse_struct_fields(fields)?;
+) -> SerializeMethods {
+	let kind = &parsed.kind;
+	let fields = &parsed.fields;
 	let active: Vec<&StructField<'_>> =
-		parsed.iter().filter(|f| !f.skipped).collect();
+		fields.iter().filter(|f| !f.is_skipped()).collect();
 
 	let serialize = emit_reordered_passes(crate_path, &active, |field| {
 		let access = field.access(quote! { self });
@@ -245,8 +247,8 @@ pub(crate) fn expand_reordered_struct(
 	let deserialize = expand_reordered_struct_deserialize(
 		crate_path,
 		type_ident,
-		&kind,
-		&parsed,
+		kind,
+		fields,
 		debug_print,
 		false,
 	);
@@ -254,8 +256,8 @@ pub(crate) fn expand_reordered_struct(
 		expand_parallel_struct_deserialize(
 			crate_path,
 			type_ident,
-			&kind,
-			&parsed,
+			kind,
+			fields,
 			debug_print,
 			None,
 		)
@@ -263,8 +265,8 @@ pub(crate) fn expand_reordered_struct(
 		expand_reordered_struct_deserialize(
 			crate_path,
 			type_ident,
-			&kind,
-			&parsed,
+			kind,
+			fields,
 			debug_print,
 			true,
 		)
@@ -273,12 +275,12 @@ pub(crate) fn expand_reordered_struct(
 		crate_path,
 		type_ident,
 		generics,
-		&kind,
-		&parsed,
+		kind,
+		fields,
 		parallel_struct_enabled,
 	);
 
-	Ok(SerializeMethods {
+	SerializeMethods {
 		sequence_algorithm: quote! { #crate_path::__private::ColumnarSequenceAlgorithm },
 		wire_width: reordered_wire_width(crate_path, active.iter().map(|f| f.ty)),
 		serialize,
@@ -287,7 +289,7 @@ pub(crate) fn expand_reordered_struct(
 		deserialize,
 		deserialize_par,
 		extra_impls: columnar_impl,
-	})
+	}
 }
 
 fn expand_declaration_order_deserialize(
@@ -301,7 +303,7 @@ fn expand_declaration_order_deserialize(
 	let inits: Vec<proc_macro2::TokenStream> = fields
 		.iter()
 		.map(|field| {
-			if field.skipped {
+			if field.is_skipped() {
 				field.init(quote! { ::std::default::Default::default() })
 			} else {
 				let label = field.label();
@@ -331,7 +333,7 @@ fn expand_reordered_struct_deserialize(
 	use_par: bool,
 ) -> proc_macro2::TokenStream {
 	let active: Vec<&StructField<'_>> =
-		fields.iter().filter(|f| !f.skipped).collect();
+		fields.iter().filter(|f| !f.is_skipped()).collect();
 	let slots = active.iter().map(|field| {
 		let slot = format_ident!("__bin_field_{}", field.index);
 		let ty = field.ty;
@@ -356,7 +358,7 @@ fn expand_reordered_struct_deserialize(
 	let build: Vec<_> = fields
 		.iter()
 		.map(|field| {
-			if field.skipped {
+			if field.is_skipped() {
 				field.init(quote! { ::std::default::Default::default() })
 			} else {
 				let slot = format_ident!("__bin_field_{}", field.index);
@@ -387,7 +389,7 @@ fn expand_parallel_struct_deserialize(
 	fixed_total: Option<&proc_macro2::TokenStream>,
 ) -> proc_macro2::TokenStream {
 	let active: Vec<&StructField<'_>> =
-		fields.iter().filter(|f| !f.skipped).collect();
+		fields.iter().filter(|f| !f.is_skipped()).collect();
 	debug_assert!(!active.is_empty());
 
 	let mut scan_decls = Vec::new();
@@ -492,7 +494,7 @@ fn expand_parallel_struct_deserialize(
 	let inits: Vec<proc_macro2::TokenStream> = fields
 		.iter()
 		.map(|field| {
-			if field.skipped {
+			if field.is_skipped() {
 				field.init(quote! { ::std::default::Default::default() })
 			} else {
 				let val = decoded_iter.next().expect("decoded field value");

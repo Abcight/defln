@@ -1,11 +1,11 @@
 use quote::{format_ident, quote};
-use syn::{Data, DeriveInput, Fields, Type};
+use syn::{DeriveInput, Type};
 
-use crate::attrs::{SerializeTypeOptions, serialize_field_options};
+use crate::attrs::{SerializeTypeOptions, strip_raw_ident};
 use crate::bounds::{add_accessor_bounds, fixed_accessor_method_where};
 
 use super::columnar_struct::{min_column_bytes_expr, reordered_wire_width};
-use super::{field_is_fixed, fixed_width_expr};
+use super::{ParsedStruct, StructKind, field_is_fixed, fixed_width_expr};
 
 fn vis_path_segments(path: &syn::Path) -> Vec<String> {
 	path.segments
@@ -69,28 +69,20 @@ fn effective_accessor_vis(
 pub(super) fn expand_field_accessors_impl(
 	input: &DeriveInput,
 	options: &SerializeTypeOptions,
+	parsed: &ParsedStruct<'_>,
 	parallel_struct_enabled: bool,
 ) -> syn::Result<proc_macro2::TokenStream> {
-	let Data::Struct(data) = &input.data else {
+	if !matches!(parsed.kind, StructKind::Named) {
 		return Ok(quote! {});
-	};
-	let Fields::Named(fields) = &data.fields else {
-		return Ok(quote! {});
-	};
+	}
 
 	let crate_path = &options.crate_path;
 	let ident = &input.ident;
-	let field_options = fields
-		.named
+	let active_fields: Vec<(usize, &Type)> = parsed
+		.fields
 		.iter()
-		.map(serialize_field_options)
-		.collect::<syn::Result<Vec<_>>>()?;
-	let active_fields: Vec<(usize, &Type)> = fields
-		.named
-		.iter()
-		.enumerate()
-		.filter(|(i, _)| !field_options[*i].skip)
-		.map(|(i, field)| (i, &field.ty))
+		.filter(|field| !field.is_skipped())
+		.map(|field| (field.index, field.ty))
 		.collect();
 	let use_fixed_offset_table =
 		options.fixed && input.generics.type_params().next().is_none();
@@ -101,26 +93,24 @@ pub(super) fn expand_field_accessors_impl(
 	> = std::collections::BTreeMap::new();
 	let mut accessors = Vec::new();
 	let mut active_pos = 0usize;
-	for (index, field) in fields.named.iter().enumerate() {
-		if field_options[index].skip {
+	for field in &parsed.fields {
+		if field.is_skipped() {
 			continue;
 		}
+		let index = field.index;
 		let current_active_pos = active_pos;
 		active_pos += 1;
-		if field_options[index].no_accessor.is_some() {
+		if field.options.no_accessor.is_some() {
 			continue;
 		}
-		let vis = effective_accessor_vis(&input.vis, &field.vis);
-		let name = field.ident.as_ref().expect("named field");
-		let raw_name = name.to_string();
-		let clean_field_name = raw_name.strip_prefix("r#").unwrap_or(&raw_name);
+		let vis = effective_accessor_vis(&input.vis, field.vis);
+		let name = field.ident.expect("named field");
+		let clean_field_name = strip_raw_ident(name);
 		let (accessor_suffix, accessor_span) =
-			if let Some(ref custom) = field_options[index].accessor {
-				let s = custom.to_string();
-				let stripped = s.strip_prefix("r#").unwrap_or(&s).to_owned();
-				(stripped, custom.span())
+			if let Some(ref custom) = field.options.accessor {
+				(strip_raw_ident(custom), custom.span())
 			} else {
-				(clean_field_name.to_owned(), name.span())
+				(clean_field_name.clone(), name.span())
 			};
 		let method =
 			format_ident!("deserialize_{accessor_suffix}", span = accessor_span);
@@ -370,7 +360,7 @@ pub(super) fn expand_field_accessors_impl(
 	let accessor_generics = if options.fixed && options.custom_bounds.is_none() {
 		input.generics.clone()
 	} else {
-		add_accessor_bounds(input, options, parallel_struct_enabled)?
+		add_accessor_bounds(input, options, parallel_struct_enabled, &parsed.fields)
 	};
 	let (impl_generics, ty_generics, where_clause) =
 		accessor_generics.split_for_impl();

@@ -387,9 +387,9 @@ pub(crate) fn expand_reordered_struct_columnar(
 ) -> TokenStream {
 	let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
 	let active: Vec<&StructField<'_>> =
-		fields.iter().filter(|f| !f.skipped).collect();
+		fields.iter().filter(|f| !f.is_skipped()).collect();
 
-	let has_skipped = fields.iter().any(|f| f.skipped);
+	let has_skipped = fields.iter().any(StructField::is_skipped);
 	let type_param_names: HashSet<String> = generics
 		.type_params()
 		.map(|p| p.ident.to_string())
@@ -403,7 +403,7 @@ pub(crate) fn expand_reordered_struct_columnar(
 	let mut par_build_inits = Vec::with_capacity(fields.len());
 	let mut col_iter = cols.iter();
 	for field in fields {
-		if field.skipped {
+		if field.is_skipped() {
 			cursor_inits
 				.push(field.init(quote! { ::std::default::Default::default() }));
 			par_build_inits
