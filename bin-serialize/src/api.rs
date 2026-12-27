@@ -388,7 +388,7 @@ where
 	serialize_sequence_with_hint::<T, A>(values, buffer);
 }
 
-/// Selects how a `Vec<T>` or `[T]` is encoded and decoded.
+/// Selects the sequence layout for `Vec<T>`, `[T]`, `VecDeque<T>`, and `LinkedList<T>`.
 ///
 /// Explicit callers must use the same algorithm for writing, reading,
 /// skipping, and partial deserialization. Ordinary vector operations select
@@ -700,10 +700,11 @@ pub fn to_bytes<T: BinSerialize + ?Sized>(value: &T) -> Vec<u8> {
 /// Measures the serialized byte length of one `T` at the start of `bytes`
 /// without materializing it where possible, using [`DecodeOptions::DEFAULT`].
 ///
-/// Validates structural framing (varint lengths, tags, and bit-packed tag
-/// padding) while skipping leaf payloads (`bool`, `char`, `NonZero*`,
-/// `Duration`, UTF-8 bytes in `String`) without validating leaf value
-/// invariants.
+/// Checks framing, including varint lengths and the padding of `Option` and
+/// `Result` tag bitmaps. These tags determine how many payloads follow.
+/// Skipped leaf payloads, including packed `bool` padding, `char`, `NonZero*`,
+/// `Duration`, and UTF-8 bytes in `String`, are not validated. Use [`from_bytes`]
+/// for full validation.
 #[inline]
 pub fn wire_len<T: BinSerialize + ?Sized>(bytes: &[u8]) -> BinResult<usize> {
 	wire_len_with::<T>(bytes, DecodeOptions::DEFAULT)

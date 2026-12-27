@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use crate::error::{BinError, BinResult};
 use crate::format::MAX_ZERO_WIDTH_ELEMENTS;
 
-/// Default maximum decoder recursion depth permitted by [`BinReader`].
+/// Default maximum number of nested [`BinReader::enter_nested`] scopes.
 pub const DEFAULT_MAX_DEPTH: u32 = 128;
 
 /// Default cumulative decode storage allowance (256 MiB).
@@ -15,7 +15,8 @@ pub const DEFAULT_MAX_MEMORY_BYTES: usize = 256 * 1024 * 1024;
 pub enum DecodeOptions {
 	/// Enforce explicit resource limits.
 	Configured {
-		/// Maximum decoder recursion depth. Defaults to [`DEFAULT_MAX_DEPTH`].
+		/// Maximum number of nested [`BinReader::enter_nested`] scopes.
+		/// Defaults to [`DEFAULT_MAX_DEPTH`].
 		max_recursion_depth: u32,
 		/// Cumulative storage charged by the decoder, in bytes. Defaults to
 		/// [`DEFAULT_MAX_MEMORY_BYTES`].

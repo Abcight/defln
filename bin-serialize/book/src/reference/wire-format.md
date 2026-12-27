@@ -265,6 +265,10 @@ assert_eq!(from_bytes::<Vec<Result<u8, u16>>>(&wire), Ok(results));
 
 ## 6. Nested Sequences & Standard Collections
 
+Every `Vec` in the sequence layouts can also be a `VecDeque` or `LinkedList`.
+For example, `Vec<VecDeque<LinkedList<T>>>` has the same bytes as
+`Vec<Vec<Vec<T>>>` with the same elements and row boundaries.
+
 ```text
 Vec<Vec<T>> (columnar):
 +--------------------+-------------------------------+-------------------------------+
@@ -272,7 +276,7 @@ Vec<Vec<T>> (columnar):
 |                    |                               | for sum(len_i) elements       |
 +--------------------+-------------------------------+-------------------------------+
 
-VecDeque<T> / LinkedList<T> / HashSet<T, S> / BTreeSet<T>:
+HashSet<T, S> / BTreeSet<T>:
 +--------------+----------+----------+-----+--------------+
 | varint count | elem_0   | elem_1   | ... | elem_{n-1}   |
 +--------------+----------+----------+-----+--------------+

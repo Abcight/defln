@@ -23,12 +23,11 @@ use crate::algorithms::{
 	ByteSequenceAlgorithm, ColumnarOptionAlgorithm, ColumnarResultAlgorithm,
 	ColumnarSequenceAlgorithm, ColumnarVecAlgorithm, FixedRegionSequenceAlgorithm,
 	PackedBoolArrayAlgorithm, PackedBoolSequenceAlgorithm, ScanningSequenceAlgorithm,
-	StandardArrayAlgorithm, StringCollectionAlgorithm, validate_utf8,
+	Sequence, StandardArrayAlgorithm, StringCollectionAlgorithm, validate_utf8,
 };
 use crate::api::{
 	BinSerialize, BinaryArrayAlgorithm, BinarySequenceAlgorithm, FixedWidth,
-	decode_fixed_or_var, deserialize_column_scanning, fixed_width, read_seq_count,
-	skip_collection, skip_value_checked,
+	decode_fixed_or_var, fixed_width, skip_collection, skip_value_checked,
 };
 use crate::direct::{DirectEncode, Finish, write_reserved_with_len};
 use crate::error::{BinError, BinResult};
@@ -536,6 +535,47 @@ impl_delegate_bin_serialize!(
 	wrap = |inner| inner
 );
 
+impl<T: BinSerialize> Sequence for Vec<T> {
+	type Element = T;
+
+	#[inline(always)]
+	fn len(&self) -> usize {
+		self.len()
+	}
+
+	fn items(&self) -> impl Iterator<Item = &T> + Clone {
+		self.iter()
+	}
+
+	fn serialize_flattened<'a>(
+		rows: impl Iterator<Item = &'a Self> + Clone,
+		total: usize,
+		buffer: &mut Vec<u8>,
+	) where
+		Self: 'a,
+	{
+		T::SequenceAlgorithm::serialize_flattened_slices(
+			rows.map(Vec::as_slice),
+			total,
+			buffer,
+		);
+	}
+
+	#[inline(always)]
+	fn write<D: DirectEncode<T>>(&self, writer: &mut D::Writer<'_>) {
+		D::write_slice(writer, self.as_slice());
+	}
+
+	#[inline(always)]
+	fn take(
+		cursor: &mut impl ColumnCursor<Item = T::DeserTarget>,
+		count: usize,
+		budget: &mut BinReader<'_>,
+	) -> BinResult<Self::DeserTarget> {
+		cursor.take_items(count, budget)
+	}
+}
+
 // ---------------------------------------------------------------------------
 // Option, Result, smart pointers
 // ---------------------------------------------------------------------------
@@ -878,6 +918,7 @@ macro_rules! impl_std_collection {
 	(
 		impl[$($gen:tt)*] $ty:ty => $target:ty
 		where [$($bound:tt)*]
+		algorithm = $algorithm:ident,
 		serialize = |$s_ser:ident, $buf:ident| $ser:expr,
 		serialized_len = |$s_len:ident| $slen:expr,
 		skip = |$r_skip:ident| $skip:expr,
@@ -889,7 +930,7 @@ macro_rules! impl_std_collection {
 		{
 			type DeserTarget = $target;
 			type ArrayAlgorithm<const N: usize> = StandardArrayAlgorithm;
-			type SequenceAlgorithm = ScanningSequenceAlgorithm;
+			type SequenceAlgorithm = $algorithm;
 			const WIRE_WIDTH: WireWidth = WireWidth::Variable;
 
 			fn serialize(&self, $buf: &mut Vec<u8>) {
@@ -932,6 +973,7 @@ macro_rules! impl_seq_collection {
 		impl_std_collection!(
 			impl[$($gen)*] $ty => $target
 			where [$($bound)*]
+			algorithm = ScanningSequenceAlgorithm,
 			serialize = |collection, buf| {
 				serialize_iter(collection.iter(), T::WIRE_WIDTH, buf, T::serialize)
 			},
@@ -950,29 +992,115 @@ macro_rules! impl_seq_collection {
 	};
 }
 
-impl_seq_collection!(
+impl_std_collection!(
 	impl[T] VecDeque<T> => VecDeque<T::DeserTarget>
 	where [T: BinSerialize]
+	algorithm = ColumnarVecAlgorithm,
+	serialize = |deque, buf| {
+		let (first, second) = deque.as_slices();
+		if second.is_empty() {
+			first.serialize(buf);
+		} else {
+			write_len(buf, deque.len());
+			T::SequenceAlgorithm::serialize_flattened_slices(
+				[first, second].into_iter(), deque.len(), buf,
+			);
+		}
+	},
+	serialized_len = |deque| {
+		serialized_len_prefix(deque.len())
+			+ T::SequenceAlgorithm::column_serialized_len(deque.iter(), deque.len())
+	},
+	skip = |reader| Vec::<T>::skip(reader),
 	deserialize = |reader, par| {
-		let mut reader = reader.enter_nested()?;
-		let count = read_seq_count(&mut reader, T::WIRE_WIDTH)?;
-		deserialize_column_scanning::<T>(&mut reader, count, par).map(VecDeque::from)
+		if par {
+			Vec::<T>::deserialize_par(reader)
+		} else {
+			Vec::<T>::deserialize(reader)
+		}
+		.map(VecDeque::from)
 	}
 );
 
-impl_seq_collection!(
+impl<T: BinSerialize> Sequence for VecDeque<T> {
+	type Element = T;
+
+	fn len(&self) -> usize {
+		self.len()
+	}
+
+	fn items(&self) -> impl Iterator<Item = &T> + Clone {
+		let (first, second) = self.as_slices();
+		first.iter().chain(second)
+	}
+
+	#[inline(always)]
+	fn write<D: DirectEncode<T>>(&self, writer: &mut D::Writer<'_>) {
+		let (first, second) = self.as_slices();
+		D::write_slice(writer, first);
+		D::write_slice(writer, second);
+	}
+
+	fn take(
+		cursor: &mut impl ColumnCursor<Item = T::DeserTarget>,
+		count: usize,
+		budget: &mut BinReader<'_>,
+	) -> BinResult<Self::DeserTarget> {
+		cursor.take_items(count, budget).map(VecDeque::from)
+	}
+}
+
+impl_std_collection!(
 	impl[T] LinkedList<T> => LinkedList<T::DeserTarget>
 	where [T: BinSerialize]
-	deserialize = |reader, par| deserialize_collection(
-		reader,
-		T::WIRE_WIDTH,
-		linked_list_bytes::<T::DeserTarget>,
-		LinkedList::new(),
-		|_, _| Ok(()),
-		|sub| sub.read_element::<T>(par),
-		LinkedList::push_back,
-	)
+	algorithm = ColumnarVecAlgorithm,
+	serialize = |list, buf| {
+		write_len(buf, list.len());
+		T::SequenceAlgorithm::serialize_column(list.iter(), list.len(), buf);
+	},
+	serialized_len = |list| {
+		serialized_len_prefix(list.len())
+			+ T::SequenceAlgorithm::column_serialized_len(list.iter(), list.len())
+	},
+	skip = |reader| Vec::<T>::skip(reader),
+	deserialize = |reader, par| {
+		let mut reader = reader.enter_nested()?;
+		let count = reader.read_collection_len::<T>()?.len();
+		let mut cursor = if par {
+			T::SequenceAlgorithm::open_par_cursor(&mut reader, count)?.into_cursor()?
+		} else {
+			T::SequenceAlgorithm::open_cursor(&mut reader, count)?
+		};
+		Self::take(&mut cursor, count, &mut reader)
+	}
 );
+
+impl<T: BinSerialize> Sequence for LinkedList<T> {
+	type Element = T;
+
+	fn len(&self) -> usize {
+		self.len()
+	}
+
+	fn items(&self) -> impl Iterator<Item = &T> + Clone {
+		self.iter()
+	}
+
+	fn take(
+		cursor: &mut impl ColumnCursor<Item = T::DeserTarget>,
+		count: usize,
+		budget: &mut BinReader<'_>,
+	) -> BinResult<Self::DeserTarget> {
+		budget.charge_computed_memory_mut(|| {
+			linked_list_bytes::<T::DeserTarget>(count)
+		})?;
+		let mut list = LinkedList::new();
+		for _ in 0..count {
+			list.push_back(cursor.next_item(budget)?);
+		}
+		Ok(list)
+	}
+}
 
 impl_seq_collection!(
 	impl[T, S] HashSet<T, S> => HashSet<T::DeserTarget, S>
@@ -1020,6 +1148,7 @@ macro_rules! impl_map_collection {
 		impl_std_collection!(
 			impl[$($gen)*] $ty => $target
 			where [$($bound)*]
+			algorithm = ScanningSequenceAlgorithm,
 			serialize = |map, buf| serialize_iter(
 				map.iter(),
 				const { pair_wire_width::<K, V>() },

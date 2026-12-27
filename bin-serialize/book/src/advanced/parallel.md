@@ -129,7 +129,7 @@ assert_eq!(
 - **Tiny structs inside `Vec`:** `#[bin_serialize(par)]` is great for a single large
   bundle with heavy fields (like `Snapshot` above) or a large `Vec<Row>` of columnar
   rows, but avoid putting a tiny variable-width `#[bin_serialize(par)]` struct inside
-  a non-columnar container like `HashMap` or `VecDeque` where each element would enter
+  a non-columnar container like `HashMap` or `BTreeMap` where each element would enter
   a Rayon scope.
 - **Pre-scan-heavy fields:** A struct containing several large `HashMap` fields forces
   `deserialize_par` to sequentially `skip` every map entry before spawning parallel

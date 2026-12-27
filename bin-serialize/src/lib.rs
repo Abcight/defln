@@ -66,7 +66,9 @@
 //!   (`[bool; N]`, `Vec<bool>`, `Vec<Option<T>>`, `Vec<Result<T, E>>`) write
 //!   zeroes in any unused trailing high bits of the final byte and reject
 //!   non-zero padding bits on decode.
-//! - **Collections & ranges**: `HashMap`/`HashSet` serialize in iteration
+//! - **Collections & ranges**: `Vec<T>`, `VecDeque<T>`, and `LinkedList<T>` share
+//!   one sequence layout, including in nested columns.
+//!   `HashMap`/`HashSet` serialize in iteration
 //!   order (so byte output is not deterministic under randomized hashers), and
 //!   map/set decoders insert entries sequentially with last-wins semantics for
 //!   duplicate keys. `RangeInclusive<T>` serializes its `(start, end)` bounds
@@ -75,10 +77,10 @@
 //!
 //! # Untrusted Input & Round-Trip Limits
 //!
-//! Serialization is infallible and unbounded, whereas default decoding entry
-//! points enforce: 128 levels of decoder recursion,
-//! 256 MiB of cumulative storage charges, and [`MAX_ZERO_WIDTH_ELEMENTS`]
-//! cumulative zero-wire-width elements. Policy limits return
+//! Serialization is infallible and unbounded. Default decoding allows up to
+//! 128 nested decoding scopes, 256 MiB of cumulative storage charges, and
+//! [`MAX_ZERO_WIDTH_ELEMENTS`] cumulative zero-wire-width elements.
+//! Policy limits return
 //! [`BinError::MaxDepthExceeded`], [`BinError::MemoryLimitExceeded`], or
 //! [`BinError::ZeroWidthLimitExceeded`], distinct from corrupt wire data.
 //! Parallel workers and nested readers share the same counters, and reusing a
@@ -111,8 +113,11 @@
 //! skipped-field `Default` implementations. Custom implementations should use
 //! [`BinReader::charge_memory`] or [`BinReader::alloc_vec`].
 //!
-//! Recursion depth tracks actual decoder recursion; structural `O(1)` skips of
-//! fixed-width regions do not recurse into elements.
+//! Depth counts active [`BinReader::enter_nested`] scopes. Collections, heap
+//! indirections such as `Box`, and nonempty `Option` and `Result` payload columns
+//! use these scopes. Scalar `Option` and `Result` tags, derived enum dispatch,
+//! and struct fields do not consume depth themselves. Fixed-width skips do
+//! not descend into elements.
 //!
 //! Values larger than [`DecodeOptions::DEFAULT`] round-trip through any
 //! `*_with` entry point with an explicit budget or [`DecodeOptions::Trusted`].

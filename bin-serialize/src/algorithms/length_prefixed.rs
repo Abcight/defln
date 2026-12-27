@@ -1,5 +1,6 @@
 //! Length-table helpers and columnar algorithms for `String` and `Vec<T>`.
 
+use std::marker::PhantomData;
 use std::ops::Range;
 
 use crate::__private::{
@@ -395,13 +396,46 @@ pub(crate) fn validate_utf8(bytes: &[u8]) -> BinResult<&str> {
 // ColumnarVecAlgorithm
 // ---------------------------------------------------------------------------
 
-/// Columnar sequence algorithm for `Vec<Vec<T>>` and `Vec<T>` columns.
+/// Length table and flattened element column shared by ordered sequences.
 pub struct ColumnarVecAlgorithm;
 
 impl sealed::Sealed for ColumnarVecAlgorithm {}
 
 type SeqAlg<T> = <T as BinSerialize>::SequenceAlgorithm;
 type DirectOf<T> = <SeqAlg<T> as SequenceColumnExt<T>>::Direct;
+
+/// Expose storage in logical order and build a row from the shared column.
+pub trait Sequence: BinSerialize<DeserTarget: Default> {
+	type Element: BinSerialize;
+	fn len(&self) -> usize;
+	fn items(&self) -> impl Iterator<Item = &Self::Element> + Clone;
+	fn serialize_flattened<'a>(
+		rows: impl Iterator<Item = &'a Self> + Clone,
+		total: usize,
+		buffer: &mut Vec<u8>,
+	) where
+		Self: 'a,
+	{
+		SeqAlg::<Self::Element>::serialize_column(
+			rows.flat_map(Self::items),
+			total,
+			buffer,
+		);
+	}
+
+	#[inline(always)]
+	fn write<D: DirectEncode<Self::Element>>(&self, writer: &mut D::Writer<'_>) {
+		D::write_tile(writer, self.items(), self.len());
+	}
+
+	fn take(
+		cursor: &mut impl ColumnCursor<
+			Item = <Self::Element as BinSerialize>::DeserTarget,
+		>,
+		count: usize,
+		budget: &mut BinReader<'_>,
+	) -> BinResult<Self::DeserTarget>;
+}
 
 pub struct VecDirect<T: BinSerialize> {
 	lengths: Lengths,
@@ -418,7 +452,7 @@ impl<T: BinSerialize> Default for VecDirect<T> {
 	}
 }
 
-impl<T: BinSerialize> DirectEncode<Vec<T>> for VecDirect<T> {
+impl<T: BinSerialize, S: Sequence<Element = T>> DirectEncode<S> for VecDirect<T> {
 	type Writer<'a> = LengthWriter<'a, <DirectOf<T> as DirectEncode<T>>::Writer<'a>>;
 	const LAYOUT: DirectLayout = if DirectOf::<T>::LAYOUT.supported() {
 		DirectLayout::Measured
@@ -427,10 +461,10 @@ impl<T: BinSerialize> DirectEncode<Vec<T>> for VecDirect<T> {
 	};
 
 	#[inline(always)]
-	fn measure(&mut self, value: &Vec<T>) {
+	fn measure(&mut self, value: &S) {
 		self.lengths.add(value.len());
 		if const { DirectOf::<T>::LAYOUT.needs_measure() } {
-			for item in value {
+			for item in value.items() {
 				self.inner.measure(item);
 			}
 		}
@@ -464,10 +498,10 @@ impl<T: BinSerialize> DirectEncode<Vec<T>> for VecDirect<T> {
 	#[inline]
 	fn write_tile<'a>(
 		writer: &mut Self::Writer<'_>,
-		values: impl Iterator<Item = &'a Vec<T>> + Clone,
+		values: impl Iterator<Item = &'a S> + Clone,
 		_tile_len: usize,
 	) where
-		Vec<T>: 'a,
+		S: 'a,
 	{
 		for value in values {
 			Self::write_one(writer, value);
@@ -475,43 +509,43 @@ impl<T: BinSerialize> DirectEncode<Vec<T>> for VecDirect<T> {
 	}
 
 	#[inline(always)]
-	fn write_one(writer: &mut Self::Writer<'_>, value: &Vec<T>) {
+	fn write_one(writer: &mut Self::Writer<'_>, value: &S) {
 		if writer.all_1byte {
 			writer.lengths.write_u8(value.len() as u8);
 		} else {
 			writer.lengths.write_quic_len(value.len());
 		}
-		if !value.is_empty() {
-			<DirectOf<T> as DirectEncode<T>>::write_slice(
-				&mut writer.data,
-				value.as_slice(),
-			);
+		if value.len() != 0 {
+			value.write::<DirectOf<T>>(&mut writer.data);
 		}
 	}
 }
 
-/// Unified cursor for `Vec<T>` columns (both validated and splittable).
-pub struct VecCursor<'a, C> {
+/// Unified cursor for nested sequences (both validated and splittable).
+pub struct VecCursor<'a, C, S> {
+	_sequence: PhantomData<fn() -> S>,
 	lengths: &'a [u8],
 	all_1byte: bool,
 	inner: Option<C>,
 	elem_total: usize,
 }
 
-impl<C: ColumnCursor> ColumnCursor for VecCursor<'_, C> {
-	type Item = Vec<C::Item>;
+impl<S: Sequence, C: ColumnCursor<Item = <S::Element as BinSerialize>::DeserTarget>>
+	ColumnCursor for VecCursor<'_, C, S>
+{
+	type Item = S::DeserTarget;
 
 	#[inline]
-	fn next_item(&mut self, budget: &mut BinReader<'_>) -> BinResult<Vec<C::Item>> {
+	fn next_item(&mut self, budget: &mut BinReader<'_>) -> BinResult<Self::Item> {
 		let len: usize = read_table_varint(&mut self.lengths, self.all_1byte)?;
 		if len == 0 {
-			return Ok(Vec::new());
+			return Ok(Default::default());
 		}
 		let inner = self.inner.as_mut().ok_or(BinError::UnexpectedEof {
 			needed: 1,
 			remaining: 0,
 		})?;
-		inner.take_items(len, budget)
+		S::take(inner, len, budget)
 	}
 
 	#[inline]
@@ -528,15 +562,18 @@ impl<C: ColumnCursor> ColumnCursor for VecCursor<'_, C> {
 					remaining: self.lengths.len(),
 				})?;
 			let mut out = budget.alloc_vec_mut(count)?;
-			out.resize_with(count, Vec::new);
+			out.resize_with(count, Default::default);
 			return Ok(out);
 		}
 		collect_cursor(self, count, budget)
 	}
 }
 
-impl<'a, P: ParColumnCursor> ParColumnCursor for VecCursor<'a, P> {
-	type Cursor = VecCursor<'a, P::Cursor>;
+impl<'a, S: Sequence, P: ParColumnCursor> ParColumnCursor for VecCursor<'a, P, S>
+where
+	P::Cursor: ColumnCursor<Item = <S::Element as BinSerialize>::DeserTarget>,
+{
+	type Cursor = VecCursor<'a, P::Cursor, S>;
 
 	#[inline]
 	fn split_at(self, mid: usize, budget: &BinReader<'_>) -> BinResult<(Self, Self)> {
@@ -547,12 +584,14 @@ impl<'a, P: ParColumnCursor> ParColumnCursor for VecCursor<'a, P> {
 			split_optional_cursor(self.inner, left_elems, right_elems, budget)?;
 		Ok((
 			Self {
+				_sequence: PhantomData,
 				lengths: left_lens,
 				all_1byte: self.all_1byte,
 				inner: left_inner,
 				elem_total: left_elems,
 			},
 			Self {
+				_sequence: PhantomData,
 				lengths: right_lens,
 				all_1byte: self.all_1byte,
 				inner: right_inner,
@@ -565,6 +604,7 @@ impl<'a, P: ParColumnCursor> ParColumnCursor for VecCursor<'a, P> {
 	fn into_cursor(self) -> BinResult<Self::Cursor> {
 		let inner = self.inner.map(ParColumnCursor::into_cursor).transpose()?;
 		Ok(VecCursor {
+			_sequence: PhantomData,
 			lengths: self.lengths,
 			all_1byte: self.all_1byte,
 			inner,
@@ -585,20 +625,21 @@ fn ensure_vec_inner_zero_width<T: BinSerialize>(
 }
 
 #[inline]
-fn open_vec_cursor<'a, T: BinSerialize, C>(
+fn open_vec_cursor<'a, S: Sequence, C>(
 	reader: &mut BinReader<'a>,
 	count: usize,
 	open_inner: impl FnOnce(&mut BinReader<'a>, usize) -> BinResult<C>,
-) -> BinResult<VecCursor<'a, C>> {
+) -> BinResult<VecCursor<'a, C, S>> {
 	let (lengths_bytes, total_elems) = scan_lengths(reader, count)?;
 	let inner = if total_elems > 0 {
-		ensure_vec_inner_zero_width::<T>(reader, total_elems)?;
+		ensure_vec_inner_zero_width::<S::Element>(reader, total_elems)?;
 		let mut inner_reader = reader.enter_nested()?;
 		Some(open_inner(&mut inner_reader, total_elems)?)
 	} else {
 		None
 	};
 	Ok(VecCursor {
+		_sequence: PhantomData,
 		all_1byte: lengths_bytes.len() == count,
 		lengths: lengths_bytes,
 		inner,
@@ -607,22 +648,28 @@ fn open_vec_cursor<'a, T: BinSerialize, C>(
 }
 
 #[allow(private_interfaces)]
-impl<T: BinSerialize> SequenceColumnExt<Vec<T>> for ColumnarVecAlgorithm {
-	type Cursor<'a> =
-		VecCursor<'a, <T::SequenceAlgorithm as SequenceColumnExt<T>>::Cursor<'a>>;
-	type ParCursor<'a> =
-		VecCursor<'a, <T::SequenceAlgorithm as SequenceColumnExt<T>>::ParCursor<'a>>;
-	type Direct = VecDirect<T>;
+impl<S: Sequence> SequenceColumnExt<S> for ColumnarVecAlgorithm {
+	type Cursor<'a> = VecCursor<
+		'a,
+		<SeqAlg<S::Element> as SequenceColumnExt<S::Element>>::Cursor<'a>,
+		S,
+	>;
+	type ParCursor<'a> = VecCursor<
+		'a,
+		<SeqAlg<S::Element> as SequenceColumnExt<S::Element>>::ParCursor<'a>,
+		S,
+	>;
+	type Direct = VecDirect<S::Element>;
 	type ArraySequenceAlgorithm<const N: usize> = ScanningSequenceAlgorithm;
 	const HAS_PARALLEL_COLUMN_DECODE: bool =
-		<T::SequenceAlgorithm as SequenceColumnExt<T>>::HAS_PARALLEL_COLUMN_DECODE;
+		SeqAlg::<S::Element>::HAS_PARALLEL_COLUMN_DECODE;
 
 	#[inline]
 	fn open_cursor<'a>(
 		reader: &mut BinReader<'a>,
 		count: usize,
 	) -> BinResult<Self::Cursor<'a>> {
-		open_vec_cursor::<T, _>(reader, count, T::SequenceAlgorithm::open_cursor)
+		open_vec_cursor::<S, _>(reader, count, SeqAlg::<S::Element>::open_cursor)
 	}
 
 	#[inline]
@@ -630,7 +677,7 @@ impl<T: BinSerialize> SequenceColumnExt<Vec<T>> for ColumnarVecAlgorithm {
 		reader: &mut BinReader<'a>,
 		count: usize,
 	) -> BinResult<Self::ParCursor<'a>> {
-		open_vec_cursor::<T, _>(reader, count, T::SequenceAlgorithm::open_par_cursor)
+		open_vec_cursor::<S, _>(reader, count, SeqAlg::<S::Element>::open_par_cursor)
 	}
 
 	fn open_cursor_range<'a>(
@@ -640,15 +687,16 @@ impl<T: BinSerialize> SequenceColumnExt<Vec<T>> for ColumnarVecAlgorithm {
 	) -> BinResult<Self::Cursor<'a>> {
 		let (lengths, all_1byte, total, item_range) =
 			scan_lengths_range(reader, count, range)?;
-		ensure_vec_inner_zero_width::<T>(reader, total)?;
+		ensure_vec_inner_zero_width::<S::Element>(reader, total)?;
 		let elem_total = item_range.len();
 		let inner = if total > 0 {
 			let mut inner_reader = reader.enter_nested()?;
-			open_inner_range::<T>(&mut inner_reader, total, item_range)?
+			open_inner_range::<S::Element>(&mut inner_reader, total, item_range)?
 		} else {
 			None
 		};
 		Ok(VecCursor {
+			_sequence: PhantomData,
 			lengths,
 			all_1byte,
 			inner,
@@ -659,57 +707,93 @@ impl<T: BinSerialize> SequenceColumnExt<Vec<T>> for ColumnarVecAlgorithm {
 	fn deserialize_column_par(
 		reader: &mut BinReader<'_>,
 		count: usize,
-	) -> BinResult<Vec<Vec<T::DeserTarget>>> {
-		deserialize_nested_par::<Vec<T>, Self, _>(reader, count, |sub, elem_count| {
-			open_vec_cursor::<T, _>(sub, elem_count, par_deque::<T>)
+	) -> BinResult<Vec<S::DeserTarget>> {
+		deserialize_nested_par::<S, Self, _>(reader, count, |sub, elem_count| {
+			open_vec_cursor::<S, _>(sub, elem_count, par_deque::<S::Element>)
 		})
 	}
 
 	fn serialize_column<'a, I>(values: I, count: usize, buffer: &mut Vec<u8>)
 	where
-		Vec<T>: 'a,
-		I: Iterator<Item = &'a Vec<T>> + Clone,
+		S: 'a,
+		I: Iterator<Item = &'a S> + Clone,
 	{
 		if const {
-			VecDirect::<T>::LAYOUT.supported()
-				&& !<SeqAlg<T> as SequenceColumnExt<T>>::HAS_BULK_SLICE_EXTEND
+			<Self::Direct as DirectEncode<S>>::LAYOUT.supported()
+				&& !SeqAlg::<S::Element>::HAS_BULK_SLICE_EXTEND
 		} {
-			serialize_direct::<Vec<T>, VecDirect<T>, _>(values, count, false, buffer);
+			serialize_direct::<S, Self::Direct, _>(values, count, false, buffer);
 			return;
 		}
 		if count == 0 {
 			return;
 		}
-		let lengths = Lengths::measure_iter(values.clone().map(Vec::len));
-		if lengths.all_1byte() {
-			buffer.reserve(count);
-			buffer.extend(values.clone().map(|vec| vec.len() as u8));
-		} else {
-			buffer.reserve(lengths.prefix_bytes(count));
-			for vec in values.clone() {
-				write_len(buffer, vec.len());
+		let start = buffer.len();
+		buffer.resize(start + count, 0);
+		if const { SeqAlg::<S::Element>::SCALAR_ROWS } {
+			// Fill the table while appending the payload. If any length needs
+			// more than one byte, move the payload once and rebuild the table.
+			let mut extra = 0;
+			let mut index = start;
+			values.clone().for_each(|row| {
+				let len = row.len();
+				buffer[index] = len as u8;
+				index += 1;
+				if len > MAX_1BYTE_VARINT as usize {
+					extra += serialized_len_prefix(len) - 1;
+				}
+				row.items().for_each(|item| item.serialize(buffer));
+			});
+			if extra > 0 {
+				let end = buffer.len();
+				buffer.resize(end + extra, 0);
+				buffer.copy_within(index..end, index + extra);
+				let mut offset = start;
+				for row in values {
+					crate::format::encode_varint_u64(row.len() as u64, |bytes| {
+						buffer[offset..offset + bytes.len()].copy_from_slice(bytes);
+						offset += bytes.len();
+					});
+				}
+			}
+			return;
+		}
+		let mut mask = 0usize;
+		let mut total = 0usize;
+		for (slot, row) in buffer[start..].iter_mut().zip(values.clone()) {
+			let len = row.len();
+			*slot = len as u8;
+			mask |= len;
+			total = total.wrapping_add(len);
+		}
+		// The sum is exact for short rows within this bound. Otherwise
+		// recompute it while writing the full varints (including huge ZSTs).
+		if mask > MAX_1BYTE_VARINT as usize
+			|| count > usize::MAX / (usize::from(MAX_1BYTE_VARINT) + 1)
+		{
+			buffer.truncate(start);
+			total = 0;
+			for row in values.clone() {
+				write_len(buffer, row.len());
+				total = total.saturating_add(row.len());
 			}
 		}
-		if lengths.total > 0 {
-			T::SequenceAlgorithm::serialize_flattened_slices(
-				values.map(Vec::as_slice),
-				lengths.total,
-				buffer,
-			);
+		if total > 0 {
+			S::serialize_flattened(values, total, buffer);
 		}
 	}
 
 	fn column_serialized_len<'a, I>(values: I, count: usize) -> usize
 	where
-		Vec<T>: 'a,
-		I: Iterator<Item = &'a Vec<T>> + Clone,
+		S: 'a,
+		I: Iterator<Item = &'a S> + Clone,
 	{
 		if count == 0 {
 			return 0;
 		}
-		let lengths = Lengths::measure_iter(values.clone().map(Vec::len));
-		let payload_len = T::SequenceAlgorithm::column_serialized_len(
-			values.flatten(),
+		let lengths = Lengths::measure_iter(values.clone().map(S::len));
+		let payload_len = SeqAlg::<S::Element>::column_serialized_len(
+			values.flat_map(S::items),
 			lengths.total,
 		);
 		lengths.prefix_bytes(count) + payload_len
@@ -718,37 +802,37 @@ impl<T: BinSerialize> SequenceColumnExt<Vec<T>> for ColumnarVecAlgorithm {
 	fn skip_column(reader: &mut BinReader<'_>, count: usize) -> BinResult<()> {
 		let (_, total_items) = scan_lengths(reader, count)?;
 		if total_items > 0 {
-			ensure_vec_inner_zero_width::<T>(reader, total_items)?;
+			ensure_vec_inner_zero_width::<S::Element>(reader, total_items)?;
 			let mut inner_reader = reader.enter_nested()?;
-			T::SequenceAlgorithm::skip_column(&mut inner_reader, total_items)?;
+			SeqAlg::<S::Element>::skip_column(&mut inner_reader, total_items)?;
 		}
 		Ok(())
 	}
 
 	fn column_size_hint<'a, I>(values: I, count: usize) -> usize
 	where
-		Vec<T>: 'a,
-		I: Iterator<Item = &'a Vec<T>> + Clone,
+		S: 'a,
+		I: Iterator<Item = &'a S> + Clone,
 	{
-		let lengths = Lengths::measure_iter(values.clone().map(Vec::len));
+		let lengths = Lengths::measure_iter(values.clone().map(S::len));
 		let prefixes_len = lengths.prefix_bytes(count);
 		if lengths.total == 0 {
 			return prefixes_len;
 		}
-		prefixes_len.saturating_add(T::SequenceAlgorithm::column_size_hint(
-			values.flatten(),
+		prefixes_len.saturating_add(SeqAlg::<S::Element>::column_size_hint(
+			values.flat_map(S::items),
 			lengths.total,
 		))
 	}
 }
 
-impl<T: BinSerialize> BinarySequenceAlgorithm<Vec<T>> for ColumnarVecAlgorithm {
-	fn serialize(values: &[Vec<T>], buffer: &mut Vec<u8>) {
+impl<S: Sequence> BinarySequenceAlgorithm<S> for ColumnarVecAlgorithm {
+	fn serialize(values: &[S], buffer: &mut Vec<u8>) {
 		if const {
-			VecDirect::<T>::LAYOUT.supported()
-				&& !<SeqAlg<T> as SequenceColumnExt<T>>::HAS_BULK_SLICE_EXTEND
+			<Self::Direct as DirectEncode<S>>::LAYOUT.supported()
+				&& !SeqAlg::<S::Element>::HAS_BULK_SLICE_EXTEND
 		} {
-			serialize_direct::<Vec<T>, VecDirect<T>, _>(
+			serialize_direct::<S, Self::Direct, _>(
 				values.iter(),
 				values.len(),
 				true,
@@ -758,7 +842,7 @@ impl<T: BinSerialize> BinarySequenceAlgorithm<Vec<T>> for ColumnarVecAlgorithm {
 		}
 		// An all-empty column consists solely of one zero length per row.
 		// Skip size estimation and the second pass over the vectors.
-		if values.first().is_some_and(Vec::is_empty)
+		if values.first().is_some_and(|row| row.len() == 0)
 			&& values.iter().fold(0, |mask, row| mask | row.len()) == 0
 		{
 			buffer.reserve(serialized_len_prefix(values.len()) + values.len());
@@ -766,6 +850,6 @@ impl<T: BinSerialize> BinarySequenceAlgorithm<Vec<T>> for ColumnarVecAlgorithm {
 			buffer.resize(buffer.len() + values.len(), 0);
 			return;
 		}
-		serialize_sequence_with_hint::<Vec<T>, Self>(values, buffer);
+		serialize_sequence_with_hint::<S, Self>(values, buffer);
 	}
 }

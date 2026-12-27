@@ -16,8 +16,9 @@ A `BinReader` tracks three independent quotas for the lifetime of a decode:
    a nested container or heap indirection (`Vec`, `VecDeque`, `LinkedList`, `HashSet`,
    `BTreeSet`, `HashMap`, `BTreeMap`, `Box`, `Arc`, `Rc`, columnar `Option`/`Result`
    payloads, and custom `reader.enter_nested()` scopes) and automatically restored
-   when the `DepthGuard` drops. Structural `O(1)` skips of fixed-width regions do not
-   recurse into elements.
+   when the `DepthGuard` drops. Scalar `Option` and `Result` tags, derived enum
+   dispatch, and struct fields consume no depth of their own.
+   Structural `O(1)` skips of fixed-width regions do not recurse into elements.
 2. **Cumulative memory budget (`max_memory_bytes`):** A monotonically decreasing
    atomic byte counter checked **before** allocations occur. Charges accumulate
    across the entire decode and are **never refunded**, even after temporary buffers
@@ -57,7 +58,7 @@ The memory budget models **decoder charges**, not exact allocator telemetry:
 
 **Included (charged before allocation):**
 
-- Element storage for vectors and slices (`size_of::<T>() * count`, including
+- Element storage for vectors, deques, and slices (`size_of::<T>() * count`, including
   growth increments in scanning decoders).
 - Owned UTF-8 byte payloads (`String`, `Box<str>`, `Arc<str>`, `Rc<str>`).
 - Smart-pointer allocations (`size_of::<T>()` for `Box<T>`, plus `2 * size_of::<usize>()`
@@ -67,7 +68,9 @@ The memory budget models **decoder charges**, not exact allocator telemetry:
     times `size_of::<Entry>() + 1` control byte.
   - `BTreeMap` / `BTreeSet`: B=6 leaf nodes (11 entries + 2-word header) plus
     estimated internal-node child pointers.
-  - `LinkedList`: `size_of::<T>() + 2 * size_of::<usize>()` per node.
+  - `LinkedList`: `size_of::<T>() + 2 * size_of::<usize>()` per node. If the
+    element decoder materializes a temporary column, its storage is charged
+    separately.
 - Temporary column and parallel chunk buffers (for example, per-chunk `Vec<T>` buffers
   during parallel column decoding, which means parallel decoding can temporarily
   charge more storage than sequential decoding).
@@ -75,7 +78,8 @@ The memory budget models **decoder charges**, not exact allocator telemetry:
 **Excluded:**
 
 - The input `&[u8]` buffer itself.
-- Call-stack frames (bounded separately by `max_recursion_depth`).
+- Call-stack frames. The depth limit counts nested decoding scopes, so a single
+  scope can span multiple stack frames.
 - Allocator fragmentation, alignment rounding, and exact standard-library internal
   layout variations.
 - Allocations made by user code outside `BinReader`, such as `Default::default()` on

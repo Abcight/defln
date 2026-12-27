@@ -182,10 +182,14 @@ assert_eq!(from_bytes::<Vec<(u16, bool)>>(&pair_bytes), Ok(pairs));
 
 ## Collections & Determinism
 
-Standard collections other than `Vec<T>` serialize as a canonical varint length
-prefix followed by each item (or `(key, value)` pair) in iteration order:
+`Vec<T>`, `VecDeque<T>`, and `LinkedList<T>` share the same wire format.
+A standalone sequence writes its length followed by one column of elements
+in iteration order, even when a deque wraps across two slices. Nested sequences
+write all row lengths together, followed by one flattened element column.
 
-- Sequential collections: `VecDeque<T>`, `LinkedList<T>`.
+Sets and maps serialize as a canonical varint length prefix followed by each
+item (or `(key, value)` pair) in iteration order:
+
 - Sets: `HashSet<T, S>`, `BTreeSet<T>`.
 - Maps: `HashMap<K, V, S>`, `BTreeMap<K, V>`.
 

@@ -234,6 +234,9 @@ through:
 - Unread fields, unread columns, and skipped leaf payloads (such as UTF-8, `bool`,
   `char`, `NonZero*`, or `Duration` invariants under `wire_len`) are **not**
   validated.
+- Skipping `Vec<bool>` or `[bool; N]` uses the element count alone, so unused
+  bits in the last byte are unchecked. Skipping an `Option` or `Result` column
+  reads the tags to count payloads and checks the tag bitmap's padding.
 
 When full-message integrity is required on untrusted input, decode the entire message
 with `from_bytes` (or `from_bytes_with`) instead.

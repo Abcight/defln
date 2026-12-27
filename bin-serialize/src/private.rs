@@ -338,6 +338,8 @@ pub trait SequenceColumnExt<T: BinSerialize>: sealed::Sealed {
 	/// Marks raw byte-slice bulk extension (`u8`), where standalone nested
 	/// vectors (`Vec<Vec<u8>>`) prefer `extend_from_slice` over `VecDirect`.
 	const HAS_BULK_SLICE_EXTEND: bool = false;
+	/// Each scalar encoding can be appended independently to the column.
+	const SCALAR_ROWS: bool = false;
 	/// `true` when [`Self::deserialize_column_par`] can spawn parallel column
 	/// work beyond what [`Self::open_par_cursor`] already performs (currently
 	/// `String` columns when `parallel` is enabled, and columnar containers

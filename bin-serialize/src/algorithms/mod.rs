@@ -24,8 +24,8 @@ pub use fixed::{
 	ByteSequenceAlgorithm, FixedRegionSequenceAlgorithm, FixedSequenceAlgorithm,
 	PackedBoolArrayAlgorithm, PackedBoolSequenceAlgorithm,
 };
-pub(crate) use length_prefixed::validate_utf8;
 pub use length_prefixed::{ColumnarVecAlgorithm, StringCollectionAlgorithm};
+pub(crate) use length_prefixed::{Sequence, validate_utf8};
 pub use tagged::{
 	ColumnarOptionAlgorithm, ColumnarResultAlgorithm, EnumTagIter,
 	UnitEnumSequenceAlgorithm, read_enum_tags_and_tally,
@@ -123,6 +123,7 @@ pub struct ScanningSequenceAlgorithm;
 impl sealed::Sealed for ScanningSequenceAlgorithm {}
 
 impl<T: BinSerialize> SequenceColumnExt<T> for ScanningSequenceAlgorithm {
+	const SCALAR_ROWS: bool = true;
 	type Cursor<'a> = VecDequeCursor<T::DeserTarget>;
 	type ParCursor<'a> = VecDequeCursor<T::DeserTarget>;
 	type Direct = Fallback;
@@ -374,6 +375,24 @@ impl<T: ColumnarSequence> SequenceColumnExt<T> for ColumnarSequenceAlgorithm {
 		}
 		let mut refs = Vec::with_capacity(count);
 		refs.extend(values);
+		T::serialize_column_items(&refs, false, buffer);
+	}
+
+	fn serialize_flattened_slices<'a, I>(
+		slices: I,
+		count: usize,
+		buffer: &mut Vec<u8>,
+	) where
+		T: 'a,
+		I: Iterator<Item = &'a [T]> + Clone,
+	{
+		if count == 0 {
+			return;
+		}
+		let mut refs: Vec<&T> = Vec::with_capacity(count);
+		for slice in slices {
+			refs.extend(slice);
+		}
 		T::serialize_column_items(&refs, false, buffer);
 	}
 

@@ -319,6 +319,21 @@ macro_rules! impl_fixed_sequence {
 			}
 
 			#[inline]
+			fn serialize_flattened_slices<'a, I>(
+				slices: I,
+				count: usize,
+				buffer: &mut Vec<u8>,
+			) where
+				T: 'a,
+				I: Iterator<Item = &'a [T]> + Clone,
+			{
+				buffer.reserve(count * const { fixed_width::<T>() });
+				for slice in slices {
+					Self::serialize_column(slice.iter(), slice.len(), buffer);
+				}
+			}
+
+			#[inline]
 			fn column_serialized_len<'a, I>(_values: I, count: usize) -> usize
 			where
 				T: 'a,

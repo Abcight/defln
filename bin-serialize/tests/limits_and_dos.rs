@@ -282,6 +282,16 @@ fn memory_budget_enforcement_and_preservation_on_error() {
 	assert_enforced(vec![Ok::<u32, u32>(1), Err(2), Ok(3)], 1);
 	assert_enforced(VecDeque::from([42u16, 1]), 3);
 	assert_enforced(LinkedList::from([42u64]), 7);
+	// A packed column still needs one node per decoded boolean.
+	let rows = vec![LinkedList::from([true, false])];
+	let bytes = rows.to_bytes();
+	let charge = size_of::<LinkedList<bool>>()
+		+ 2 * (size_of::<bool>() + 2 * size_of::<usize>());
+	assert_eq!(
+		from_bytes_with::<Vec<LinkedList<bool>>>(&bytes, mem_budget(charge)),
+		Ok(rows.clone())
+	);
+	assert_enforced(rows, charge - 1);
 	assert_enforced(HashSet::from([1u32]), 3);
 	assert_enforced(HashMap::from([(1u32, 2u32)]), 7);
 	assert_enforced(BTreeSet::from([1u32]), 3);
@@ -592,6 +602,10 @@ fn recursion_depth_limits_structural_skips_and_restoration() {
 	);
 
 	let d0 = DecodeOptions::DEFAULT.with_max_recursion_depth(0);
+	assert_eq!(
+		Option::<Option<u8>>::from_bytes_with(&[1, 1, 7], d0),
+		Ok(Some(Some(7)))
+	);
 	assert_eq!(<[Box<()>; 1]>::WIRE_WIDTH, WireWidth::Zero);
 	assert_eq!(
 		<[Box<()>; 1]>::from_bytes_with(&[], d0),
@@ -771,6 +785,10 @@ fn zero_width_limits_undeclared_zero_width_and_non_capping() {
 	);
 	assert_eq!(
 		LinkedList::<AllSkippedVar>::wire_len_with(&[10], lim9),
+		Err(BinError::ZeroWidthLimitExceeded)
+	);
+	assert_eq!(
+		VecDeque::<LinkedList<()>>::from_bytes_with(&[2, 4, 6], lim9),
 		Err(BinError::ZeroWidthLimitExceeded)
 	);
 	#[cfg(target_pointer_width = "64")]

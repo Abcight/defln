@@ -553,6 +553,66 @@ fn option_result_smart_pointers_and_cow_wire_equivalence() {
 }
 
 #[test]
+fn ordered_sequences_share_the_vec_layout() {
+	fn check<T: BinSerialize<DeserTarget = T> + Clone + Debug + PartialEq>(
+		v: Vec<T>,
+	) {
+		let bytes = assert_roundtrip(&v);
+		let list = v.iter().cloned().collect::<LinkedList<_>>();
+		let mut deque = VecDeque::with_capacity(v.len());
+		deque.extend(v[1..].iter().cloned());
+		deque.push_front(v[0].clone());
+		assert!(!deque.as_slices().1.is_empty());
+		assert_eq!(assert_roundtrip(&deque), bytes);
+		assert_eq!(assert_roundtrip(&list), bytes);
+		let nested = vec![vec![], v.clone(), v];
+		let bytes = assert_roundtrip(&nested);
+		assert_eq!(
+			assert_partial_deser(vec![VecDeque::new(), deque.clone(), deque]),
+			bytes
+		);
+		assert_eq!(
+			assert_partial_deser(vec![LinkedList::new(), list.clone(), list]),
+			bytes
+		);
+	}
+	check(vec![true, false, true]);
+	check((0..65).map(|i| i % 3 == 0).collect());
+	check(vec![1u8, 2, 3]);
+	check(vec![1u32, 2, 3]);
+	check(vec![(1u8, 2u8), (3, 4)]);
+	check(vec![String::from("a"), String::from("bc")]);
+	check(vec![None, Some(1u16), Some(2)]);
+
+	let flags = LinkedList::from([
+		VecDeque::from([true, false]),
+		VecDeque::new(),
+		VecDeque::from([true, true]),
+	]);
+	assert_eq!(assert_roundtrip(&flags), [3, 2, 0, 2, 0b1101]);
+
+	// A wide row length expands the table ahead of an existing payload.
+	let rows = vec![
+		LinkedList::from([Box::new(9u8)]),
+		(0..64).map(Box::new).collect(),
+		LinkedList::new(),
+		LinkedList::from([Box::new(8)]),
+	];
+	let mut expected = vec![4, 1, 0x40, 0x40, 0, 1, 9];
+	expected.extend(0..64);
+	expected.push(8);
+	assert_eq!(assert_partial_deser(rows), expected);
+
+	let mixed = vec![
+		VecDeque::from([LinkedList::from([Box::new(1u8)]), LinkedList::new()]),
+		VecDeque::new(),
+		VecDeque::from([LinkedList::from([Box::new(2), Box::new(3)])]),
+	];
+	let plain = vec![vec![vec![1u8], vec![]], vec![], vec![vec![2, 3]]];
+	assert_eq!(assert_partial_deser(mixed), assert_roundtrip(&plain));
+}
+
+#[test]
 fn std_collections_and_custom_hashers_wire_bytes() {
 	let expected_seq = [2u8, 0x01, 0x02, 0x03, 0x04];
 	let vd = VecDeque::from([0x0201u16, 0x0403]);
@@ -965,7 +1025,7 @@ fn bit_packed_wire_format_and_padding_rejection() {
 	assert_eq!(&nested_bytes[..6], &[4, 3, 0x40, 0x48, 0, 15]);
 	assert_eq!(&nested_bytes[6..], pack_expected(&flat).as_slice());
 
-	// Non-zero high padding bits rejected across all bit-packed types and modes.
+	// Full decoding rejects non-zero padding across all bit-packed types.
 	fn assert_dirty<T: BinSerialize>(bytes: &[u8]) {
 		assert!(matches!(
 			from_bytes::<T>(bytes),
@@ -985,6 +1045,13 @@ fn bit_packed_wire_format_and_padding_rejection() {
 	assert_dirty::<Vec<bool>>(&[3, 0b0000_1101]);
 	assert_dirty::<Vec<Option<u8>>>(&[3, 0b0000_1001, 42]);
 	assert_dirty::<Vec<Result<u8, u8>>>(&[3, 0b0000_1001, 1, 2, 3]);
+	// Skips read tag bitmaps for framing but skip boolean payloads wholesale.
+	assert_eq!(<[bool; 10]>::wire_len(&dirty_arr), Ok(2));
+	assert_eq!(Vec::<bool>::wire_len(&[3, 0b0000_1101]), Ok(2));
+	assert!(matches!(
+		Vec::<Result<u8, u8>>::wire_len(&[3, 0b0000_1001, 1, 2, 3]),
+		Err(BinError::InvalidValue { .. })
+	));
 	assert_dirty::<Vec<Vec<Option<u8>>>>(&[
 		3,
 		3,
