@@ -292,62 +292,45 @@ fn emit_deserialize_par_body(
 		let (cur, l, r) = (&c.cursor, &c.left, &c.right);
 		quote! { let (#l, #r) = #crate_path::__private::ParColumnCursor::split_at(#cur, __bin_mid, reader)?; }
 	});
-	let into_cursors = cols.iter().map(|c| {
-		let cur = &c.cursor;
-		quote! { let mut #cur = #crate_path::__private::ParColumnCursor::into_cursor(#cur)?; }
-	});
-
-	let decode_call = if has_skipped {
+	let into_cursors: Vec<TokenStream> = cols
+		.iter()
+		.map(|c| {
+			let cur = &c.cursor;
+			quote! {
+				let mut #cur =
+					#crate_path::__private::ParColumnCursor::into_cursor(#cur)?;
+			}
+		})
+		.collect();
+	let (chunk_row_expr, map_row) = if has_skipped {
 		let next_rows = cols.iter().map(|c| {
 			let cur = &c.cursor;
 			quote! { #crate_path::__private::ColumnCursor::next_row(&mut #cur, __bin_row, reader)? }
 		});
-		let chunk_row_expr = quote! { (#(#next_rows,)*) };
-		let into_cursors_seq = into_cursors.clone();
 		let vals: Vec<&Ident> = cols.iter().map(|c| &c.val).collect();
-		quote! {
-			if let ::std::option::Option::Some(__bin_chunk_size) =
-				#crate_path::__private::parallel_chunk_size(count, __bin_wire_bytes)
-			{
-				#crate_path::__private::decode_column_chunks_par(
-					reader,
-					(#(#cursors,)*),
-					count,
-					__bin_chunk_size,
-					|(#(#cursors,)*), __bin_mid, reader| {
-						#(#splits)*
-						::std::result::Result::Ok(((#(#lefts,)*), (#(#rights,)*)))
-					},
-					|(#(#cursors,)*), __bin_n, reader| {
-						#(#into_cursors)*
-						#crate_path::__private::collect_rows(
-							reader,
-							__bin_n,
-							|__bin_row, reader| {
-								::std::result::Result::Ok(#chunk_row_expr)
-							},
-						)
-					},
-					|(#(#vals,)*)| #build_from_par_vals,
-				)
-			} else {
-				#(#into_cursors_seq)*
-				#crate_path::__private::collect_rows(
-					reader,
-					count,
-					|__bin_row, reader| {
-						::std::result::Result::Ok(#build_from_cursors)
-					},
-				)
-			}
-		}
+		(
+			quote! { (#(#next_rows,)*) },
+			quote! { |(#(#vals,)*)| #build_from_par_vals },
+		)
 	} else {
-		quote! {
-			#crate_path::__private::decode_column_cursor_par(
+		(build_from_cursors.clone(), quote! { |__bin_row| __bin_row })
+	};
+
+	quote! {
+		#(#send_checks)*
+		let __bin_start_rem = reader.remaining();
+		#(#decls)*
+		#opens
+		let __bin_wire_bytes = __bin_start_rem - reader.remaining();
+		#unwraps
+		if let ::std::option::Option::Some(__bin_chunk_size) =
+			#crate_path::__private::parallel_chunk_size(count, __bin_wire_bytes)
+		{
+			#crate_path::__private::decode_column_chunks_par(
 				reader,
 				(#(#cursors,)*),
 				count,
-				__bin_wire_bytes,
+				__bin_chunk_size,
 				|(#(#cursors,)*), __bin_mid, reader| {
 					#(#splits)*
 					::std::result::Result::Ok(((#(#lefts,)*), (#(#rights,)*)))
@@ -358,22 +341,22 @@ fn emit_deserialize_par_body(
 						reader,
 						__bin_n,
 						|__bin_row, reader| {
-							::std::result::Result::Ok(#build_from_cursors)
+							::std::result::Result::Ok(#chunk_row_expr)
 						},
 					)
 				},
+				#map_row,
+			)
+		} else {
+			#(#into_cursors)*
+			#crate_path::__private::collect_rows(
+				reader,
+				count,
+				|__bin_row, reader| {
+					::std::result::Result::Ok(#build_from_cursors)
+				},
 			)
 		}
-	};
-
-	quote! {
-		#(#send_checks)*
-		let __bin_start_rem = reader.remaining();
-		#(#decls)*
-		#opens
-		let __bin_wire_bytes = __bin_start_rem - reader.remaining();
-		#unwraps
-		#decode_call
 	}
 }
 
