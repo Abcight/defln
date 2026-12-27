@@ -29,8 +29,6 @@ use crate::reader::BinReader;
 /// any element.
 pub struct FixedSequenceAlgorithm;
 
-impl sealed::Sealed for FixedSequenceAlgorithm {}
-
 #[inline(always)]
 fn write_fixed_region<T: FixedWidth>(value: &T, slot: &mut [u8]) {
 	if value.encode_region(slot).is_err() {
@@ -282,56 +280,67 @@ fn open_fixed_cursor_range<'a, T: FixedWidth, D: SlotDecoder<T>>(
 	})
 }
 
-#[allow(private_interfaces)]
-impl<T: FixedWidth> SequenceColumnExt<T> for FixedSequenceAlgorithm {
-	type Cursor<'a> = FixedCursor<'a, T, BudgetSlotDecoder>;
-	type ParCursor<'a> = FixedCursor<'a, T, BudgetSlotDecoder>;
-	type Direct = FixedDirect;
-	type ArraySequenceAlgorithm<const N: usize> = FixedSequenceAlgorithm;
+macro_rules! impl_fixed_sequence {
+	($alg:ident, $bound:ident, $decoder:ident) => {
+		impl sealed::Sealed for $alg {}
 
-	#[inline]
-	fn open_cursor<'a>(
-		reader: &mut BinReader<'a>,
-		count: usize,
-	) -> BinResult<Self::Cursor<'a>> {
-		open_fixed_cursor_range(reader, count, 0..count)
-	}
+		#[allow(private_interfaces)]
+		impl<T: $bound> SequenceColumnExt<T> for $alg {
+			type Cursor<'a> = FixedCursor<'a, T, $decoder>;
+			type ParCursor<'a> = FixedCursor<'a, T, $decoder>;
+			type Direct = FixedDirect;
+			type ArraySequenceAlgorithm<const N: usize> = $alg;
 
-	#[inline]
-	fn open_par_cursor<'a>(
-		reader: &mut BinReader<'a>,
-		count: usize,
-	) -> BinResult<Self::ParCursor<'a>> {
-		let mut cursor = open_fixed_cursor_range(reader, count, 0..count)?;
-		cursor.use_par = true;
-		Ok(cursor)
-	}
+			#[inline]
+			fn open_cursor<'a>(
+				reader: &mut BinReader<'a>,
+				count: usize,
+			) -> BinResult<Self::Cursor<'a>> {
+				open_fixed_cursor_range(reader, count, 0..count)
+			}
 
-	#[inline]
-	fn open_cursor_range<'a>(
-		reader: &mut BinReader<'a>,
-		count: usize,
-		range: Range<usize>,
-	) -> BinResult<Self::Cursor<'a>> {
-		open_fixed_cursor_range(reader, count, range)
-	}
+			#[inline]
+			fn open_par_cursor<'a>(
+				reader: &mut BinReader<'a>,
+				count: usize,
+			) -> BinResult<Self::ParCursor<'a>> {
+				let mut cursor = open_fixed_cursor_range(reader, count, 0..count)?;
+				cursor.use_par = true;
+				Ok(cursor)
+			}
 
-	#[inline]
-	fn column_serialized_len<'a, I>(_values: I, count: usize) -> usize
-	where
-		T: 'a,
-		I: Iterator<Item = &'a T> + Clone,
-	{
-		count * const { fixed_width::<T>() }
-	}
+			#[inline]
+			fn open_cursor_range<'a>(
+				reader: &mut BinReader<'a>,
+				count: usize,
+				range: Range<usize>,
+			) -> BinResult<Self::Cursor<'a>> {
+				open_fixed_cursor_range(reader, count, range)
+			}
 
-	#[inline]
-	fn skip_column(reader: &mut BinReader<'_>, count: usize) -> BinResult<()> {
-		reader.skip(fixed_bytes::<T>(count)?)
-	}
+			#[inline]
+			fn column_serialized_len<'a, I>(_values: I, count: usize) -> usize
+			where
+				T: 'a,
+				I: Iterator<Item = &'a T> + Clone,
+			{
+				count * const { fixed_width::<T>() }
+			}
+
+			#[inline]
+			fn skip_column(
+				reader: &mut BinReader<'_>,
+				count: usize,
+			) -> BinResult<()> {
+				reader.skip(fixed_bytes::<T>(count)?)
+			}
+		}
+
+		impl<T: $bound> BinarySequenceAlgorithm<T> for $alg {}
+	};
 }
 
-impl<T: FixedWidth> BinarySequenceAlgorithm<T> for FixedSequenceAlgorithm {}
+impl_fixed_sequence!(FixedSequenceAlgorithm, FixedWidth, BudgetSlotDecoder);
 
 // ---------------------------------------------------------------------------
 // FixedRegionSequenceAlgorithm (internal fast path for FixedRegionDecode types)
@@ -342,61 +351,11 @@ impl<T: FixedWidth> BinarySequenceAlgorithm<T> for FixedSequenceAlgorithm {}
 /// of [`FixedSequenceAlgorithm`] while decoding via [`FixedRegionDecode`].
 pub struct FixedRegionSequenceAlgorithm;
 
-impl sealed::Sealed for FixedRegionSequenceAlgorithm {}
-
-#[allow(private_interfaces)]
-impl<T: FixedRegionDecode> SequenceColumnExt<T> for FixedRegionSequenceAlgorithm {
-	type Cursor<'a> = FixedCursor<'a, T, FastSlotDecoder>;
-	type ParCursor<'a> = FixedCursor<'a, T, FastSlotDecoder>;
-	type Direct = FixedDirect;
-	type ArraySequenceAlgorithm<const N: usize> = FixedRegionSequenceAlgorithm;
-
-	#[inline]
-	fn open_cursor<'a>(
-		reader: &mut BinReader<'a>,
-		count: usize,
-	) -> BinResult<Self::Cursor<'a>> {
-		open_fixed_cursor_range(reader, count, 0..count)
-	}
-
-	#[inline]
-	fn open_par_cursor<'a>(
-		reader: &mut BinReader<'a>,
-		count: usize,
-	) -> BinResult<Self::ParCursor<'a>> {
-		let mut cursor = open_fixed_cursor_range(reader, count, 0..count)?;
-		cursor.use_par = true;
-		Ok(cursor)
-	}
-
-	#[inline]
-	fn open_cursor_range<'a>(
-		reader: &mut BinReader<'a>,
-		count: usize,
-		range: Range<usize>,
-	) -> BinResult<Self::Cursor<'a>> {
-		open_fixed_cursor_range(reader, count, range)
-	}
-
-	#[inline]
-	fn column_serialized_len<'a, I>(_values: I, count: usize) -> usize
-	where
-		T: 'a,
-		I: Iterator<Item = &'a T> + Clone,
-	{
-		count * const { fixed_width::<T>() }
-	}
-
-	#[inline]
-	fn skip_column(reader: &mut BinReader<'_>, count: usize) -> BinResult<()> {
-		reader.skip(fixed_bytes::<T>(count)?)
-	}
-}
-
-impl<T: FixedRegionDecode> BinarySequenceAlgorithm<T>
-	for FixedRegionSequenceAlgorithm
-{
-}
+impl_fixed_sequence!(
+	FixedRegionSequenceAlgorithm,
+	FixedRegionDecode,
+	FastSlotDecoder
+);
 
 // ---------------------------------------------------------------------------
 // ByteSequenceAlgorithm

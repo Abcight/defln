@@ -753,10 +753,7 @@ macro_rules! impl_smart_pointer {
 			fn deserialize(reader: &mut BinReader<'_>) -> BinResult<Self> {
 				let len = read_len(reader)?;
 				let bytes = reader.read_exact(len)?;
-				reader.charge_memory_mut(
-					len.checked_add($overhead)
-						.ok_or(BinError::MemoryLimitExceeded)?,
-				)?;
+				reader.charge_computed_memory_mut(|| len.checked_add($overhead))?;
 				let text = validate_utf8(bytes)?;
 				Ok($ptr::from(text))
 			}

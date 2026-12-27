@@ -366,13 +366,6 @@ pub struct BinReader<'a> {
 	budget: Budget<'a>,
 }
 
-#[inline]
-fn array_bytes<T>(count: usize) -> BinResult<usize> {
-	size_of::<T>()
-		.checked_mul(count)
-		.ok_or(BinError::MemoryLimitExceeded)
-}
-
 impl<'a> BinReader<'a> {
 	/// Creates a new reader over `bytes` with [`DecodeOptions::DEFAULT`].
 	#[inline(always)]
@@ -418,7 +411,18 @@ impl<'a> BinReader<'a> {
 		self.budget.charge_mut(Quota::Memory, bytes)
 	}
 
-	#[inline]
+	#[inline(always)]
+	pub(crate) fn charge_computed_memory(
+		&self,
+		bytes: impl FnOnce() -> Option<usize>,
+	) -> BinResult<()> {
+		if self.is_memory_unlimited() {
+			return bytes().map(|_| ()).ok_or(BinError::AllocationFailed);
+		}
+		self.charge_memory(bytes().ok_or(BinError::MemoryLimitExceeded)?)
+	}
+
+	#[inline(always)]
 	pub(crate) fn charge_computed_memory_mut(
 		&mut self,
 		bytes: impl FnOnce() -> Option<usize>,
@@ -426,8 +430,7 @@ impl<'a> BinReader<'a> {
 		if self.is_memory_unlimited() {
 			return bytes().map(|_| ()).ok_or(BinError::AllocationFailed);
 		}
-		let amount = bytes().ok_or(BinError::MemoryLimitExceeded)?;
-		self.charge_memory_mut(amount)
+		self.charge_memory_mut(bytes().ok_or(BinError::MemoryLimitExceeded)?)
 	}
 
 	/// Charge storage before allocating it in a custom deserializer.
@@ -438,13 +441,7 @@ impl<'a> BinReader<'a> {
 
 	#[inline]
 	pub(crate) fn charge_array<T>(&self, count: usize) -> BinResult<()> {
-		if self.is_memory_unlimited() {
-			return size_of::<T>()
-				.checked_mul(count)
-				.map(|_| ())
-				.ok_or(BinError::AllocationFailed);
-		}
-		self.charge_memory(array_bytes::<T>(count)?)
+		self.charge_computed_memory(|| size_of::<T>().checked_mul(count))
 	}
 
 	/// Charge and reserve storage for exactly `count` elements. The vector
@@ -478,9 +475,7 @@ impl<'a> BinReader<'a> {
 	// Avoid an atomic update when we hold the root exclusively.
 	#[inline(always)]
 	pub(crate) fn alloc_vec_mut<T>(&mut self, count: usize) -> BinResult<Vec<T>> {
-		if !self.is_memory_unlimited() {
-			self.charge_memory_mut(array_bytes::<T>(count)?)?;
-		}
+		self.charge_computed_memory_mut(|| size_of::<T>().checked_mul(count))?;
 		Self::reserve_vec(count)
 	}
 
