@@ -4,7 +4,7 @@ use std::ops::Range;
 
 use crate::__private::{
 	ColumnCursor, ParColumnCursor, SequenceColumnExt, collect_cursor,
-	decode_column_cursor_par, sealed,
+	decode_column_chunks_par, parallel_chunk_size, sealed,
 };
 use crate::api::{
 	BinSerialize, BinaryArrayAlgorithm, BinarySequenceAlgorithm,
@@ -330,14 +330,20 @@ impl SequenceColumnExt<String> for StringCollectionAlgorithm {
 		let before = reader.remaining();
 		let cursor = Self::open_par_cursor(reader, count)?;
 		let wire_bytes = before - reader.remaining();
-		decode_column_cursor_par(
-			reader,
-			cursor,
-			count,
-			wire_bytes,
-			|cursor, mid, reader| cursor.split_at(mid, reader),
-			|raw, chunk_len, reader| raw.into_cursor()?.take_items(chunk_len, reader),
-		)
+		if let Some(chunk_size) = parallel_chunk_size(count, wire_bytes) {
+			return decode_column_chunks_par(
+				reader,
+				cursor,
+				count,
+				chunk_size,
+				|cursor, mid, reader| cursor.split_at(mid, reader),
+				|raw, chunk_len, reader| {
+					raw.into_cursor()?.take_items(chunk_len, reader)
+				},
+				|row| row,
+			);
+		}
+		cursor.into_cursor()?.take_items(count, reader)
 	}
 
 	fn column_size_hint<'a, I>(values: I, count: usize) -> usize

@@ -441,20 +441,6 @@ pub trait SequenceColumnExt<T: BinSerialize>: sealed::Sealed {
 		Self::open_cursor_range(reader, count, index..index + 1)?.next_item(reader)
 	}
 
-	fn read_column_range(
-		reader: &mut BinReader<'_>,
-		count: usize,
-		range: Range<usize>,
-	) -> BinResult<Vec<T::DeserTarget>> {
-		if range.is_empty() {
-			Self::skip_column(reader, count)?;
-			return Ok(Vec::new());
-		}
-		let len = range.len();
-		let mut cursor = Self::open_cursor_range(reader, count, range)?;
-		cursor.take_items(len, reader)
-	}
-
 	#[inline]
 	fn min_column_bytes(count: usize) -> Option<usize> {
 		match T::WIRE_WIDTH {
@@ -617,38 +603,6 @@ where
 		out.extend(rows.into_iter().map(&mut map_row));
 		Ok(out)
 	}
-}
-
-/// Iteratively splits a parallel column cursor into row chunks and decodes them
-/// in parallel when the `parallel` feature is enabled and the workload exceeds
-/// the parallelism threshold; otherwise decodes sequentially in a single allocation.
-#[inline]
-pub fn decode_column_cursor_par<C, T, S, D>(
-	reader: &mut BinReader<'_>,
-	cursor: C,
-	count: usize,
-	wire_bytes: usize,
-	split: S,
-	decode_chunk: D,
-) -> BinResult<Vec<T>>
-where
-	C: Send,
-	T: Send,
-	S: Fn(C, usize, &BinReader<'_>) -> BinResult<(C, C)> + Sync,
-	D: Fn(C, usize, &mut BinReader<'_>) -> BinResult<Vec<T>> + Sync,
-{
-	if let Some(chunk_size) = parallel_chunk_size(count, wire_bytes) {
-		return decode_column_chunks_par(
-			reader,
-			cursor,
-			count,
-			chunk_size,
-			split,
-			decode_chunk,
-			|row| row,
-		);
-	}
-	decode_chunk(cursor, count, reader)
 }
 
 pub mod par {
