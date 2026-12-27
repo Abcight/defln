@@ -53,137 +53,132 @@ fn apply_custom_bounds(
 	generics
 }
 
-fn push_bound_types<'a>(bound: &'a TypeParamBound, out: &mut Vec<&'a Type>) {
-	let mut arg_stack: Vec<&'a PathArguments> = Vec::new();
+enum VisitAction {
+	Descend,
+	SkipChildren,
+	Stop,
+}
+
+fn walk_bound_types<'a>(
+	bound: &'a TypeParamBound,
+	visit: &mut impl FnMut(&'a Type) -> VisitAction,
+) -> bool {
 	if let TypeParamBound::Trait(trait_bound) = bound {
 		for segment in &trait_bound.path.segments {
-			arg_stack.push(&segment.arguments);
+			if !walk_path_args(&segment.arguments, visit) {
+				return false;
+			}
 		}
 	}
-	push_path_arg_list(arg_stack, out);
+	true
 }
 
-fn push_path_arg_list<'a>(
-	mut arg_stack: Vec<&'a PathArguments>,
-	out: &mut Vec<&'a Type>,
-) {
-	// Reverse so LIFO popping preserves source left-to-right order.
-	arg_stack.reverse();
-	while let Some(args) = arg_stack.pop() {
-		match args {
-			PathArguments::None => {}
-			PathArguments::AngleBracketed(angle) => {
-				for arg in &angle.args {
-					match arg {
-						GenericArgument::Type(ty) => out.push(ty),
-						GenericArgument::AssocType(assoc) => {
-							out.push(&assoc.ty);
-							if let Some(generics) = &assoc.generics {
-								for inner in &generics.args {
-									if let GenericArgument::Type(ty) = inner {
-										out.push(ty);
-									}
-								}
-							}
-						}
-						GenericArgument::Constraint(constraint) => {
-							let mut nested = Vec::new();
-							for bound in &constraint.bounds {
-								if let TypeParamBound::Trait(trait_bound) = bound {
-									for segment in &trait_bound.path.segments {
-										nested.push(&segment.arguments);
-									}
-								}
-							}
-							arg_stack.extend(nested.into_iter().rev());
-						}
-						_ => {}
+fn walk_path_args<'a>(
+	args: &'a PathArguments,
+	visit: &mut impl FnMut(&'a Type) -> VisitAction,
+) -> bool {
+	match args {
+		PathArguments::None => true,
+		PathArguments::AngleBracketed(angle) => {
+			for arg in &angle.args {
+				let keep_going = match arg {
+					GenericArgument::Type(ty) => walk_type(ty, visit),
+					GenericArgument::AssocType(assoc) => {
+						walk_type(&assoc.ty, visit)
+							&& assoc.generics.as_ref().is_none_or(|generics| {
+								generics.args.iter().all(|inner| match inner {
+									GenericArgument::Type(ty) => walk_type(ty, visit),
+									_ => true,
+								})
+							})
 					}
+					GenericArgument::Constraint(constraint) => constraint
+						.bounds
+						.iter()
+						.all(|bound| walk_bound_types(bound, visit)),
+					_ => true,
+				};
+				if !keep_going {
+					return false;
 				}
 			}
-			PathArguments::Parenthesized(paren) => {
-				for ty in &paren.inputs {
-					out.push(ty);
+			true
+		}
+		PathArguments::Parenthesized(paren) => {
+			paren.inputs.iter().all(|ty| walk_type(ty, visit))
+				&& match &paren.output {
+					ReturnType::Type(_, ret_ty) => walk_type(ret_ty, visit),
+					ReturnType::Default => true,
 				}
-				if let ReturnType::Type(_, ret_ty) = &paren.output {
-					out.push(ret_ty);
-				}
-			}
 		}
 	}
 }
 
-fn push_non_path_child_types<'a>(ty: &'a Type, out: &mut Vec<&'a Type>) {
-	match ty {
-		Type::Array(array) => out.push(&array.elem),
-		Type::Group(group) => out.push(&group.elem),
-		Type::Paren(paren) => out.push(&paren.elem),
-		Type::Ptr(ptr) => out.push(&ptr.elem),
-		Type::Reference(reference) => out.push(&reference.elem),
-		Type::Slice(slice) => out.push(&slice.elem),
-		Type::Tuple(tuple) => out.extend(tuple.elems.iter()),
-		Type::BareFn(bare_fn) => {
-			out.extend(bare_fn.inputs.iter().map(|arg| &arg.ty));
-			if let ReturnType::Type(_, ret_ty) = &bare_fn.output {
-				out.push(ret_ty);
-			}
-		}
-		Type::TraitObject(trait_obj) => {
-			for bound in &trait_obj.bounds {
-				push_bound_types(bound, out);
-			}
-		}
-		Type::ImplTrait(impl_trait) => {
-			for bound in &impl_trait.bounds {
-				push_bound_types(bound, out);
-			}
-		}
-		_ => {}
-	}
-}
-
-fn push_child_types<'a>(
+fn walk_type<'a>(
 	ty: &'a Type,
-	children: &mut Vec<&'a Type>,
-	stack: &mut Vec<&'a Type>,
-) {
-	children.clear();
+	visit: &mut impl FnMut(&'a Type) -> VisitAction,
+) -> bool {
+	match visit(ty) {
+		VisitAction::Descend => {}
+		VisitAction::SkipChildren => return true,
+		VisitAction::Stop => return false,
+	}
 	match ty {
 		Type::Path(type_path) => {
-			if let Some(qself) = &type_path.qself {
-				children.push(&qself.ty);
-			}
-			let segment_args: Vec<&PathArguments> = type_path
-				.path
-				.segments
-				.iter()
-				.map(|segment| &segment.arguments)
-				.collect();
-			push_path_arg_list(segment_args, children);
+			type_path
+				.qself
+				.as_ref()
+				.is_none_or(|qself| walk_type(&qself.ty, visit))
+				&& type_path
+					.path
+					.segments
+					.iter()
+					.all(|seg| walk_path_args(&seg.arguments, visit))
 		}
-		_ => push_non_path_child_types(ty, children),
+		Type::Array(array) => walk_type(&array.elem, visit),
+		Type::Group(group) => walk_type(&group.elem, visit),
+		Type::Paren(paren) => walk_type(&paren.elem, visit),
+		Type::Ptr(ptr) => walk_type(&ptr.elem, visit),
+		Type::Reference(reference) => walk_type(&reference.elem, visit),
+		Type::Slice(slice) => walk_type(&slice.elem, visit),
+		Type::Tuple(tuple) => tuple.elems.iter().all(|elem| walk_type(elem, visit)),
+		Type::BareFn(bare_fn) => {
+			bare_fn.inputs.iter().all(|arg| walk_type(&arg.ty, visit))
+				&& match &bare_fn.output {
+					ReturnType::Type(_, ret_ty) => walk_type(ret_ty, visit),
+					ReturnType::Default => true,
+				}
+		}
+		Type::TraitObject(trait_obj) => trait_obj
+			.bounds
+			.iter()
+			.all(|bound| walk_bound_types(bound, visit)),
+		Type::ImplTrait(impl_trait) => impl_trait
+			.bounds
+			.iter()
+			.all(|bound| walk_bound_types(bound, visit)),
+		_ => true,
 	}
-	stack.extend(children.drain(..).rev());
 }
 
 fn type_mentions_ident(
 	root: &Type,
 	mut pred: impl FnMut(&syn::Ident) -> bool,
 ) -> bool {
-	let mut stack = vec![root];
-	let mut children = Vec::new();
-	while let Some(ty) = stack.pop() {
+	let mut found = false;
+	walk_type(root, &mut |ty| {
 		if let Type::Path(type_path) = ty
 			&& type_path.qself.is_none()
 			&& type_path.path.leading_colon.is_none()
 			&& let Some(first) = type_path.path.segments.first()
 			&& pred(&first.ident)
 		{
-			return true;
+			found = true;
+			return VisitAction::Stop;
 		}
-		push_child_types(ty, &mut children, &mut stack);
-	}
-	false
+		VisitAction::Descend
+	});
+	found
 }
 
 pub(crate) fn type_mentions_param(root: &Type, params: &HashSet<String>) -> bool {
@@ -199,16 +194,14 @@ fn type_references_self_type(ty: &Type, self_ident: &syn::Ident) -> bool {
 }
 
 fn collect_bound_targets(root: &Type, params: &HashSet<String>, out: &mut Vec<Type>) {
-	let mut stack = vec![root];
-	let mut children = Vec::new();
-	while let Some(ty) = stack.pop() {
+	walk_type(root, &mut |ty| {
 		if let Type::Path(type_path) = ty {
 			if type_path.qself.is_some() {
 				if type_mentions_param(ty, params) && !type_contains_self_keyword(ty)
 				{
 					out.push(ty.clone());
 				}
-				continue;
+				return VisitAction::SkipChildren;
 			}
 			if type_path.path.leading_colon.is_none()
 				&& let Some(first) = type_path.path.segments.first()
@@ -217,11 +210,11 @@ fn collect_bound_targets(root: &Type, params: &HashSet<String>, out: &mut Vec<Ty
 				if !type_contains_self_keyword(ty) {
 					out.push(ty.clone());
 				}
-				continue;
+				return VisitAction::SkipChildren;
 			}
 		}
-		push_child_types(ty, &mut children, &mut stack);
-	}
+		VisitAction::Descend
+	});
 }
 
 fn vis_covers_struct(
@@ -341,29 +334,38 @@ fn is_known_std_type_name(name: &str) -> bool {
 	STD_NAMES.contains(&name)
 }
 
+fn is_std_type_path(path: &syn::Path) -> bool {
+	let Some(first) = path.segments.first() else {
+		return false;
+	};
+	let first_name = first.ident.to_string();
+	if is_std_root(&first_name) {
+		return true;
+	}
+	if path.leading_colon.is_some() {
+		return false;
+	}
+	match path.segments.len() {
+		1 => is_known_std_type_name(&first_name),
+		2 => {
+			let last_name = path.segments[1].ident.to_string();
+			is_known_std_submod(&first_name) && is_known_std_type_name(&last_name)
+		}
+		_ => false,
+	}
+}
+
 fn is_unconditional_std_default(ty: &Type) -> bool {
 	let Type::Path(type_path) = ty else {
 		return false;
 	};
-	if type_path.qself.is_some() {
+	if type_path.qself.is_some() || !is_std_type_path(&type_path.path) {
 		return false;
 	}
-	let Some(first) = type_path.path.segments.first() else {
-		return false;
-	};
 	let Some(last) = type_path.path.segments.last() else {
 		return false;
 	};
 	let name = last.ident.to_string();
-	let is_std_path = type_path.path.segments.len() == 1
-		|| is_std_root(&first.ident.to_string())
-		|| (type_path.path.segments.len() == 2
-			&& type_path.path.leading_colon.is_none()
-			&& is_known_std_submod(&first.ident.to_string())
-			&& is_known_std_type_name(&name));
-	if !is_std_path {
-		return false;
-	}
 	if matches!(
 		name.as_str(),
 		"Option"
@@ -394,43 +396,22 @@ fn is_unconditional_std_default(ty: &Type) -> bool {
 }
 
 fn type_uses_only_std_or_param_paths(root: &Type, params: &HashSet<String>) -> bool {
-	let mut stack = vec![root];
-	let mut children = Vec::new();
-	while let Some(ty) = stack.pop() {
-		if let Type::Path(type_path) = ty {
-			if type_path.qself.is_some() {
-				return false;
-			}
-			let Some(first) = type_path.path.segments.first() else {
-				return false;
-			};
-			let first_name = first.ident.to_string();
-			let last_name = type_path
-				.path
-				.segments
-				.last()
-				.map(|seg| seg.ident.to_string());
-			let allowed = if type_path.path.segments.len() == 1
-				&& type_path.path.leading_colon.is_none()
-			{
-				params.contains(&first_name) || is_known_std_type_name(&first_name)
-			} else if is_std_root(&first_name)
-				|| (type_path.path.segments.len() == 2
-					&& type_path.path.leading_colon.is_none()
-					&& is_known_std_submod(&first_name)
-					&& last_name.as_deref().is_some_and(is_known_std_type_name))
-			{
-				true
-			} else {
-				type_path.path.leading_colon.is_none() && params.contains(&first_name)
-			};
-			if !allowed {
-				return false;
-			}
+	walk_type(root, &mut |ty| {
+		let Type::Path(type_path) = ty else {
+			return VisitAction::Descend;
+		};
+		let allowed = type_path.qself.is_none()
+			&& (is_std_type_path(&type_path.path)
+				|| (type_path.path.leading_colon.is_none()
+					&& type_path.path.segments.first().is_some_and(|first| {
+						params.contains(&first.ident.to_string())
+					})));
+		if allowed {
+			VisitAction::Descend
+		} else {
+			VisitAction::Stop
 		}
-		push_child_types(ty, &mut children, &mut stack);
-	}
-	true
+	})
 }
 
 /// Collects `Default` bound targets for `#[bin_serialize(skip)]` fields.
