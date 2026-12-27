@@ -14,11 +14,13 @@ use zerocopy::{FromBytes, IntoBytes};
 static ALLOC: divan::AllocProfiler = divan::AllocProfiler::system();
 
 fn main() {
-	verify_all_round_trip(&small_packet());
+	let pkt = small_packet();
+	let fixed_msg = fixed_messages(1).pop().expect("fixed message");
+	verify_all_round_trip(&pkt);
+	verify_all_round_trip(&fixed_msg);
 	verify_all_round_trip(&pod_messages(64));
 	verify_all_round_trip(&fixed_messages(64));
 
-	let pkt = small_packet();
 	print_wire_sizes(
 		"Single SmallPacket (RPC / game frame)",
 		&[
@@ -38,6 +40,31 @@ fn main() {
 			),
 			("postcard", postcard::to_stdvec(&pkt).expect("encode").len()),
 			("rkyv", rkyv_to_bytes(&pkt).len()),
+		],
+	);
+
+	print_wire_sizes(
+		"Single FixedMessage (fixed-width)",
+		&[
+			("bin-serialize", to_bytes(&fixed_msg).len()),
+			("bitcode", bitcode::encode(&fixed_msg).len()),
+			(
+				"bincode (fixed)",
+				bincode::encode_to_vec(&fixed_msg, BINCODE_FIXED)
+					.expect("encode")
+					.len(),
+			),
+			(
+				"bincode (varint)",
+				bincode::encode_to_vec(&fixed_msg, BINCODE_VARINT)
+					.expect("encode")
+					.len(),
+			),
+			(
+				"postcard",
+				postcard::to_stdvec(&fixed_msg).expect("encode").len(),
+			),
+			("rkyv", rkyv_to_bytes(&fixed_msg).len()),
 		],
 	);
 
@@ -62,7 +89,7 @@ fn main() {
 }
 
 // ---------------------------------------------------------------------------
-// 2a. Single small packet (32-128 B): stack-slice 0-alloc encode vs to_bytes
+// 2a. Single small packet (variable-width): reused buffer / stack-slice vs to_bytes
 // ---------------------------------------------------------------------------
 
 #[divan::bench_group(name = "single_small_packet")]
@@ -82,20 +109,6 @@ mod single_small_packet {
 		bencher.bench_local(|| {
 			pkt.serialize_into(&mut buf);
 			black_box(buf.len())
-		});
-	}
-
-	/// `FixedWidth::encode_region` writes fixed-width types directly into a stack
-	/// slice with zero heap allocations.
-	#[divan::bench]
-	fn encode_bin_serialize_stack_region(bencher: Bencher) {
-		let msg = fixed_messages(1).pop().expect("fixed message");
-		let mut stack = [0u8; FixedMessage::WIRE_WIDTH.as_fixed().unwrap()];
-		bencher.bench_local(|| {
-			black_box(&msg)
-				.encode_region(&mut stack)
-				.expect("encode_region");
-			black_box(stack[0])
 		});
 	}
 
@@ -200,6 +213,161 @@ mod single_small_packet {
 		bencher.bench_local(|| {
 			let p = rkyv_access_unchecked::<SmallPacket>(black_box(&bytes));
 			black_box((p.session_id.to_native(), p.topic.as_str().len()))
+		});
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Single fixed-width message (17 B): FixedWidth::encode_region vs stack-slice
+// ---------------------------------------------------------------------------
+
+#[divan::bench_group(name = "single_fixed_message")]
+mod single_fixed_message {
+	use super::*;
+
+	fn fixed_message() -> FixedMessage {
+		fixed_messages(1).pop().expect("fixed message")
+	}
+
+	#[divan::bench]
+	fn encode_bin_serialize_to_bytes(bencher: Bencher) {
+		let msg = fixed_message();
+		bencher.bench_local(|| to_bytes(black_box(&msg)));
+	}
+
+	#[divan::bench]
+	fn encode_bin_serialize_reused_vec(bencher: Bencher) {
+		let msg = fixed_message();
+		let mut buf = Vec::with_capacity(64);
+		bencher.bench_local(|| {
+			msg.serialize_into(&mut buf);
+			black_box(buf.len())
+		});
+	}
+
+	/// `FixedWidth::encode_region` writes fixed-width types directly into a stack
+	/// slice with zero heap allocations.
+	#[divan::bench]
+	fn encode_bin_serialize_stack_region(bencher: Bencher) {
+		let msg = fixed_message();
+		let mut stack = [0u8; FixedMessage::WIRE_WIDTH.as_fixed().unwrap()];
+		bencher.bench_local(|| {
+			black_box(&msg)
+				.encode_region(&mut stack)
+				.expect("encode_region");
+			black_box(stack[0])
+		});
+	}
+
+	#[divan::bench]
+	fn encode_bincode_fixed_stack_slice(bencher: Bencher) {
+		let msg = fixed_message();
+		let mut stack = [0u8; 64];
+		bencher.bench_local(|| {
+			let n = bincode::encode_into_slice(
+				black_box(&msg),
+				&mut stack,
+				BINCODE_FIXED,
+			)
+			.expect("encode");
+			black_box(n)
+		});
+	}
+
+	#[divan::bench]
+	fn encode_postcard_stack_slice(bencher: Bencher) {
+		let msg = fixed_message();
+		let mut stack = [0u8; 64];
+		bencher.bench_local(|| {
+			let used =
+				postcard::to_slice(black_box(&msg), &mut stack).expect("encode");
+			black_box(used.len())
+		});
+	}
+
+	#[divan::bench]
+	fn encode_bitcode_buffer(bencher: Bencher) {
+		let msg = fixed_message();
+		let mut buf = bitcode::Buffer::new();
+		let _ = buf.encode(&msg);
+		bencher.bench_local(|| black_box(buf.encode(black_box(&msg)).len()));
+	}
+
+	#[divan::bench]
+	fn encode_rkyv_reused(bencher: Bencher) {
+		let msg = fixed_message();
+		let mut buf = rkyv::util::AlignedVec::with_capacity(64);
+		let mut arena = rkyv::ser::allocator::Arena::new();
+		rkyv_to_bytes_in(&msg, &mut buf, &mut arena);
+		bencher.bench_local(|| {
+			rkyv_to_bytes_in(black_box(&msg), &mut buf, &mut arena);
+			black_box(buf.len())
+		});
+	}
+
+	#[divan::bench]
+	fn decode_bin_serialize(bencher: Bencher) {
+		let bytes = to_bytes(&fixed_message());
+		bencher.bench_local(|| {
+			from_bytes::<FixedMessage>(black_box(&bytes)).expect("decode")
+		});
+	}
+
+	#[divan::bench]
+	fn decode_bin_serialize_region(bencher: Bencher) {
+		let bytes = to_bytes(&fixed_message());
+		bencher.bench_local(|| {
+			FixedMessage::decode_region(black_box(&bytes)).expect("decode_region")
+		});
+	}
+
+	#[divan::bench]
+	fn decode_bincode_fixed(bencher: Bencher) {
+		let bytes =
+			bincode::encode_to_vec(fixed_message(), BINCODE_FIXED).expect("encode");
+		bencher.bench_local(|| {
+			bincode::decode_from_slice::<FixedMessage, _>(
+				black_box(&bytes),
+				BINCODE_FIXED,
+			)
+			.expect("decode")
+			.0
+		});
+	}
+
+	#[divan::bench]
+	fn decode_postcard(bencher: Bencher) {
+		let bytes = postcard::to_stdvec(&fixed_message()).expect("encode");
+		bencher.bench_local(|| {
+			postcard::from_bytes::<FixedMessage>(black_box(&bytes)).expect("decode")
+		});
+	}
+
+	#[divan::bench]
+	fn decode_bitcode_buffer(bencher: Bencher) {
+		let bytes = bitcode::encode(&fixed_message());
+		let mut buf = bitcode::Buffer::new();
+		bencher.bench_local(|| {
+			buf.decode::<FixedMessage>(black_box(&bytes))
+				.expect("decode")
+		});
+	}
+
+	#[divan::bench]
+	fn access_rkyv_validated(bencher: Bencher) {
+		let bytes = rkyv_to_bytes(&fixed_message());
+		bencher.bench_local(|| {
+			let m = rkyv_access::<FixedMessage>(black_box(&bytes));
+			black_box((m.id.to_native(), m.timestamp.to_native()))
+		});
+	}
+
+	#[divan::bench]
+	fn access_rkyv_unchecked(bencher: Bencher) {
+		let bytes = rkyv_to_bytes(&fixed_message());
+		bencher.bench_local(|| {
+			let m = rkyv_access_unchecked::<FixedMessage>(black_box(&bytes));
+			black_box((m.id.to_native(), m.timestamp.to_native()))
 		});
 	}
 }
