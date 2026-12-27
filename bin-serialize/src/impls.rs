@@ -1084,6 +1084,182 @@ impl_map_collection!(
 );
 
 // ---------------------------------------------------------------------------
+// Columnar sequence helper for fixed-arity product types (ranges & tuples)
+// ---------------------------------------------------------------------------
+
+type SeqAlg<T> = <T as BinSerialize>::SequenceAlgorithm;
+type DirectOf<T> = <SeqAlg<T> as SequenceColumnExt<T>>::Direct;
+
+macro_rules! impl_columnar_fields {
+	(
+		impl[$($gen:ident),+] $ty:ty =>
+		fields [$(($col:ident : $fty:ty, |$s:ident| $get:expr)),+ $(,)?]
+		construct |$($out:ident),+| $ctor:expr
+	) => {
+		impl<$($gen: BinSerialize),+> ColumnarSequence for $ty {
+			#[inline]
+			fn min_column_bytes(count: usize) -> Option<usize> {
+				let mut total = 0usize;
+				$(
+					let col_bytes =
+						<SeqAlg<$fty> as SequenceColumnExt<$fty>>::min_column_bytes(
+							count,
+						)?;
+					total = total.checked_add(col_bytes)?;
+				)+
+				Some(total)
+			}
+
+			fn serialize_column_items<S: Borrow<Self>>(
+				values: &[S],
+				with_len: bool,
+				buffer: &mut Vec<u8>,
+			) {
+				let count = values.len();
+				if count == 0 {
+					if with_len {
+						write_len(buffer, 0);
+					}
+					return;
+				}
+				if const { true $(&& DirectOf::<$fty>::LAYOUT.supported())+ } {
+					$(let mut $col = DirectOf::<$fty>::default();)+
+					if const {
+						false $(|| DirectOf::<$fty>::LAYOUT.needs_measure())+
+					} {
+						for item in values {
+							let item = item.borrow();
+							$(
+								if DirectOf::<$fty>::LAYOUT.needs_measure() {
+									let $s = item;
+									$col.measure($get);
+								}
+							)+
+						}
+					}
+					let total = 0usize $(+ $col.measured_len(count))+;
+					write_reserved_with_len(
+						buffer,
+						count,
+						with_len,
+						total,
+						|mut region| {
+							$(
+								let len_col = $col.measured_len(count);
+								let dst = region.take_prefix(len_col);
+								let mut $col = $col.init_writer(dst, count);
+							)+
+							for chunk in values.chunks(64) {
+								let tile_len = chunk.len();
+								$(
+									DirectOf::<$fty>::write_tile(
+										&mut $col,
+										chunk.iter().map(|item| {
+											let $s = item.borrow();
+											$get
+										}),
+										tile_len,
+									);
+								)+
+							}
+							$($col.finish();)+
+						},
+					);
+					return;
+				}
+				begin_columnar_fallback::<Self>(buffer, count, with_len, || {
+					0usize $(.saturating_add(
+						<SeqAlg<$fty> as SequenceColumnExt<$fty>>::column_size_hint(
+							values.iter().map(|item| {
+								let $s = item.borrow();
+								$get
+							}),
+							count,
+						)
+					))+
+				});
+				$(
+					<SeqAlg<$fty> as SequenceColumnExt<$fty>>::serialize_column(
+						values.iter().map(|item| {
+							let $s = item.borrow();
+							$get
+						}),
+						count,
+						buffer,
+					);
+				)+
+			}
+
+			fn column_serialized_len<'a, Iter>(values: Iter, count: usize) -> usize
+			where
+				Self: 'a,
+				Iter: Iterator<Item = &'a Self> + Clone,
+			{
+				let mut total = 0usize;
+				$(
+					total += <SeqAlg<$fty>>::column_serialized_len(
+						values.clone().map(|$s| $get),
+						count,
+					);
+				)+
+				total
+			}
+
+			fn skip_column(
+				reader: &mut BinReader<'_>,
+				count: usize,
+			) -> BinResult<()> {
+				$(
+					<SeqAlg<$fty> as SequenceColumnExt<$fty>>::skip_column(
+						reader, count,
+					)?;
+				)+
+				Ok(())
+			}
+
+			fn deserialize_column_range(
+				reader: &mut BinReader<'_>,
+				count: usize,
+				range: Range<usize>,
+			) -> BinResult<Vec<Self::DeserTarget>> {
+				$(
+					let mut $col = if range.len() == count {
+						<SeqAlg<$fty>>::open_cursor(reader, count)?
+					} else {
+						<SeqAlg<$fty>>::open_cursor_range(
+							reader,
+							count,
+							range.clone(),
+						)?
+					};
+				)+
+				reader.collect_rows(range.len(), |row, reader| {
+					$(let $out = $col.next_row(row, reader)?;)+
+					Ok($ctor)
+				})
+			}
+
+			fn deserialize_column_par(
+				reader: &mut BinReader<'_>,
+				count: usize,
+			) -> BinResult<Vec<Self::DeserTarget>> {
+				$(
+					let mut $col =
+						<SeqAlg<$fty> as SequenceColumnExt<$fty>>::open_par_cursor(
+							reader, count,
+						)?
+						.into_cursor()?;
+				)+
+				reader.collect_rows(count, |row, reader| {
+					$(let $out = $col.next_row(row, reader)?;)+
+					Ok($ctor)
+				})
+			}
+		}
+	};
+}
+
+// ---------------------------------------------------------------------------
 // Ranges, Duration, and networking types
 // ---------------------------------------------------------------------------
 
@@ -1170,194 +1346,14 @@ macro_rules! impl_double_bound_range {
 				}
 			}
 
-			impl<T: BinSerialize> ColumnarSequence for $ty<T> {
-				#[inline]
-				fn min_column_bytes(count: usize) -> Option<usize> {
-					let col =
-						<SeqAlg<T> as SequenceColumnExt<T>>::min_column_bytes(count)?;
-					col.checked_add(col)
-				}
-
-				fn serialize_column_items<S: Borrow<Self>>(
-					values: &[S],
-					with_len: bool,
-					buffer: &mut Vec<u8>,
-				) {
-					let count = values.len();
-					if count == 0 {
-						if with_len {
-							write_len(buffer, 0);
-						}
-						return;
-					}
-					if const { DirectOf::<T>::LAYOUT.supported() } {
-						let mut col_start = DirectOf::<T>::default();
-						let mut col_end = DirectOf::<T>::default();
-						if const { DirectOf::<T>::LAYOUT.needs_measure() } {
-							for item in values {
-								let $s = item.borrow();
-								let (start, end) = ($start, $end);
-								col_start.measure(start);
-								col_end.measure(end);
-							}
-						}
-						let len_start = col_start.measured_len(count);
-						let len_end = col_end.measured_len(count);
-						write_reserved_with_len(
-							buffer,
-							count,
-							with_len,
-							len_start + len_end,
-							|mut region| {
-								let start_dst = region.take_prefix(len_start);
-								let mut start_w =
-									col_start.init_writer(start_dst, count);
-								let end_dst = region.take_prefix(len_end);
-								let mut end_w =
-									col_end.init_writer(end_dst, count);
-								for chunk in values.chunks(64) {
-									let tile_len = chunk.len();
-									<DirectOf<T> as DirectEncode<T>>::write_tile(
-										&mut start_w,
-										chunk.iter().map(|item| {
-											let $s = item.borrow();
-											$start
-										}),
-										tile_len,
-									);
-									<DirectOf<T> as DirectEncode<T>>::write_tile(
-										&mut end_w,
-										chunk.iter().map(|item| {
-											let $s = item.borrow();
-											$end
-										}),
-										tile_len,
-									);
-								}
-								start_w.finish();
-								end_w.finish();
-							},
-						);
-						return;
-					}
-					begin_columnar_fallback::<Self>(buffer, count, with_len, || {
-						let start_hint =
-							<SeqAlg<T> as SequenceColumnExt<T>>::column_size_hint(
-								values.iter().map(|item| {
-									let $s = item.borrow();
-									$start
-								}),
-								count,
-							);
-						let end_hint =
-							<SeqAlg<T> as SequenceColumnExt<T>>::column_size_hint(
-								values.iter().map(|item| {
-									let $s = item.borrow();
-									$end
-								}),
-								count,
-							);
-						start_hint.saturating_add(end_hint)
-					});
-					<SeqAlg<T> as SequenceColumnExt<T>>::serialize_column(
-						values.iter().map(|item| {
-							let $s = item.borrow();
-							$start
-						}),
-						count,
-						buffer,
-					);
-					<SeqAlg<T> as SequenceColumnExt<T>>::serialize_column(
-						values.iter().map(|item| {
-							let $s = item.borrow();
-							$end
-						}),
-						count,
-						buffer,
-					);
-				}
-
-				fn column_serialized_len<'a, Iter>(
-					values: Iter,
-					count: usize,
-				) -> usize
-				where
-					Self: 'a,
-					Iter: Iterator<Item = &'a Self> + Clone,
-				{
-					let start_len =
-						<SeqAlg<T> as SequenceColumnExt<T>>::column_serialized_len(
-							values.clone().map(|$s| $start),
-							count,
-						);
-					let end_len =
-						<SeqAlg<T> as SequenceColumnExt<T>>::column_serialized_len(
-							values.map(|$s| $end),
-							count,
-						);
-					start_len + end_len
-				}
-
-				fn skip_column(
-					reader: &mut BinReader<'_>,
-					count: usize,
-				) -> BinResult<()> {
-					<SeqAlg<T> as SequenceColumnExt<T>>::skip_column(reader, count)?;
-					<SeqAlg<T> as SequenceColumnExt<T>>::skip_column(reader, count)
-				}
-
-				fn deserialize_column_range(
-					reader: &mut BinReader<'_>,
-					count: usize,
-					range: Range<usize>,
-				) -> BinResult<Vec<Self::DeserTarget>> {
-					let (mut col_start, mut col_end) = if range.len() == count {
-						(
-							<SeqAlg<T>>::open_cursor(reader, count)?,
-							<SeqAlg<T>>::open_cursor(reader, count)?,
-						)
-					} else {
-						(
-							<SeqAlg<T>>::open_cursor_range(
-								reader,
-								count,
-								range.clone(),
-							)?,
-							<SeqAlg<T>>::open_cursor_range(
-								reader,
-								count,
-								range.clone(),
-							)?,
-						)
-					};
-					reader.collect_rows(range.len(), |row, reader| {
-						let $a = col_start.next_row(row, reader)?;
-						let $b = col_end.next_row(row, reader)?;
-						Ok($ctor)
-					})
-				}
-
-				fn deserialize_column_par(
-					reader: &mut BinReader<'_>,
-					count: usize,
-				) -> BinResult<Vec<Self::DeserTarget>> {
-					let mut col_start =
-						<SeqAlg<T> as SequenceColumnExt<T>>::open_par_cursor(
-							reader, count,
-						)?
-						.into_cursor()?;
-					let mut col_end =
-						<SeqAlg<T> as SequenceColumnExt<T>>::open_par_cursor(
-							reader, count,
-						)?
-						.into_cursor()?;
-					reader.collect_rows(count, |row, reader| {
-						let $a = col_start.next_row(row, reader)?;
-						let $b = col_end.next_row(row, reader)?;
-						Ok($ctor)
-					})
-				}
-			}
+			impl_columnar_fields!(
+				impl[T] $ty<T> =>
+				fields [
+					(col_start: T, |$s| $start),
+					(col_end: T, |$s| $end),
+				]
+				construct |$a, $b| $ctor
+			);
 		)*
 	};
 }
@@ -1438,121 +1434,11 @@ macro_rules! impl_single_bound_range {
 				}
 			}
 
-			impl<T: BinSerialize> ColumnarSequence for $ty<T> {
-				#[inline]
-				fn min_column_bytes(count: usize) -> Option<usize> {
-					<SeqAlg<T> as SequenceColumnExt<T>>::min_column_bytes(count)
-				}
-
-				fn serialize_column_items<S: Borrow<Self>>(
-					values: &[S],
-					with_len: bool,
-					buffer: &mut Vec<u8>,
-				) {
-					let count = values.len();
-					if count == 0 {
-						if with_len {
-							write_len(buffer, 0);
-						}
-						return;
-					}
-					if const { DirectOf::<T>::LAYOUT.supported() } {
-						let mut col = DirectOf::<T>::default();
-						if const { DirectOf::<T>::LAYOUT.needs_measure() } {
-							for item in values {
-								col.measure(&item.borrow().$field);
-							}
-						}
-						let len_col = col.measured_len(count);
-						write_reserved_with_len(
-							buffer,
-							count,
-							with_len,
-							len_col,
-							|region| {
-								let mut writer = col.init_writer(region, count);
-								for chunk in values.chunks(64) {
-									let vals = chunk
-										.iter()
-										.map(|item| &item.borrow().$field);
-									<DirectOf<T> as DirectEncode<T>>::write_tile(
-										&mut writer,
-										vals,
-										chunk.len(),
-									);
-								}
-								writer.finish();
-							},
-						);
-						return;
-					}
-					begin_columnar_fallback::<Self>(buffer, count, with_len, || {
-						<SeqAlg<T> as SequenceColumnExt<T>>::column_size_hint(
-							values.iter().map(|item| &item.borrow().$field),
-							count,
-						)
-					});
-					<SeqAlg<T> as SequenceColumnExt<T>>::serialize_column(
-						values.iter().map(|item| &item.borrow().$field),
-						count,
-						buffer,
-					);
-				}
-
-				fn column_serialized_len<'a, Iter>(
-					values: Iter,
-					count: usize,
-				) -> usize
-				where
-					Self: 'a,
-					Iter: Iterator<Item = &'a Self> + Clone,
-				{
-					<SeqAlg<T> as SequenceColumnExt<T>>::column_serialized_len(
-						values.map(|item| &item.$field),
-						count,
-					)
-				}
-
-				fn skip_column(
-					reader: &mut BinReader<'_>,
-					count: usize,
-				) -> BinResult<()> {
-					<SeqAlg<T> as SequenceColumnExt<T>>::skip_column(reader, count)
-				}
-
-				fn deserialize_column_range(
-					reader: &mut BinReader<'_>,
-					count: usize,
-					range: Range<usize>,
-				) -> BinResult<Vec<Self::DeserTarget>> {
-					let mut col = if range.len() == count {
-						<SeqAlg<T>>::open_cursor(reader, count)?
-					} else {
-						<SeqAlg<T>>::open_cursor_range(reader, count, range.clone())?
-					};
-					reader.collect_rows(range.len(), |row, reader| {
-						Ok($ty {
-							$field: col.next_row(row, reader)?,
-						})
-					})
-				}
-
-				fn deserialize_column_par(
-					reader: &mut BinReader<'_>,
-					count: usize,
-				) -> BinResult<Vec<Self::DeserTarget>> {
-					let mut col =
-						<SeqAlg<T> as SequenceColumnExt<T>>::open_par_cursor(
-							reader, count,
-						)?
-						.into_cursor()?;
-					reader.collect_rows(count, |row, reader| {
-						Ok($ty {
-							$field: col.next_row(row, reader)?,
-						})
-					})
-				}
-			}
+			impl_columnar_fields!(
+				impl[T] $ty<T> =>
+				fields [(col: T, |item| &item.$field)]
+				construct |value| $ty { $field: value }
+			);
 		)*
 	};
 }
@@ -1657,9 +1543,6 @@ impl_v4_v6_enum!(
 // Tuples (1..=12) with columnar sequence support
 // ---------------------------------------------------------------------------
 
-type SeqAlg<T> = <T as BinSerialize>::SequenceAlgorithm;
-type DirectOf<T> = <SeqAlg<T> as SequenceColumnExt<T>>::Direct;
-
 macro_rules! impl_tuple {
 	($($idx:tt => ($name:ident, $col:ident)),+ $(,)?) => {
 		impl<$($name: BinSerialize),+> BinSerialize for ($($name,)+) {
@@ -1753,154 +1636,11 @@ macro_rules! impl_tuple {
 			}
 		}
 
-		impl<$($name: BinSerialize),+> ColumnarSequence for ($($name,)+) {
-			#[inline]
-			fn min_column_bytes(count: usize) -> Option<usize> {
-				let mut total = 0usize;
-				$(
-					let col_bytes =
-						<SeqAlg<$name> as SequenceColumnExt<$name>>::min_column_bytes(
-							count,
-						)?;
-					total = total.checked_add(col_bytes)?;
-				)+
-				Some(total)
-			}
-
-			fn serialize_column_items<S: Borrow<Self>>(
-				values: &[S],
-				with_len: bool,
-				buffer: &mut Vec<u8>,
-			) {
-				let count = values.len();
-				if count == 0 {
-					if with_len {
-						write_len(buffer, 0);
-					}
-					return;
-				}
-				if const { true $(&& DirectOf::<$name>::LAYOUT.supported())+ } {
-					$(let mut $col = DirectOf::<$name>::default();)+
-					if const {
-						false $(|| DirectOf::<$name>::LAYOUT.needs_measure())+
-					} {
-						for item in values {
-							let item = item.borrow();
-							$(
-								if DirectOf::<$name>::LAYOUT.needs_measure() {
-									$col.measure(&item.$idx);
-								}
-							)+
-						}
-					}
-					let total = 0usize $(+ $col.measured_len(count))+;
-					write_reserved_with_len(
-						buffer,
-						count,
-						with_len,
-						total,
-						|mut region| {
-							$(
-								let len_col = $col.measured_len(count);
-								let dst = region.take_prefix(len_col);
-								let mut $col = $col.init_writer(dst, count);
-							)+
-							for chunk in values.chunks(64) {
-								let tile_len = chunk.len();
-								$(
-									<DirectOf<$name> as DirectEncode<$name>>::write_tile(
-										&mut $col,
-										chunk.iter().map(|item| &item.borrow().$idx),
-										tile_len,
-									);
-								)+
-							}
-							$($col.finish();)+
-						},
-					);
-					return;
-				}
-				begin_columnar_fallback::<Self>(buffer, count, with_len, || {
-					0usize $(.saturating_add(
-						<SeqAlg<$name> as SequenceColumnExt<$name>>::column_size_hint(
-							values.iter().map(|item| &item.borrow().$idx),
-							count,
-						)
-					))+
-				});
-				$(
-					<SeqAlg<$name> as SequenceColumnExt<$name>>::serialize_column(
-						values.iter().map(|item| &item.borrow().$idx),
-						count,
-						buffer,
-					);
-				)+
-			}
-
-			fn column_serialized_len<'a, Iter>(values: Iter, count: usize) -> usize
-			where
-				Self: 'a,
-				Iter: Iterator<Item = &'a Self> + Clone,
-			{
-				let mut total = 0usize;
-				$(
-					total += <SeqAlg<$name>>::column_serialized_len(
-						values.clone().map(|item| &item.$idx),
-						count,
-					);
-				)+
-				total
-			}
-
-			fn skip_column(
-				reader: &mut BinReader<'_>,
-				count: usize,
-			) -> BinResult<()> {
-				$(
-					<SeqAlg<$name> as SequenceColumnExt<$name>>::skip_column(
-						reader, count,
-					)?;
-				)+
-				Ok(())
-			}
-
-			fn deserialize_column_range(
-				reader: &mut BinReader<'_>,
-				count: usize,
-				range: Range<usize>,
-			) -> BinResult<Vec<Self::DeserTarget>> {
-				$(
-					let mut $col = if range.len() == count {
-						<SeqAlg<$name>>::open_cursor(reader, count)?
-					} else {
-						<SeqAlg<$name>>::open_cursor_range(
-							reader,
-							count,
-							range.clone(),
-						)?
-					};
-				)+
-				reader.collect_rows(range.len(), |row, reader| {
-					Ok(($($col.next_row(row, reader)?,)+))
-				})
-			}
-
-			fn deserialize_column_par(
-				reader: &mut BinReader<'_>,
-				count: usize,
-			) -> BinResult<Vec<Self::DeserTarget>> {
-				$(
-					let mut $col =
-						<SeqAlg<$name> as SequenceColumnExt<$name>>::open_par_cursor(
-							reader, count,
-						)?
-						.into_cursor()?;
-				)+
-				reader.collect_rows(count, |row, reader| {
-					Ok(($($col.next_row(row, reader)?,)+))
-				})
-			}
-		}
+		impl_columnar_fields!(
+			impl[$($name),+] ($($name,)+) =>
+			fields [$(($col: $name, |item| &item.$idx)),+]
+			construct |$($col),+| ($($col,)+)
+		);
 	};
 }
 
