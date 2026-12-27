@@ -59,6 +59,6 @@ assert_eq!(from_bytes::<u32>(&stream[used..]), Ok(99));
 ## Choosing a Decoder
 
 The wire format carries no schema or framing metadata; the caller supplies both.
-Always match the decoder to what was encoded—for example, `Row::deserialize_id`
-reads a single `Row`, while `Row::deserialize_column_id` reads the `id` column of
-a serialized `Vec<Row>`.
+Always match the decoder to what was encoded, for example:
+
+TODO: Add example
