@@ -356,6 +356,10 @@ impl Drop for DepthGuard<'_, '_> {
 /// Stores only the unread suffix slice (`rest`), making out-of-bounds cursor
 /// states unrepresentable, along with recursion-depth and cumulative resource
 /// budgets.
+///
+/// Unless a method explicitly documents atomic bounds checking (such as
+/// [`Self::read_exact`]), a failed decode leaves the cursor at an unspecified
+/// advanced position (it is not rolled back).
 pub struct BinReader<'a> {
 	rest: &'a [u8],
 	remaining_depth: u32,

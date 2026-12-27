@@ -31,7 +31,7 @@ can be much harder to spot than a crash:
   accessors (`deserialize_<field>`), `wire_len`, `deserialize_vec_element`, and
   `#[bin_serialize(par)]` pre-scans will read from the wrong offset—either failing
   with baffling errors or silently decoding unrelated bytes as valid values.
-- If `WIRE_WIDTH` claims `WireWidth::Fixed(n)` but `serialize` writes `m != n` bytes,
+- If `WIRE_WIDTH` claims `WireWidth::fixed(n)` but `serialize` writes `m != n` bytes,
   struct partitioning, fixed region decoding, and bulk encoders will misalign or
   reject valid payloads.
 - If `deserialize` reads nested bytes via `from_bytes_prefix(reader.rest())` instead
@@ -45,16 +45,19 @@ can be much harder to spot than a crash:
 
 1. **`WIRE_WIDTH` must be exact:**
    - `WireWidth::Zero` iff every serialized value writes `0` bytes.
-   - `WireWidth::Fixed(n)` iff every serialized value writes *exactly* `n` bytes.
+   - `WireWidth::Fixed(n)` (constructed via `WireWidth::fixed(width)` for non-zero
+     `width`) iff every serialized value writes *exactly* `width` bytes.
    - `WireWidth::Variable` otherwise. Every variable-width value **must** consume at
      least 1 byte on decode and skip; consuming 0 bytes in a scanning sequence fails
      with `BinError::InvalidValue` (`"zero-byte values require WIRE_WIDTH = WireWidth::Zero"`).
    - Every `FixedWidth` impl must set `WIRE_WIDTH = WireWidth::fixed(n)`. Setting
      `WireWidth::Variable` on a `FixedWidth` type causes a compile-time error.
 2. **Choose the right algorithm associated types:**
+   - `BinarySequenceAlgorithm` is sealed; manual `BinSerialize` implementations pick
+     one of the two public choices:
+     - `type SequenceAlgorithm = FixedSequenceAlgorithm;` for `FixedWidth` types, or
+     - `type SequenceAlgorithm = ScanningSequenceAlgorithm;` for variable-width types.
    - `type ArrayAlgorithm<const N: usize> = StandardArrayAlgorithm;`
-   - `type SequenceAlgorithm = FixedSequenceAlgorithm;` for `FixedWidth` types, or
-     `ScanningSequenceAlgorithm` for variable-width types.
 3. **Keep `serialize`, `serialized_len`, `skip`, and `deserialize` consistent:**
    - `serialize(&self, buffer)` must be infallible and **append** to `buffer` without
      clearing existing bytes.
@@ -75,9 +78,12 @@ can be much harder to spot than a crash:
      and read through `&mut guard`.
    - Charge memory **before** allocating with `reader.charge_memory(bytes)?` or
      `reader.alloc_vec::<T>(count)?`.
-   - For custom length-prefixed sequences, read the count with
-     `reader.read_collection_len::<T>()?`, which checks minimum remaining wire bytes
-     and charges zero-width work automatically.
+   - For custom length-prefixed sequences, prefer delegating serialization and
+     deserialization to `Vec<T>` or `[T]` so canonical varint framing stays in sync.
+     When decoding an existing `bin-serialize` sequence stream directly, read its
+     count with `reader.read_collection_len::<T>()?`, which checks minimum remaining
+     wire bytes, charges zero-width work, and returns a `SafeCount` (exposing
+     `.len()` and `.initial_capacity()`).
 
 ## Tricks That Make Manual Impls Manageable
 

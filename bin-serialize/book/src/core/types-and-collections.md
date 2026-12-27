@@ -66,12 +66,19 @@ assert!(matches!(
 
 - `str` and `String` serialize as a canonical QUIC varint byte length followed by
   UTF-8 bytes. Decoding validates UTF-8 (`BinError::InvalidUtf8`).
-- `Box<T>`, `Arc<T>`, and `Rc<T>` are wire-transparent; they serialize identically to
-  `T` (and `Box<str>` / `Arc<str>` / `Rc<str>` match `str`; `Box<[T]>` / `Arc<[T]>` /
-  `Rc<[T]>` match `[T]`). Decoding decrements recursion depth and charges heap
-  storage to the reader's budget.
-- `Cow<'_, str>` and `Cow<'_, [T]>` serialize identically to `str` and `[T]`, and
-  always deserialize to `Cow::Owned` (`DeserTarget = Cow<'static, _>`).
+- `Box<T>`, `Arc<T>`, and `Rc<T>` serialize identically to `T` as standalone values
+  (and `Box<str>` / `Arc<str>` / `Rc<str>` match `str`; `Box<[T]>` / `Arc<[T]>` /
+  `Rc<[T]>` match `[T]`). Decoding decrements recursion depth (for `Box<T>` /
+  `Arc<T>` / `Rc<T>` and slice wrappers) and charges heap storage to the reader's
+  budget. However, non-zero-width smart pointers report `WireWidth::Variable` (they
+  do not implement `FixedWidth`, so derived structs place them in the
+  variable-width partition), and `Vec<Box<T>>` / `Vec<Arc<T>>` / `Vec<Rc<T>>` use
+  row-major `ScanningSequenceAlgorithm` rather than `T`'s columnar layout.
+- `Cow<'_, str>` and `Cow<'_, [T]>` serialize identically to `str` and `[T]` as
+  standalone values, and always deserialize to `Cow::Owned`
+  (`DeserTarget = Cow<'static, _>`). Inside `Vec` or `[_; N]`, they use row-major
+  `ScanningSequenceAlgorithm` / `StandardArrayAlgorithm` rather than columnar
+  string or nested-`Vec` layout.
 - `IpAddr` and `SocketAddr` encode as a 1-byte tag (`0` for V4, `1` for V6) followed
   by the corresponding fixed-width V4 or V6 address.
 
@@ -121,8 +128,8 @@ assert_eq!(
 assert_eq!(from_bytes::<Vec<Command>>(&wire), Ok(batch));
 ```
 
-Unit-only enums (no variant fields) use `UnitEnumSequenceAlgorithm`, storing just the
-length prefix followed by the packed tag stream.
+Unit-only enums (no variant fields) use a specialized tag-only sequence layout,
+storing just the length prefix followed by the packed tag stream.
 
 > **Wire-compatibility rule for evolving enums:** Because `Vec<Enum>` groups payload
 > columns by variant in **declaration order**, reading historical bytes requires
@@ -132,24 +139,23 @@ length prefix followed by the packed tag stream.
 
 ## Columnar Sequences
 
-`Vec<T>` and `[T]` automatically pick a specialized columnar algorithm based on `T`:
+`Vec<T>` and `[T]` automatically pick a specialized sequence layout based on `T`:
 
-- **`Vec<u8>` (`ByteSequenceAlgorithm`):** length prefix + raw bytes (bulk copy).
-- **`Vec<bool>` (`PackedBoolSequenceAlgorithm`):** length prefix + LSB-first packed
-  bitmap (`count.div_ceil(8)` bytes) with trailing high-bit padding validated as `0`.
-- **`Vec<String>` (`StringCollectionAlgorithm`):** length prefix + table of `count`
-  varint byte lengths + single contiguous UTF-8 byte buffer (validated in one pass,
-  and SIMD-accelerated when `simd-utf8` is enabled).
-- **`Vec<Option<T>>` (`ColumnarOptionAlgorithm`):** length prefix + presence bitmap
+- **`Vec<u8>` (raw byte bulk copy):** length prefix + raw bytes.
+- **`Vec<bool>` (bit-packed):** length prefix + LSB-first packed bitmap
+  (`count.div_ceil(8)` bytes) with trailing high-bit padding validated as `0`.
+- **`Vec<String>` (columnar strings):** length prefix + table of `count` varint
+  byte lengths + single contiguous UTF-8 byte buffer (validated in one pass, and
+  SIMD-accelerated when `simd-utf8` is enabled).
+- **`Vec<Option<T>>` (columnar options):** length prefix + presence bitmap
   (`0 = None`, `1 = Some`, zero-padded high bits) + columnar payload for only the
   `Some` elements.
-- **`Vec<Result<T, E>>` (`ColumnarResultAlgorithm`):** length prefix + tag bitmap
+- **`Vec<Result<T, E>>` (columnar results):** length prefix + tag bitmap
   (`0 = Ok`, `1 = Err`, zero-padded high bits) + `Ok` column + `Err` column.
-- **`Vec<Vec<T>>` (`ColumnarVecAlgorithm`):** outer count + table of inner lengths +
+- **`Vec<Vec<T>>` (flattened columnar):** outer count + table of inner lengths +
   flattened columnar encoding of all inner elements.
-- **`Vec<Struct>` (non-fixed) and `Vec<(A, B, ...)>` (`ColumnarSequenceAlgorithm`):**
-  row count + one column per active field (in wire order for structs, tuple order for
-  tuples).
+- **`Vec<Struct>` (non-fixed) and `Vec<(A, B, ...)>` (columnar):** row count + one
+  column per active field (in wire order for structs, tuple order for tuples).
 
 ```rust
 use bin_serialize::{from_bytes, to_bytes};

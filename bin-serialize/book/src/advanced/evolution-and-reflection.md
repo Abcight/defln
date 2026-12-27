@@ -155,6 +155,10 @@ and `BinReflect` (matching the `BinFormat: BinSerialize + BinReflect` supertrait
 
 Use `#[bin_reflect(skip)]` on struct fields you want to hide from reflection. Skipped
 fields are omitted from `field_count()` and compact the indices of subsequent fields.
+`#[bin_reflect(skip)]` is independent of `#[bin_serialize(skip)]` (even under
+`#[derive(BinFormat)]`), so omit a field from both when it does not implement
+`BinSerialize`. Like the other derives, `#[bin_reflect(...)]` also supports
+`bound = "..."` and `crate = path` (see rustdoc for details).
 
 ```rust
 use bin_serialize::{

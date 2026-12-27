@@ -10,7 +10,7 @@ For every active field of a named struct, `#[derive(BinSerialize)]` generates a 
 of associated functions:
 
 - `T::deserialize_<field>(bytes: &[u8]) -> BinResult<FieldType>`
-- `T::deserialize_<field>_with(bytes: &[u8], options: DecodeOptions) -> BinResult<FieldType>`
+- `T::deserialize_<field>_with(bytes: &[u8], options: DecodeOptions) -> BinResult<FieldType>` (see [Untrusted Input & Resource Budgets](../advanced/untrusted-input.md) for `DecodeOptions`)
 
 Each accessor inherits the narrower of the struct's visibility and the field's
 visibility, so private fields never leak public accessors.
@@ -225,11 +225,15 @@ assert_eq!(Record::deserialize_type(&bytes), Ok(1));
 ## Partial Validation Caveat
 
 Partial reads (`deserialize_<field>`, `deserialize_column_<field>`,
-`deserialize_vec_element`, and `wire_len`) validate **only** the bytes and structural
-framing they actually read or skip through:
+`deserialize_vec_element`, and `wire_len` / `wire_len_with`, which measure the
+byte length of one value at the start of a slice by structurally skipping it)
+validate **only** the bytes and structural framing they actually read or skip
+through:
 
 - Trailing bytes after the partially deserialized field or column are ignored.
-- Unread fields, unread columns and similar are **not** validated.
+- Unread fields, unread columns, and skipped leaf payloads (such as UTF-8, `bool`,
+  `char`, `NonZero*`, or `Duration` invariants under `wire_len`) are **not**
+  validated.
 
 When full-message integrity is required on untrusted input, decode the entire message
 with `from_bytes` (or `from_bytes_with`) instead.

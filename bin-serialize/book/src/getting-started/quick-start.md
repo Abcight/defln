@@ -5,7 +5,9 @@
 ## Adding `bin-serialize`
 
 `bin-serialize` is not yet published to crates.io. Consume it via a local path or
-git dependency alongside `bin-serialize-derive`:
+git dependency (keep `bin-serialize-derive` alongside it for local path
+dependencies; `bin-serialize` re-exports the derive macros so you do not need to
+list `bin-serialize-derive` in your `Cargo.toml`):
 
 ```toml
 [dependencies]
@@ -20,8 +22,16 @@ Optional Cargo features:
 
 ## Your First Round-Trip
 
-Derive `BinSerialize` on your types, encode with `to_bytes` (or `serialize`), and
-decode with `from_bytes` or `from_bytes_prefix`:
+Derive `BinSerialize` on your types, encode with `to_bytes` (or `serialize`, which
+appends to an existing `Vec<u8>`, or `serialize_into`, which clears and reuses its
+capacity), and decode with `from_bytes` or `from_bytes_prefix` (both returning
+`BinResult<T> = Result<T, BinError>`).
+
+> **Note on turbofish (`from_bytes::<T>`):** Because `from_bytes<T>` returns
+> `BinResult<T::DeserTarget>` (for example `str` decodes to `String`, and `[T]`
+> decodes to `Vec<T::DeserTarget>`), Rust cannot infer `T` from the left-hand
+> binding type. Specify `T` explicitly with `from_bytes::<T>(&bytes)`. `from_bytes`
+> rejects unconsumed trailing bytes with `BinError::TrailingBytes`.
 
 ```rust
 use bin_serialize::{BinSerialize, from_bytes, from_bytes_prefix};

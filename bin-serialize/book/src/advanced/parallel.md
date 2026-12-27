@@ -23,8 +23,8 @@ Here is what changes when each feature is enabled:
     1. Parallel field decoding for `#[bin_serialize(par)]` structs (with at least 2
        active fields).
     2. Parallel row-chunk decoding for `Vec<T>` when `T` is a `#[bin_serialize(par)]`
-       struct or `String` (as well as columnar `Option`, `Result`, and `Vec`
-       wrappers containing `String`).
+       struct (with at least 2 active fields) or `String` (as well as columnar
+       `Option`, `Result`, and `Vec` wrappers containing `String`).
     3. Background range decoding APIs: `spawn_deserialize_range`,
        `spawn_deserialize_range_with`, and `BinDeserializePromise`.
   - Default `from_bytes` / `from_bytes_with` calls remain sequential even when
@@ -61,9 +61,10 @@ When decoding a single `#[bin_serialize(par)]` struct via `from_bytes_par`:
 
 ### How Parallel Columnar Decoding Works & Thresholds
 
-When decoding `Vec<Row>` (for a non-fixed `#[bin_serialize(par)]` struct) or
-`Vec<String>` via `from_bytes_par`, `bin-serialize` opens splittable column cursors
-and splits rows into chunks across Rayon workers **only when all thresholds are met**:
+When decoding `Vec<Row>` (for a non-fixed `#[bin_serialize(par)]` struct with at
+least 2 active fields) or `Vec<String>` via `from_bytes_par`, `bin-serialize` opens
+splittable column cursors and splits rows into chunks across Rayon workers **only
+when all thresholds are met**:
 
 - `parallel` feature is enabled,
 - `count >= 512` rows,
@@ -151,6 +152,9 @@ Key details:
   ready, or `Err(promise)` if still running), or block via `promise.wait()`.
 - `wait()` is Rayon-aware: if called from inside a Rayon worker thread, it cooperates
   with `rayon::yield_now()` so even a 1-worker thread pool will not deadlock.
+- Requires `T::DeserTarget: Send + 'static`. Dropping a `BinDeserializePromise`
+  does not cancel the spawned Rayon task; it runs to completion and discards its
+  result.
 - Invalid ranges fail cleanly without panicking: `start > end` produces
   `BinError::IndexOutOfBounds`, `end > bytes.len()` produces `BinError::UnexpectedEof`,
   and a disconnected/panicked worker produces `BinError::PromiseCanceled`.

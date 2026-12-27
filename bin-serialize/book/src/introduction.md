@@ -13,9 +13,8 @@ runtime reflection, schema versioning, and built-in resource limits for untruste
 - **Safe by default:** `#![forbid(unsafe_code)]` across both `bin-serialize` and
   `bin-serialize-derive`, infallible serialization, and configurable recursion, memory,
   and zero-width limits on decode.
-- **Opt-in parallelism:** When enabled, structs decode
-  fields and columnar batches in parallel with Rayon when the `parallel`
-  feature is enabled.
+- **Opt-in parallelism:** When the `parallel` feature is enabled, structs decode
+  fields and columnar batches in parallel with Rayon.
 
 ## How This Book Is Organized
 

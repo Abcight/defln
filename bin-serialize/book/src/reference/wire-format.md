@@ -182,7 +182,12 @@ Vec<String> (columnar):
 +--------------------------+--------------------------+
 ```
 
-`Box<T>`, `Arc<T>`, and `Rc<T>` serialize identically to `T` with zero framing bytes.
+Standalone `Box<T>`, `Arc<T>`, and `Rc<T>` values serialize identically to `T` with
+zero framing bytes. However, non-zero-width smart pointers classify as
+`WireWidth::Variable` (so derived structs place them after fixed fields), and
+`Vec<Box<T>>`, `Vec<Arc<T>>`, `Vec<Rc<T>>`, `Vec<Cow<'_, str>>`, and
+`Vec<Cow<'_, [T]>>` encode row-by-row (`[varint count][elem_0]...[elem_{n-1}]`)
+rather than using `T`'s columnar layout.
 
 ```rust
 use bin_serialize::{from_bytes, to_bytes};

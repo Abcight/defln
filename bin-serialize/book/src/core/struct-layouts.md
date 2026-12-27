@@ -6,8 +6,10 @@ on whether the struct uses the default layout or `#[bin_serialize(fixed)]`.
 
 ## Default Struct Partitioning
 
-By default, `#[derive(BinSerialize)]` partitions active (non-skipped) fields into two
-groups on the wire:
+Every `BinSerialize` type classifies its scalar wire size with
+`const WIRE_WIDTH: WireWidth` (`WireWidth::Zero`, `WireWidth::Fixed`, or
+`WireWidth::Variable`). By default, `#[derive(BinSerialize)]` partitions active
+(non-skipped) fields into two groups on the wire:
 
 1. All active **fixed-width** fields (`WIRE_WIDTH.is_fixed()`, including zero-width
    fields like `()` and `PhantomData<T>`), in declaration order.
@@ -93,7 +95,7 @@ layout:
 ```rust
 use bin_serialize::{BinSerialize, FixedWidth, WireWidth, from_bytes, to_bytes};
 
-#[derive(Debug, PartialEq, BinSerialize)]
+#[derive(Debug, Clone, PartialEq, BinSerialize)]
 #[bin_serialize(fixed)]
 struct Telemetry {
 	id: u32,          // offset 0..4
@@ -125,9 +127,9 @@ assert_eq!(decoded.cached, 0); // skipped field reset to Default::default()
 assert_eq!(Telemetry::deserialize_seq(&bytes), Ok(0x0708));
 
 // Vec<Telemetry> is row-major: [count=2][row 0 (7 B)][row 1 (7 B)].
-let batch = to_bytes(&vec![sample]);
-assert_eq!(batch.len(), 1 + 7);
-assert_eq!(from_bytes::<Vec<Telemetry>>(&batch).unwrap().len(), 1);
+let batch = to_bytes(&vec![sample.clone(), sample]);
+assert_eq!(batch.len(), 1 + 2 * 7);
+assert_eq!(from_bytes::<Vec<Telemetry>>(&batch).unwrap().len(), 2);
 ```
 
 ## Tuple & Unit Structs

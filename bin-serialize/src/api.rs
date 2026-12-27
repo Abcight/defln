@@ -399,11 +399,14 @@ where
 /// types or [`ScanningSequenceAlgorithm`](crate::ScanningSequenceAlgorithm) for
 /// variable-width types, or use `#[derive(BinSerialize)]`.
 pub trait BinarySequenceAlgorithm<T: BinSerialize>: SequenceColumnExt<T> {
+	/// Appends a length-prefixed sequence of `values` to `buffer`.
 	#[inline]
 	fn serialize(values: &[T], buffer: &mut Vec<u8>) {
 		serialize_sequence_default::<T, Self>(values, buffer);
 	}
 
+	/// Returns the exact serialized byte length of `values` including its length
+	/// prefix.
 	#[inline]
 	fn serialized_len(values: &[T]) -> usize {
 		serialized_len_prefix(values.len())
@@ -419,6 +422,7 @@ pub trait BinarySequenceAlgorithm<T: BinSerialize>: SequenceColumnExt<T> {
 		Self::skip_column(&mut reader, count)
 	}
 
+	/// Deserializes a length-prefixed sequence from `reader`.
 	#[inline]
 	fn deserialize(reader: &mut BinReader<'_>) -> BinResult<Vec<T::DeserTarget>> {
 		let mut reader = reader.enter_nested()?;
@@ -426,6 +430,8 @@ pub trait BinarySequenceAlgorithm<T: BinSerialize>: SequenceColumnExt<T> {
 		Self::deserialize_column(&mut reader, count)
 	}
 
+	/// Deserializes a length-prefixed sequence from `reader`, using parallel
+	/// decoding where supported.
 	#[inline]
 	fn deserialize_par(reader: &mut BinReader<'_>) -> BinResult<Vec<T::DeserTarget>> {
 		let mut reader = reader.enter_nested()?;
@@ -433,11 +439,15 @@ pub trait BinarySequenceAlgorithm<T: BinSerialize>: SequenceColumnExt<T> {
 		Self::deserialize_column_par(&mut reader, count)
 	}
 
+	/// Partially deserializes element `index` from a serialized sequence using
+	/// [`DecodeOptions::DEFAULT`].
 	#[inline]
 	fn deserialize_element(bytes: &[u8], index: usize) -> BinResult<T::DeserTarget> {
 		Self::deserialize_element_with(bytes, index, DecodeOptions::DEFAULT)
 	}
 
+	/// Partially deserializes element `index` from a serialized sequence using
+	/// the supplied [`DecodeOptions`].
 	#[inline]
 	fn deserialize_element_with(
 		bytes: &[u8],
@@ -518,9 +528,13 @@ pub(crate) fn deserialize_column_scanning<T: BinSerialize>(
 
 /// Selects how a fixed-length array `[T; N]` is encoded and decoded.
 pub trait BinaryArrayAlgorithm<T: BinSerialize, const N: usize> {
+	/// Compile-time wire width classification of `[T; N]`.
 	const WIRE_WIDTH: WireWidth;
 
+	/// Appends the serialized representation of `values` to `buffer` without a
+	/// length prefix.
 	fn serialize(values: &[T; N], buffer: &mut Vec<u8>);
+	/// Returns the exact serialized byte length of `values`.
 	fn serialized_len(values: &[T; N]) -> usize;
 
 	/// Advances `reader` past one serialized `[T; N]` while preserving reader
@@ -535,11 +549,16 @@ pub trait BinaryArrayAlgorithm<T: BinSerialize, const N: usize> {
 		}
 		Ok(())
 	}
+	/// Reads one `[T; N]` from `reader`, advancing its cursor.
 	fn deserialize(reader: &mut BinReader<'_>) -> BinResult<[T::DeserTarget; N]>;
+	/// Reads one `[T; N]` from `reader`, using parallel element decoding where
+	/// available. Defaults to [`Self::deserialize`].
 	fn deserialize_par(reader: &mut BinReader<'_>) -> BinResult<[T::DeserTarget; N]> {
 		Self::deserialize(reader)
 	}
 
+	/// Encodes `values` directly into an exact-sized `destination` slice
+	/// matching [`Self::WIRE_WIDTH`].
 	fn encode_region(values: &[T; N], destination: &mut [u8]) -> BinResult<()>
 	where
 		T: FixedWidth,
@@ -550,6 +569,8 @@ pub trait BinaryArrayAlgorithm<T: BinSerialize, const N: usize> {
 		encode_fixed_region(destination, expected, |buf| Self::serialize(values, buf))
 	}
 
+	/// Decodes one `[T; N]` from an exact-sized `bytes` slice using
+	/// [`DecodeOptions::DEFAULT`].
 	#[inline]
 	fn decode_region(bytes: &[u8]) -> BinResult<[T::DeserTarget; N]>
 	where
@@ -558,6 +579,8 @@ pub trait BinaryArrayAlgorithm<T: BinSerialize, const N: usize> {
 		Self::decode_region_with(bytes, DecodeOptions::DEFAULT)
 	}
 
+	/// Decodes one `[T; N]` from an exact-sized `bytes` slice using the
+	/// supplied [`DecodeOptions`].
 	#[inline]
 	fn decode_region_with(
 		bytes: &[u8],
@@ -645,7 +668,7 @@ impl<T> BinFormat for T where T: BinSerialize + BinReflect {}
 /// assert_eq!(History::V1(7).latest(), 7u32);
 /// ```
 ///
-/// ```compile_fail
+/// ```compile_fail,E0308
 /// use bin_serialize::BinVersioned;
 /// #[derive(BinVersioned)]
 /// #[bin_versioned(latest = u8)]
@@ -797,6 +820,9 @@ where
 
 /// Handle to a background deserialization task started by
 /// [`spawn_deserialize_range`].
+///
+/// Dropping a `BinDeserializePromise` does not cancel the spawned Rayon task;
+/// it continues running to completion and discards its result.
 #[cfg(feature = "parallel")]
 pub struct BinDeserializePromise<T> {
 	receiver: mpsc::Receiver<BinResult<T>>,
