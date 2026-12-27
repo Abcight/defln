@@ -54,7 +54,7 @@ assert_eq!(
 	[b'A', b'B', 0x04, 0x03, 0x02, 0x01, 0x06, 0x05, 0x02, b'o', b'k']
 );
 
-// Fixed-width fields can be projected from just the 8-byte fixed prefix.
+// Fixed-width fields can be partially deserialized from just the 8-byte fixed prefix.
 assert_eq!(Header::deserialize_value(&bytes[..8]), Ok(0x0102_0304));
 assert_eq!(Header::deserialize_flags(&bytes[..8]), Ok(0x0506));
 assert_eq!(Header::deserialize_name(&bytes), Ok(String::from("ok")));

@@ -201,28 +201,7 @@ pub trait FixedWidth: BinSerialize {
 	) -> BinResult<Self::DeserTarget> {
 		check_region_len(bytes.len(), const { fixed_width::<Self>() })?;
 		let reader = BinReader::with_options(bytes, options);
-		Self::decode_region_in(bytes, &reader, reader.remaining_depth(), false)
-	}
-
-	// TODO(release): public API leak — resolve this `#[doc(hidden)]` trait method
-	// before release. Sequence decoding currently relies on it to avoid LLVM SROA
-	// splitting `align == 1` types (e.g. bit-packed `[bool; N]` structs) across
-	// `Result<T, BinError>` when going through `BinReader::decode_region`.
-	/// Decode an already delimited slot with the enclosing reader's limits.
-	/// Derived fixed structs forward this context to each field by offset.
-	#[doc(hidden)]
-	#[inline(always)]
-	fn decode_region_in(
-		bytes: &[u8],
-		budget: &BinReader<'_>,
-		remaining_depth: u32,
-		par: bool,
-	) -> BinResult<Self::DeserTarget> {
-		if par {
-			budget.decode_region(bytes, remaining_depth, Self::deserialize_par)
-		} else {
-			budget.decode_region(bytes, remaining_depth, Self::deserialize)
-		}
+		reader.decode_region(bytes, reader.remaining_depth(), Self::deserialize)
 	}
 }
 
@@ -412,7 +391,7 @@ where
 /// Selects how a `Vec<T>` or `[T]` is encoded and decoded.
 ///
 /// Explicit callers must use the same algorithm for writing, reading,
-/// skipping and projection. Ordinary vector operations select
+/// skipping, and partial deserialization. Ordinary vector operations select
 /// [`BinSerialize::SequenceAlgorithm`] automatically.
 ///
 /// This trait is sealed. Manual [`BinSerialize`] implementations should pick
@@ -471,7 +450,7 @@ pub trait BinarySequenceAlgorithm<T: BinSerialize>: SequenceColumnExt<T> {
 		if index >= count {
 			return Err(BinError::IndexOutOfBounds { index, len: count });
 		}
-		Self::project_element(&mut reader, count, index)
+		Self::deserialize_element_at(&mut reader, count, index)
 	}
 }
 
@@ -571,26 +550,6 @@ pub trait BinaryArrayAlgorithm<T: BinSerialize, const N: usize> {
 		encode_fixed_region(destination, expected, |buf| Self::serialize(values, buf))
 	}
 
-	// TODO(release): public API leak — resolve alongside `FixedWidth::decode_region_in`
-	// before release.
-	#[doc(hidden)]
-	#[inline]
-	fn decode_region_in(
-		bytes: &[u8],
-		budget: &BinReader<'_>,
-		remaining_depth: u32,
-		par: bool,
-	) -> BinResult<[T::DeserTarget; N]>
-	where
-		T: FixedWidth,
-	{
-		if par {
-			budget.decode_region(bytes, remaining_depth, Self::deserialize_par)
-		} else {
-			budget.decode_region(bytes, remaining_depth, Self::deserialize)
-		}
-	}
-
 	#[inline]
 	fn decode_region(bytes: &[u8]) -> BinResult<[T::DeserTarget; N]>
 	where
@@ -612,7 +571,7 @@ pub trait BinaryArrayAlgorithm<T: BinSerialize, const N: usize> {
 			.ok_or(BinError::LengthOverflow(N as u64))?;
 		check_region_len(bytes.len(), expected)?;
 		let reader = BinReader::with_options(bytes, options);
-		Self::decode_region_in(bytes, &reader, reader.remaining_depth(), false)
+		reader.decode_region(bytes, reader.remaining_depth(), Self::deserialize)
 	}
 }
 
@@ -802,7 +761,7 @@ fn decode_complete<T>(
 	Ok(value)
 }
 
-/// Projects element `index` from a serialized `Vec<T>` with
+/// Partially deserializes element `index` from a serialized `Vec<T>` with
 /// [`DecodeOptions::DEFAULT`].
 ///
 /// This is a partial read. For elements stored back-to-back by
@@ -820,8 +779,8 @@ where
 	deserialize_vec_element_with::<T>(bytes, index, DecodeOptions::DEFAULT)
 }
 
-/// Projects element `index` from a serialized `Vec<T>` with the supplied
-/// [`DecodeOptions`].
+/// Partially deserializes element `index` from a serialized `Vec<T>` with the
+/// supplied [`DecodeOptions`].
 #[inline]
 pub fn deserialize_vec_element_with<T>(
 	bytes: &[u8],

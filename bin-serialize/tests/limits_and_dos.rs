@@ -300,7 +300,7 @@ fn memory_budget_enforcement_and_preservation_on_error() {
 	reader.charge_memory(5).unwrap();
 	assert_eq!(reader.charge_memory(1), Err(BinError::MemoryLimitExceeded));
 
-	// Fixed regions, nested fixed cursors, projections, accessors, and reflection
+	// Fixed regions, nested fixed cursors, partial deserialization, accessors, and reflection
 	// honor options.
 	#[derive(Debug, Clone, PartialEq, BinSerialize)]
 	#[bin_serialize(fixed)]
@@ -574,7 +574,7 @@ fn recursion_depth_limits_structural_skips_and_restoration() {
 #[test]
 fn zero_width_limits_undeclared_zero_width_and_non_capping() {
 	// Default MAX_ZERO_WIDTH_ELEMENTS boundary across decode, wire_len, prefix, and
-	// projection.
+	// partial deserialization.
 	let over_bytes = vec![(); MAX_ZERO_WIDTH_ELEMENTS + 1].to_bytes();
 	let exact_bytes = vec![(); MAX_ZERO_WIDTH_ELEMENTS].to_bytes();
 	assert_eq!(
@@ -631,7 +631,7 @@ fn zero_width_limits_undeclared_zero_width_and_non_capping() {
 		Vec::<[(); 8]>::from_bytes_par_with(&[2], lim10),
 		Err(BinError::ZeroWidthLimitExceeded)
 	);
-	// Nested Vec<Vec<()>> enforces total across rows even when projecting row 0.
+	// Nested Vec<Vec<()>> enforces total across rows even when partially deserializing row 0.
 	let nested_zw = vec![vec![(); 5], vec![(); 5]].to_bytes();
 	assert_eq!(
 		Vec::<Vec<()>>::from_bytes_with(&nested_zw, lim10)
@@ -747,7 +747,7 @@ fn zero_width_limits_undeclared_zero_width_and_non_capping() {
 		Ok(one_byte_vars)
 	);
 
-	// Undeclared zero-byte variable-width types are rejected on decode/projection.
+	// Undeclared zero-byte variable-width types are rejected on decode/partial deserialization.
 	assert!(from_bytes::<Vec<ManualZeroByteVar>>(&[1]).is_err());
 	assert!(from_bytes::<Vec<(ManualZeroByteVar, u8)>>(&[1, 7]).is_err());
 	assert!(from_bytes::<Vec<std::ops::Range<ManualZeroByteVar>>>(&[1]).is_err());

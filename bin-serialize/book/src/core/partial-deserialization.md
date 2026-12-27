@@ -88,8 +88,8 @@ field is stored contiguously across all rows. For these structs,
 - `T::deserialize_column_<field>(bytes: &[u8]) -> BinResult<Vec<FieldType>>`
 - `T::deserialize_column_<field>_with(bytes: &[u8], options: DecodeOptions) -> BinResult<Vec<FieldType>>`
 
-Column accessors let you project one column across an entire serialized `Vec<T>`
-without allocating or decoding any of the other columns:
+Column accessors let you partially deserialize one column across an entire serialized
+`Vec<T>` without allocating or decoding any of the other columns:
 
 ```rust
 use bin_serialize::{BinSerialize, to_bytes};
@@ -228,7 +228,7 @@ Partial reads (`deserialize_<field>`, `deserialize_column_<field>`,
 `deserialize_vec_element`, and `wire_len`) validate **only** the bytes and structural
 framing they actually read or skip through:
 
-- Trailing bytes after the projected field or column are ignored.
+- Trailing bytes after the partially deserialized field or column are ignored.
 - Unread fields, unread columns and similar are **not** validated.
 
 When full-message integrity is required on untrusted input, decode the entire message

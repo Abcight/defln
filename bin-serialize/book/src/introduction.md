@@ -2,8 +2,8 @@
 
 `bin-serialize` is a compact, schema-driven binary serialization library for Rust.
 
-It features direct field and column projection, opt-in parallel decoding, runtime
-reflection, schema versioning, and built-in resource limits for untrusted input.
+It features partial deserialization of fields and columns, opt-in parallel decoding,
+runtime reflection, schema versioning, and built-in resource limits for untrusted input.
 
 ## Design Goals
 
@@ -20,7 +20,7 @@ reflection, schema versioning, and built-in resource limits for untrusted input.
 ## How This Book Is Organized
 
 - **Getting Started** covers adding the crate and your first round-trip.
-- **Core Concepts** explains struct layouts, direct projections, and how standard
+- **Core Concepts** explains struct layouts, partial deserialization, and how standard
   types, enums, and collections are laid out.
 - **Advanced Features** covers untrusted input budgets, schema evolution,
   reflection, parallel/async decoding, and manual implementations.

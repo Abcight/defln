@@ -1,7 +1,7 @@
 # bin-serialize
 
-Compact binary serialization for Rust with direct field and column projection,
-opt-in parallel decoding, and built-in limits for untrusted input.
+Compact binary serialization for Rust with partial deserialization of fields
+and columns, opt-in parallel decoding, and built-in limits for untrusted input.
 
 > [!NOTE]
 > This crate is not yet published to crates.io. For now, consume it via a local
@@ -14,12 +14,13 @@ opt-in parallel decoding, and built-in limits for untrusted input.
   and columnar storage for sequences of structs, enums, strings, and nested
   containers. `HashMap`/`HashSet` serialize in iteration order; use
   `BTreeMap`/`BTreeSet` when byte-for-byte reproducibility matters.
-- **Direct field & column projection** — `#[derive(BinSerialize)]` generates
+- **Partial deserialization** — `#[derive(BinSerialize)]` generates
   `deserialize_<field>` and `deserialize_column_<field>` accessors so you can
   read one field or column without decoding the rest of a message.
   `#[bin_serialize(fixed)]` structs keep fields in declaration order with
-  row-major sequences and scalar-only accessors. Projections validate only what
-  they read; use `from_bytes` when you need full-message validation.
+  row-major sequences and scalar-only accessors. Partial deserialization
+  validates only what it reads; use `from_bytes` when you need full-message
+  validation.
 - **Opt-in parallel decoding** — annotate structs with `#[bin_serialize(par)]`
   to decode fields and large columnar batches in parallel with Rayon, or decode
   byte ranges asynchronously with `spawn_deserialize_range`.

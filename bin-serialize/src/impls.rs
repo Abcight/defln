@@ -16,12 +16,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::__private::{
-	ColumnCursor, ColumnarSequence, ParColumnCursor, SequenceColumnExt,
-	begin_columnar_fallback, check_region_len,
+	ColumnCursor, ColumnarSequence, FixedRegionDecode, ParColumnCursor,
+	SequenceColumnExt, begin_columnar_fallback, check_region_len,
 };
 use crate::algorithms::{
 	ByteSequenceAlgorithm, ColumnarOptionAlgorithm, ColumnarResultAlgorithm,
-	ColumnarSequenceAlgorithm, ColumnarVecAlgorithm, FixedSequenceAlgorithm,
+	ColumnarSequenceAlgorithm, ColumnarVecAlgorithm, FixedRegionSequenceAlgorithm,
 	PackedBoolArrayAlgorithm, PackedBoolSequenceAlgorithm, ScanningSequenceAlgorithm,
 	StandardArrayAlgorithm, StringCollectionAlgorithm, validate_utf8,
 };
@@ -45,7 +45,7 @@ macro_rules! impl_zero_width {
 			impl<$($gen)*> BinSerialize for $ty {
 				type DeserTarget = Self;
 				type ArrayAlgorithm<const N: usize> = StandardArrayAlgorithm;
-				type SequenceAlgorithm = FixedSequenceAlgorithm;
+				type SequenceAlgorithm = FixedRegionSequenceAlgorithm;
 				const WIRE_WIDTH: WireWidth = WireWidth::Zero;
 
 				#[inline]
@@ -64,19 +64,21 @@ macro_rules! impl_zero_width {
 				}
 
 				#[inline]
-				fn decode_region_in(
+				fn decode_region(bytes: &[u8]) -> BinResult<Self> {
+					check_region_len(bytes.len(), 0)?;
+					Ok($val)
+				}
+			}
+
+			impl<$($gen)*> FixedRegionDecode for $ty {
+				#[inline]
+				fn decode_region_fast(
 					bytes: &[u8],
 					_budget: &BinReader<'_>,
 					_remaining_depth: u32,
 					_par: bool,
 				) -> BinResult<Self> {
 					Self::decode_region(bytes)
-				}
-
-				#[inline]
-				fn decode_region(bytes: &[u8]) -> BinResult<Self> {
-					check_region_len(bytes.len(), 0)?;
-					Ok($val)
 				}
 			}
 		)*
@@ -118,17 +120,6 @@ macro_rules! impl_fixed_number {
 					Ok(())
 				}
 
-				// Numeric slots neither allocate nor consume a nesting level.
-				#[inline(always)]
-				fn decode_region_in(
-					bytes: &[u8],
-					_budget: &BinReader<'_>,
-					_remaining_depth: u32,
-					_par: bool,
-				) -> BinResult<Self> {
-					Self::decode_region(bytes)
-				}
-
 				#[inline(always)]
 				fn decode_region(bytes: &[u8]) -> BinResult<Self> {
 					let array: [u8; size_of::<$ty>()] = bytes.try_into().map_err(|_| {
@@ -140,24 +131,54 @@ macro_rules! impl_fixed_number {
 					Ok(Self::from_le_bytes(array))
 				}
 			}
+
+			impl FixedRegionDecode for $ty {
+				// Numeric slots neither allocate nor consume a nesting level.
+				#[inline(always)]
+				fn decode_region_fast(
+					bytes: &[u8],
+					_budget: &BinReader<'_>,
+					_remaining_depth: u32,
+					_par: bool,
+				) -> BinResult<Self> {
+					Self::decode_region(bytes)
+				}
+			}
 		)*
 	};
 }
 
 impl_fixed_number!(
 	u8 => ByteSequenceAlgorithm,
-	u16 => FixedSequenceAlgorithm,
-	u32 => FixedSequenceAlgorithm,
-	u64 => FixedSequenceAlgorithm,
-	u128 => FixedSequenceAlgorithm,
-	i8 => FixedSequenceAlgorithm,
-	i16 => FixedSequenceAlgorithm,
-	i32 => FixedSequenceAlgorithm,
-	i64 => FixedSequenceAlgorithm,
-	i128 => FixedSequenceAlgorithm,
-	f32 => FixedSequenceAlgorithm,
-	f64 => FixedSequenceAlgorithm,
+	u16 => FixedRegionSequenceAlgorithm,
+	u32 => FixedRegionSequenceAlgorithm,
+	u64 => FixedRegionSequenceAlgorithm,
+	u128 => FixedRegionSequenceAlgorithm,
+	i8 => FixedRegionSequenceAlgorithm,
+	i16 => FixedRegionSequenceAlgorithm,
+	i32 => FixedRegionSequenceAlgorithm,
+	i64 => FixedRegionSequenceAlgorithm,
+	i128 => FixedRegionSequenceAlgorithm,
+	f32 => FixedRegionSequenceAlgorithm,
+	f64 => FixedRegionSequenceAlgorithm,
 );
+
+macro_rules! impl_fixed_via_array_fast {
+	(StandardArrayAlgorithm) => {};
+	(PackedBoolArrayAlgorithm) => {
+		#[inline(always)]
+		fn decode_array_region_fast<const N: usize>(
+			bytes: &[u8],
+			_budget: &BinReader<'_>,
+			_remaining_depth: u32,
+			_par: bool,
+		) -> BinResult<[Self::DeserTarget; N]> {
+			<PackedBoolArrayAlgorithm as BinaryArrayAlgorithm<Self, N>>::decode_region(
+				bytes,
+			)
+		}
+	};
+}
 
 /// Implements `BinSerialize` and `FixedWidth` for a type converted to/from an
 /// underlying fixed-width wire type `$wire`.
@@ -199,7 +220,15 @@ macro_rules! impl_fixed_via {
 				}
 
 				#[inline]
-				fn decode_region_in(
+				fn decode_region(bytes: &[u8]) -> BinResult<Self> {
+					let $v = <$wire as FixedWidth>::decode_region(bytes)?;
+					$from_wire
+				}
+			}
+
+			impl FixedRegionDecode for $ty {
+				#[inline]
+				fn decode_region_fast(
 					bytes: &[u8],
 					_budget: &BinReader<'_>,
 					_remaining_depth: u32,
@@ -208,21 +237,17 @@ macro_rules! impl_fixed_via {
 					Self::decode_region(bytes)
 				}
 
-				#[inline]
-				fn decode_region(bytes: &[u8]) -> BinResult<Self> {
-					let $v = <$wire as FixedWidth>::decode_region(bytes)?;
-					$from_wire
-				}
+				impl_fixed_via_array_fast!($arr);
 			}
 		)*
 	};
 }
 
 impl_fixed_via!(
-	usize => (u64, StandardArrayAlgorithm, FixedSequenceAlgorithm,
+	usize => (u64, StandardArrayAlgorithm, FixedRegionSequenceAlgorithm,
 		|value| *value as u64,
 		|wire| usize::try_from(wire).map_err(|_| BinError::LengthOverflow(wire))),
-	isize => (i64, StandardArrayAlgorithm, FixedSequenceAlgorithm,
+	isize => (i64, StandardArrayAlgorithm, FixedRegionSequenceAlgorithm,
 		|value| *value as i64,
 		|wire| isize::try_from(wire).map_err(|_| BinError::InvalidValue {
 			type_name: std::any::type_name::<Self>(),
@@ -235,7 +260,7 @@ impl_fixed_via!(
 			1 => Ok(true),
 			other => Err(BinError::InvalidBool(other)),
 		}),
-	char => (u32, StandardArrayAlgorithm, FixedSequenceAlgorithm,
+	char => (u32, StandardArrayAlgorithm, FixedRegionSequenceAlgorithm,
 		|value| *value as u32,
 		|wire| char::from_u32(wire).ok_or(BinError::InvalidChar(wire))),
 );
@@ -243,7 +268,7 @@ impl_fixed_via!(
 macro_rules! impl_nonzero {
 	($($nz:ident => $inner:ty),* $(,)?) => {
 		impl_fixed_via!($(
-			$nz => ($inner, StandardArrayAlgorithm, FixedSequenceAlgorithm,
+			$nz => ($inner, StandardArrayAlgorithm, FixedRegionSequenceAlgorithm,
 				|value| value.get(),
 				|wire| $nz::new(wire).ok_or(BinError::InvalidValue {
 					type_name: std::any::type_name::<Self>(),
@@ -472,21 +497,6 @@ impl<T: FixedWidth, const N: usize> FixedWidth for [T; N] {
 	}
 
 	#[inline]
-	fn decode_region_in(
-		bytes: &[u8],
-		budget: &BinReader<'_>,
-		remaining_depth: u32,
-		par: bool,
-	) -> BinResult<Self::DeserTarget> {
-		<T::ArrayAlgorithm<N> as BinaryArrayAlgorithm<T, N>>::decode_region_in(
-			bytes,
-			budget,
-			remaining_depth,
-			par,
-		)
-	}
-
-	#[inline]
 	fn decode_region(bytes: &[u8]) -> BinResult<Self::DeserTarget> {
 		<T::ArrayAlgorithm<N> as BinaryArrayAlgorithm<T, N>>::decode_region(bytes)
 	}
@@ -499,6 +509,18 @@ impl<T: FixedWidth, const N: usize> FixedWidth for [T; N] {
 		<T::ArrayAlgorithm<N> as BinaryArrayAlgorithm<T, N>>::decode_region_with(
 			bytes, options,
 		)
+	}
+}
+
+impl<T: FixedRegionDecode, const N: usize> FixedRegionDecode for [T; N] {
+	#[inline(always)]
+	fn decode_region_fast(
+		bytes: &[u8],
+		budget: &BinReader<'_>,
+		remaining_depth: u32,
+		par: bool,
+	) -> BinResult<Self::DeserTarget> {
+		T::decode_array_region_fast::<N>(bytes, budget, remaining_depth, par)
 	}
 }
 
@@ -1142,15 +1164,17 @@ macro_rules! impl_double_bound_range {
 					($start).encode_region(&mut destination[..half])?;
 					($end).encode_region(&mut destination[half..])
 				}
+			}
 
+			impl<T: FixedRegionDecode> FixedRegionDecode for $ty<T> {
 				#[inline]
-				fn decode_region_in(
+				fn decode_region_fast(
 					bytes: &[u8],
 					budget: &BinReader<'_>,
 					remaining_depth: u32,
 					par: bool,
 				) -> BinResult<Self::DeserTarget> {
-					let ($a, $b) = <(T, T) as FixedWidth>::decode_region_in(
+					let ($a, $b) = <(T, T) as FixedRegionDecode>::decode_region_fast(
 						bytes,
 						budget,
 						remaining_depth,
@@ -1218,16 +1242,18 @@ macro_rules! impl_single_bound_range {
 				fn encode_region(&self, destination: &mut [u8]) -> BinResult<()> {
 					self.$field.encode_region(destination)
 				}
+			}
 
+			impl<T: FixedRegionDecode> FixedRegionDecode for $ty<T> {
 				#[inline]
-				fn decode_region_in(
+				fn decode_region_fast(
 					bytes: &[u8],
 					budget: &BinReader<'_>,
 					remaining_depth: u32,
 					par: bool,
 				) -> BinResult<Self::DeserTarget> {
 					Ok($ty {
-						$field: T::decode_region_in(
+						$field: T::decode_region_fast(
 							bytes,
 							budget,
 							remaining_depth,
@@ -1247,7 +1273,7 @@ impl_single_bound_range!(
 );
 
 impl_fixed_via!(
-	Duration => ((u64, u32), StandardArrayAlgorithm, FixedSequenceAlgorithm,
+	Duration => ((u64, u32), StandardArrayAlgorithm, FixedRegionSequenceAlgorithm,
 		|duration| (duration.as_secs(), duration.subsec_nanos()),
 		|wire| {
 			let (secs, nanos) = wire;
@@ -1259,17 +1285,17 @@ impl_fixed_via!(
 			}
 			Ok(Duration::new(secs, nanos))
 		}),
-	Ipv4Addr => ([u8; 4], StandardArrayAlgorithm, FixedSequenceAlgorithm,
+	Ipv4Addr => ([u8; 4], StandardArrayAlgorithm, FixedRegionSequenceAlgorithm,
 		|addr| addr.octets(), |octets| Ok(Ipv4Addr::from(octets))),
-	Ipv6Addr => ([u8; 16], StandardArrayAlgorithm, FixedSequenceAlgorithm,
+	Ipv6Addr => ([u8; 16], StandardArrayAlgorithm, FixedRegionSequenceAlgorithm,
 		|addr| addr.octets(), |octets| Ok(Ipv6Addr::from(octets))),
-	SocketAddrV4 => ((Ipv4Addr, u16), StandardArrayAlgorithm, FixedSequenceAlgorithm,
+	SocketAddrV4 => ((Ipv4Addr, u16), StandardArrayAlgorithm, FixedRegionSequenceAlgorithm,
 		|addr| (*addr.ip(), addr.port()),
 		|wire| Ok(SocketAddrV4::new(wire.0, wire.1))),
 	SocketAddrV6 => (
 		(Ipv6Addr, u16, u32, u32),
 		StandardArrayAlgorithm,
-		FixedSequenceAlgorithm,
+		FixedRegionSequenceAlgorithm,
 		|addr| (*addr.ip(), addr.port(), addr.flowinfo(), addr.scope_id()),
 		|wire| Ok(SocketAddrV6::new(wire.0, wire.1, wire.2, wire.3))
 	),
@@ -1409,10 +1435,12 @@ macro_rules! impl_tuple {
 				)+
 				Ok(())
 			}
+		}
 
+		impl<$($name: FixedRegionDecode),+> FixedRegionDecode for ($($name,)+) {
 			#[inline]
 			#[allow(unused_assignments)]
-			fn decode_region_in(
+			fn decode_region_fast(
 				bytes: &[u8],
 				budget: &BinReader<'_>,
 				remaining_depth: u32,
@@ -1422,7 +1450,7 @@ macro_rules! impl_tuple {
 				let mut offset = 0usize;
 				Ok(($({
 					let end = offset + const { fixed_width::<$name>() };
-					let val = $name::decode_region_in(
+					let val = $name::decode_region_fast(
 						&bytes[offset..end],
 						budget,
 						remaining_depth,

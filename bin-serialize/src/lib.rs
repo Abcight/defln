@@ -62,7 +62,7 @@
 //! - **Columnar sequences**: `Vec<String>`, `Vec<Option<T>>`, `Vec<Result<T, E>>`,
 //!   `Vec<Vec<T>>`, and derived non-fixed struct/enum/tuple sequences store
 //!   fields in contiguous columns for cache-friendly encoding/decoding and
-//!   direct `deserialize_column_<field>` projection. Bit-packed bitmaps
+//!   direct `deserialize_column_<field>` partial deserialization. Bit-packed bitmaps
 //!   (`[bool; N]`, `Vec<bool>`, `Vec<Option<T>>`, `Vec<Result<T, E>>`) write
 //!   zeroes in any unused trailing high bits of the final byte and reject
 //!   non-zero padding bits on decode.

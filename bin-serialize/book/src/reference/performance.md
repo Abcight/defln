@@ -60,7 +60,7 @@ Pass any of the following workload names as the first CLI argument:
 | Workload | What it exercises |
 | --- | --- |
 | `encode` *(default)* / `decode` | `Vec<FixedMessage>` (256 fixed structs) |
-| `partial` | `FixedMessage::deserialize_value` single-field projection |
+| `partial` | `FixedMessage::deserialize_value` single-field partial deserialization |
 | `bool-encode` / `bool-decode` | `Vec<BoolFlags>` (`[bool; 16]` bit-packing, 4,096 rows) |
 | `small-encode` / `small-decode` | `Vec<SmallCounters>` (4,096 fixed structs) |
 | `sparse-encode` / `sparse-decode` | `Vec<SparseRecord>` (columnar structs with sparse `Option`s) |
@@ -145,7 +145,7 @@ for i in 0..4u32 {
 
 | Choice | Best suited for | Watch out for |
 | --- | --- | --- |
-| **Default struct (partitioned + columnar)** | Mixed fixed + variable fields; `Vec<T>` analytics and `deserialize_column_<field>` projection; sparse `Option<T>`, `bool`, and `String` columns. | `Vec<T>` scatters/gathers fields across columns; for tiny 1–2 element vectors of all-fixed structs, row-major is slightly simpler. |
+| **Default struct (partitioned + columnar)** | Mixed fixed + variable fields; `Vec<T>` analytics and `deserialize_column_<field>` partial deserialization; sparse `Option<T>`, `bool`, and `String` columns. | `Vec<T>` scatters/gathers fields across columns; for tiny 1–2 element vectors of all-fixed structs, row-major is slightly simpler. |
 | **`#[bin_serialize(fixed)]`** | All-fixed-width structs needing declaration-order wire stability, row-major `Vec<T>` locality, `FixedWidth` composability, zero-alloc `encode_region`/`decode_region`, and constant-offset scalar accessors. | No `deserialize_column_<field>` accessors; every active field must be `FixedWidth`. |
 | **`#[bin_serialize(par)]` + `parallel`** | Single large messages with 2+ independent heavy fields whose boundaries `skip` cheaply (`Vec<Fixed>`, `Vec<String>`), or columnar `Vec<Row>` batches with `>= 512` rows and `>= 128 KiB` wire size. | Pre-scanning heavy `HashMap` fields happens sequentially before workers spawn; parallel column decode can temporarily charge more memory budget than sequential decode; avoid on tiny structs stored in non-columnar containers. |
 | **`spawn_deserialize_range` + `parallel`** | Decoding many independent framed byte ranges from one shared `Arc<[u8]>` concurrently without oversubscribing Rayon. | Requires caller-supplied byte offsets (`Range<usize>`). |

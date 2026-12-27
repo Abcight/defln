@@ -620,7 +620,7 @@ mod borrowed_decode {
 }
 
 // ---------------------------------------------------------------------------
-// 1g. Column projection (pro-columnar) vs single-row random access
+// 1g. Column partial deserialization (pro-columnar) vs single-row random access
 //     (anti-columnar) on `Vec<WideStruct>` (1,024 rows x 20 fields)
 // ---------------------------------------------------------------------------
 
@@ -628,10 +628,10 @@ mod borrowed_decode {
 mod column_scan_vs_row_index {
 	use super::*;
 
-	/// Columnar projection: `WideStruct::deserialize_column_f0` reads only the
+	/// Columnar partial deserialization: `WideStruct::deserialize_column_f0` reads only the
 	/// contiguous `f0` column (8 KiB) without decoding the other 19 fields.
 	#[divan::bench]
-	fn sum_f0_bin_serialize_column_projection(bencher: Bencher) {
+	fn sum_f0_bin_serialize_column_partial_deser(bencher: Bencher) {
 		let bytes = to_bytes(&wide_structs(1_024));
 		bencher.bench_local(|| {
 			WideStruct::deserialize_column_f0(black_box(&bytes))

@@ -12,7 +12,8 @@ use crate::reader::BinReader;
 pub use crate::algorithms::{
 	ByteSequenceAlgorithm, ColumnarOptionAlgorithm, ColumnarResultAlgorithm,
 	ColumnarSequenceAlgorithm, ColumnarVecAlgorithm, EnumTagIter,
-	PackedBoolArrayAlgorithm, PackedBoolSequenceAlgorithm, StringCollectionAlgorithm,
+	FixedRegionSequenceAlgorithm, PackedBoolArrayAlgorithm,
+	PackedBoolSequenceAlgorithm, StringCollectionAlgorithm,
 	UnitEnumSequenceAlgorithm, read_enum_tags_and_tally,
 };
 pub use crate::api::read_seq_count;
@@ -66,6 +67,98 @@ pub fn decode_region<T>(
 	decode: impl FnOnce(&mut BinReader<'_>) -> BinResult<T>,
 ) -> BinResult<T> {
 	reader.decode_region(region, remaining_depth, decode)
+}
+
+/// Internal fast-path fixed-region decoder for built-in fixed types and derived
+/// `#[bin_serialize(fixed)]` structs. Keeps `FixedWidth` and
+/// `BinaryArrayAlgorithm` free of `#[doc(hidden)]` methods while avoiding LLVM
+/// SROA splitting `align == 1` types (such as `[bool; N]`) across
+/// `Result<T, BinError>` when going through `BinReader::decode_region`.
+pub trait FixedRegionDecode: crate::api::FixedWidth {
+	fn decode_region_fast(
+		bytes: &[u8],
+		budget: &BinReader<'_>,
+		remaining_depth: u32,
+		par: bool,
+	) -> BinResult<Self::DeserTarget>;
+
+	#[inline]
+	fn decode_array_region_fast<const N: usize>(
+		bytes: &[u8],
+		budget: &BinReader<'_>,
+		remaining_depth: u32,
+		par: bool,
+	) -> BinResult<[Self::DeserTarget; N]>
+	where
+		Self: Sized,
+	{
+		crate::algorithms::decode_standard_array_region_fast::<Self, N>(
+			bytes,
+			budget,
+			remaining_depth,
+			par,
+		)
+	}
+}
+
+/// Zero-sized autoref dispatch tag letting derived `#[bin_serialize(fixed)]`
+/// structs use [`FixedRegionDecode`] for fields that implement it and fall back
+/// to `BinReader::decode_region` for downstream manual `FixedWidth` types
+/// or generic parameters.
+pub struct RegionDecoder<T: ?Sized>(std::marker::PhantomData<fn() -> T>);
+
+impl<T: ?Sized> RegionDecoder<T> {
+	pub const NEW: Self = Self(std::marker::PhantomData);
+}
+
+pub trait FastRegionDispatch<T: crate::api::FixedWidth> {
+	fn decode_in(
+		&self,
+		bytes: &[u8],
+		budget: &BinReader<'_>,
+		remaining_depth: u32,
+		par: bool,
+	) -> BinResult<T::DeserTarget>;
+}
+
+impl<T: FixedRegionDecode> FastRegionDispatch<T> for &RegionDecoder<T> {
+	#[inline(always)]
+	fn decode_in(
+		&self,
+		bytes: &[u8],
+		budget: &BinReader<'_>,
+		remaining_depth: u32,
+		par: bool,
+	) -> BinResult<T::DeserTarget> {
+		T::decode_region_fast(bytes, budget, remaining_depth, par)
+	}
+}
+
+pub trait FallbackRegionDispatch<T: crate::api::FixedWidth> {
+	fn decode_in(
+		&self,
+		bytes: &[u8],
+		budget: &BinReader<'_>,
+		remaining_depth: u32,
+		par: bool,
+	) -> BinResult<T::DeserTarget>;
+}
+
+impl<T: crate::api::FixedWidth> FallbackRegionDispatch<T> for RegionDecoder<T> {
+	#[inline(always)]
+	fn decode_in(
+		&self,
+		bytes: &[u8],
+		budget: &BinReader<'_>,
+		remaining_depth: u32,
+		par: bool,
+	) -> BinResult<T::DeserTarget> {
+		if par {
+			budget.decode_region(bytes, remaining_depth, T::deserialize_par)
+		} else {
+			budget.decode_region(bytes, remaining_depth, T::deserialize)
+		}
+	}
 }
 
 #[inline(always)]
@@ -336,10 +429,11 @@ pub trait SequenceColumnExt<T: BinSerialize>: sealed::Sealed {
 			.take_items(count, reader)
 	}
 
-	/// Terminal projection. The caller checked the index and will discard the
-	/// reader, so this operation need not consume the rest of the column.
+	/// Terminal partial deserialization. The caller checked the index and will
+	/// discard the reader, so this operation need not consume the rest of the
+	/// column.
 	#[inline]
-	fn project_element(
+	fn deserialize_element_at(
 		reader: &mut BinReader<'_>,
 		count: usize,
 		index: usize,

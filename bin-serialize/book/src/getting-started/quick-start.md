@@ -61,4 +61,32 @@ assert_eq!(from_bytes::<u32>(&stream[used..]), Ok(99));
 The wire format carries no schema or framing metadata; the caller supplies both.
 Always match the decoder to what was encoded, for example:
 
-TODO: Add example
+```rust
+use bin_serialize::{BinSerialize, from_bytes, to_bytes};
+
+#[derive(Debug, PartialEq, BinSerialize)]
+struct Row {
+	id: u32,
+	label: String,
+}
+
+let single = to_bytes(&Row {
+	id: 7,
+	label: String::from("alpha"),
+});
+let batch = to_bytes(&vec![
+	Row { id: 7, label: String::from("alpha") },
+	Row { id: 8, label: String::from("beta") },
+]);
+
+// Match single-value accessors to a single encoded value, and column accessors
+// to an encoded Vec<Row>.
+assert_eq!(Row::deserialize_id(&single), Ok(7));
+assert_eq!(Row::deserialize_column_id(&batch), Ok(vec![7, 8]));
+
+// Decoding with the wrong schema or framing can silently produce unrelated
+// values instead of failing—for example, reading a single u32 from a Row reads
+// its first 4 bytes (the `id` field), and `from_bytes::<u32>` on a 4-byte fixed
+// payload succeeds regardless of whether it originally encoded `u32` or `f32`.
+assert_eq!(from_bytes::<f32>(&to_bytes(&0u32)), Ok(0.0));
+```

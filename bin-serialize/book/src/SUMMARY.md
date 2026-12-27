@@ -9,7 +9,7 @@
 # Core Concepts
 
 - [Struct Layouts & Attributes](core/struct-layouts.md)
-- [Direct Field & Column Projection](core/projection.md)
+- [Partial Deserialization](core/partial-deserialization.md)
 - [Enums, Collections & Standard Types](core/types-and-collections.md)
 
 # Advanced Features

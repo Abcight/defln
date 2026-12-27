@@ -1,5 +1,5 @@
 //! Wire-format golden bytes, standard-library type implementations, arrays,
-//! columnar layouts, projections, and reader/region API tests.
+//! columnar layouts, partial deserialization, and reader/region API tests.
 
 #![deny(warnings)]
 #![forbid(unsafe_code)]
@@ -62,7 +62,7 @@ where
 	assert_eq!(T::decode_region(&region), Ok(value));
 }
 
-fn assert_projections<T>(values: Vec<T>) -> Vec<u8>
+fn assert_partial_deser<T>(values: Vec<T>) -> Vec<u8>
 where
 	T: BinSerialize<DeserTarget = T> + PartialEq + Debug,
 {
@@ -152,7 +152,7 @@ fn primitives_nonzero_unit_and_phantom_roundtrip_and_rejections() {
 			actual: 1,
 		})
 	);
-	let unit_bytes = assert_projections(vec![(), (), ()]);
+	let unit_bytes = assert_partial_deser(vec![(), (), ()]);
 	assert_eq!(unit_bytes, [3]);
 	assert_eq!(
 		from_bytes::<PhantomData<NotSerializable>>(&to_bytes(
@@ -236,7 +236,7 @@ fn primitives_nonzero_unit_and_phantom_roundtrip_and_rejections() {
 	check_nz!(NonZeroI128, i128::MIN, 16);
 	check_nz!(NonZeroIsize, -42, 8);
 
-	assert_projections(vec![
+	assert_partial_deser(vec![
 		NonZeroU32::new(1).unwrap(),
 		NonZeroU32::new(2).unwrap(),
 		NonZeroU32::new(3).unwrap(),
@@ -629,7 +629,7 @@ fn strings_utf8_boundaries_and_columnar_string_collections() {
 	let s_medium = "m".repeat(120);
 	let s_large = "x".repeat(17_000);
 	let s_utf8 = "🦀🚀".repeat(40);
-	assert_projections(vec![
+	assert_partial_deser(vec![
 		s_short.clone(),
 		s_medium.clone(),
 		s_large.clone(),
@@ -651,7 +651,7 @@ fn strings_utf8_boundaries_and_columnar_string_collections() {
 	all_short.push("Zażółć gęślą jaźń — こんにちは世界".repeat(4));
 	assert_roundtrip(&all_short);
 
-	// Mid-codepoint split rejected across full decode and element projection.
+	// Mid-codepoint split rejected across full decode and element partial deserialization.
 	let split_utf8 = [2u8, 1, 3, 0xF0, 0x9F, 0xA6, 0x80];
 	assert_eq!(
 		from_bytes::<Vec<String>>(&split_utf8),
@@ -723,7 +723,7 @@ fn collection_len_uses_the_element_sequence_layout() {
 fn arrays_primitive_vectors_and_region_contracts() {
 	// Byte vector wire format: count followed by raw bytes.
 	let bytes_vec = vec![3u8, 7, 11];
-	assert_eq!(assert_projections(bytes_vec), [3, 3, 7, 11]);
+	assert_eq!(assert_partial_deser(bytes_vec), [3, 3, 7, 11]);
 
 	// All numeric primitive Vecs with 1-byte misalignment prefix.
 	let payload = (
@@ -759,8 +759,8 @@ fn arrays_primitive_vectors_and_region_contracts() {
 	assert!(assert_roundtrip(&([] as [String; 0])).is_empty());
 	assert!(assert_roundtrip(&([] as [Option<u32>; 0])).is_empty());
 
-	assert_projections(vec![[1.0f32, 2.0, 3.0], [-4.5, 0.0, 9.25]]);
-	assert_projections(vec![
+	assert_partial_deser(vec![[1.0f32, 2.0, 3.0], [-4.5, 0.0, 9.25]]);
+	assert_partial_deser(vec![
 		[String::from("short"), "a".repeat(80)],
 		[String::new(), String::from("日本語テスト")],
 	]);
@@ -991,7 +991,7 @@ fn bit_packed_wire_format_and_padding_rejection() {
 }
 
 #[test]
-fn columnar_nested_layouts_and_projections() {
+fn columnar_nested_layouts_and_partial_deserialization() {
 	// Nested Vec<Vec<Option<u16>>> shares one bitmap across empty and multibyte
 	// lengths.
 	let mut middle = vec![None; 64];
@@ -1007,9 +1007,9 @@ fn columnar_nested_layouts_and_projections() {
 		4, 3, 0, 0x40, 0x40, 2, 0x0d, 0, 0, 0, 0, 0, 0, 0, 0x14, 1, 0, 2, 0, 3, 0, 4,
 		0, 5, 0,
 	];
-	assert_eq!(assert_projections(nested_opts), expected_wire);
+	assert_eq!(assert_partial_deser(nested_opts), expected_wire);
 
-	// Nested Vec<Vec<Result<Option<bool>, u8>>> projection tracks each payload
+	// Nested Vec<Vec<Result<Option<bool>, u8>>> partial deserialization tracks each payload
 	// bitmap.
 	type ResRow = Vec<Result<Option<bool>, u8>>;
 	let mut idx = 0u8;
@@ -1028,9 +1028,9 @@ fn columnar_nested_layouts_and_projections() {
 				.collect()
 		})
 		.collect();
-	assert_projections(res_rows);
+	assert_partial_deser(res_rows);
 
-	// Nested Vec<Vec<String>> projection with large inner row and mid-codepoint
+	// Nested Vec<Vec<String>> partial deserialization with large inner row and mid-codepoint
 	// rejection.
 	let nested_strings: Vec<Vec<String>> = vec![
 		(0..400)
@@ -1040,7 +1040,7 @@ fn columnar_nested_layouts_and_projections() {
 		(0..50).map(|i| format!("row2-{i}-🦀")).collect(),
 		vec![String::from("tail")],
 	];
-	assert_projections(nested_strings);
+	assert_partial_deser(nested_strings);
 	let bad_nested_utf8 = [1u8, 2, 1, 3, 0xF0, 0x9F, 0xA6, 0x80];
 	assert_eq!(
 		deserialize_vec_element::<Vec<String>>(&bad_nested_utf8, 0),
@@ -1055,7 +1055,7 @@ fn columnar_nested_layouts_and_projections() {
 		assert_eq!(to_bytes(&rows), expected);
 	}
 
-	// Scanning projection stops after the requested element; nested scanning
+	// Scanning partial deserialization stops after the requested element; nested scanning
 	// consumes suffix.
 	let mut scan_bytes = vec![Box::new(42u32), Box::new(77), Box::new(99)].to_bytes();
 	scan_bytes.truncate(1 + 2 * 4);
@@ -1073,9 +1073,9 @@ fn columnar_nested_layouts_and_projections() {
 	);
 
 	let tuple_scan = vec![(Box::new(11u32), 42u8), (Box::new(22), 77)];
-	assert_projections(tuple_scan);
+	assert_partial_deser(tuple_scan);
 
-	// Explicit ScanningSequenceAlgorithm projection on Option<u32>.
+	// Explicit ScanningSequenceAlgorithm partial deserialization on Option<u32>.
 	type ScanOpt = ScanningSequenceAlgorithm;
 	let opt_vec = vec![None, Some(42u32), Some(99)];
 	let mut explicit_scan = Vec::new();
@@ -1090,7 +1090,7 @@ fn columnar_nested_layouts_and_projections() {
 		),
 		Ok(Some(99))
 	);
-	assert_projections(opt_vec);
+	assert_partial_deser(opt_vec);
 
 	// Columnar structs, tuples, and enums across tile boundaries (0, 1, 63, 64, 65,
 	// 129).

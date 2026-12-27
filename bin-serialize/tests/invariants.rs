@@ -350,7 +350,7 @@ where
 	let bytes = assert_value_invariants(rows);
 	assert_eq!(to_bytes(rows.as_slice()), bytes, "slice vs Vec wire bytes");
 
-	// Element projection across boundaries + out-of-bounds.
+	// Element partial deserialization across boundaries + out-of-bounds.
 	let mut indices = vec![0, 1, 7, 8, 9, 63, 64, 65];
 	if !rows.is_empty() {
 		indices.push(rows.len() / 2);
@@ -363,7 +363,7 @@ where
 			assert_eq!(
 				deserialize_vec_element::<T>(&bytes, idx).as_ref(),
 				Ok(&rows[idx]),
-				"element projection idx={idx} len={}",
+				"element partial deserialization idx={idx} len={}",
 				rows.len()
 			);
 			assert_eq!(
@@ -594,7 +594,7 @@ fn cross_operation_invariants_across_generated_schemas() {
 }
 
 #[test]
-fn partial_projections_ignore_unrelated_malformed_suffix() {
+fn partial_deserialization_ignores_unrelated_malformed_suffix() {
 	// 1. Scalar fixed-field accessor on a reordered struct does not validate
 	//    corrupted UTF-8 in the variable tail.
 	let mut rec = ReorderedRecord {
@@ -629,7 +629,7 @@ fn partial_projections_ignore_unrelated_malformed_suffix() {
 		Ok(rec.enabled)
 	);
 
-	// 2. Column projection on an early fixed column does not decode corrupted
+	// 2. Column partial deserialization on an early fixed column does not decode corrupted
 	//    UTF-8 in a later variable column.
 	rec.label = String::from("xy");
 	let mut col_bytes = to_bytes(&vec![rec.clone(), rec.clone()]);
@@ -651,7 +651,7 @@ fn partial_projections_ignore_unrelated_malformed_suffix() {
 		Ok(vec![true, true])
 	);
 
-	// 3. Terminal scanning projection stops at the requested index without
+	// 3. Terminal scanning partial deserialization stops at the requested index without
 	//    inspecting a malformed suffix.
 	let mut scan_bytes = to_bytes(&vec![
 		Box::new(String::from("first")),

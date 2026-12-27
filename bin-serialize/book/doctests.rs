@@ -7,8 +7,8 @@ mod quick_start {}
 #[doc = include_str!("src/core/struct-layouts.md")]
 mod struct_layouts {}
 
-#[doc = include_str!("src/core/projection.md")]
-mod projection {}
+#[doc = include_str!("src/core/partial-deserialization.md")]
+mod partial_deserialization {}
 
 #[doc = include_str!("src/core/types-and-collections.md")]
 mod types_and_collections {}

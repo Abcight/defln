@@ -8,8 +8,8 @@ use std::mem;
 use std::ops::Range;
 
 use crate::__private::{
-	ColumnCursor, ColumnarSequence, ParColumnCursor, SequenceColumnExt,
-	VecDequeCursor, check_region_len, sealed,
+	ColumnCursor, ColumnarSequence, FixedRegionDecode, ParColumnCursor,
+	SequenceColumnExt, VecDequeCursor, check_region_len, sealed,
 };
 use crate::api::{
 	BinSerialize, BinaryArrayAlgorithm, BinarySequenceAlgorithm, FixedWidth,
@@ -21,8 +21,8 @@ use crate::format::{WireWidth, ensure_len_at, serialized_len_prefix, write_len};
 use crate::reader::BinReader;
 
 pub use fixed::{
-	ByteSequenceAlgorithm, FixedSequenceAlgorithm, PackedBoolArrayAlgorithm,
-	PackedBoolSequenceAlgorithm,
+	ByteSequenceAlgorithm, FixedRegionSequenceAlgorithm, FixedSequenceAlgorithm,
+	PackedBoolArrayAlgorithm, PackedBoolSequenceAlgorithm,
 };
 pub(crate) use length_prefixed::validate_utf8;
 pub use length_prefixed::{ColumnarVecAlgorithm, StringCollectionAlgorithm};
@@ -165,7 +165,7 @@ impl<T: BinSerialize> SequenceColumnExt<T> for ScanningSequenceAlgorithm {
 	}
 
 	#[inline]
-	fn project_element(
+	fn deserialize_element_at(
 		reader: &mut BinReader<'_>,
 		_count: usize,
 		index: usize,
@@ -281,27 +281,27 @@ impl<T: BinSerialize, const N: usize> BinaryArrayAlgorithm<T, N>
 		}
 		Ok(())
 	}
+}
 
-	#[inline]
-	fn decode_region_in(
-		bytes: &[u8],
-		budget: &BinReader<'_>,
-		remaining_depth: u32,
-		par: bool,
-	) -> BinResult<[T::DeserTarget; N]>
-	where
-		T: FixedWidth,
-	{
-		let width = const { fixed_width::<T>() };
-		check_array_region::<T, N>(bytes.len())?;
-		if const { T::WIRE_WIDTH.is_zero() && N > 1 } {
-			budget.charge_zero_width(N)?;
-		}
-		try_init_array(|index| {
-			let slot = &bytes[index * width..(index + 1) * width];
-			T::decode_region_in(slot, budget, remaining_depth, par)
-		})
+#[inline]
+pub(crate) fn decode_standard_array_region_fast<
+	T: FixedRegionDecode,
+	const N: usize,
+>(
+	bytes: &[u8],
+	budget: &BinReader<'_>,
+	remaining_depth: u32,
+	par: bool,
+) -> BinResult<[T::DeserTarget; N]> {
+	let width = const { fixed_width::<T>() };
+	check_array_region::<T, N>(bytes.len())?;
+	if const { T::WIRE_WIDTH.is_zero() && N > 1 } {
+		budget.charge_zero_width(N)?;
 	}
+	try_init_array(|index| {
+		let slot = &bytes[index * width..(index + 1) * width];
+		T::decode_region_fast(slot, budget, remaining_depth, par)
+	})
 }
 
 // ---------------------------------------------------------------------------

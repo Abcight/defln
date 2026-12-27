@@ -60,7 +60,7 @@ pub(crate) fn expand_fixed_struct(
 		} else {
 			quote! {
 				let __bin_bytes = reader.read_exact(#fixed_total_const)?;
-				<Self as #crate_path::FixedWidth>::decode_region_in(
+				<Self as #crate_path::__private::FixedRegionDecode>::decode_region_fast(
 					__bin_bytes,
 					reader,
 					reader.remaining_depth(),
@@ -82,22 +82,28 @@ pub(crate) fn expand_fixed_struct(
 	} else {
 		make_fixed_deser(true)
 	};
-	let region_methods = expand_fixed_region_methods(
-		crate_path,
-		&kind,
-		&parsed,
-		&fixed_total_const,
-		parallel_struct_enabled || debug_print,
-	);
+	let (encode_region_method, decode_region_fast_method) =
+		expand_fixed_region_methods(
+			crate_path,
+			&kind,
+			&parsed,
+			&fixed_total_const,
+			parallel_struct_enabled || debug_print,
+		);
 	let fixed_impl = quote! {
 		#[allow(unused_variables, unused_mut)]
 		impl #impl_generics #crate_path::FixedWidth for #type_ident #ty_generics #where_clause {
-			#region_methods
+			#encode_region_method
+		}
+
+		#[allow(unused_variables, unused_mut)]
+		impl #impl_generics #crate_path::__private::FixedRegionDecode for #type_ident #ty_generics #where_clause {
+			#decode_region_fast_method
 		}
 	};
 
 	Ok(SerializeMethods {
-		sequence_algorithm: quote! { #crate_path::FixedSequenceAlgorithm },
+		sequence_algorithm: quote! { #crate_path::__private::FixedRegionSequenceAlgorithm },
 		wire_width: quote! { #crate_path::WireWidth::fixed(#fixed_total) },
 		serialize,
 		serialized_len,
@@ -114,7 +120,7 @@ fn expand_fixed_region_methods(
 	fields: &[StructField<'_>],
 	fixed_total: &proc_macro2::TokenStream,
 	delegate_par_to_deserialize: bool,
-) -> proc_macro2::TokenStream {
+) -> (proc_macro2::TokenStream, proc_macro2::TokenStream) {
 	let check_len_result = quote! {
 		#crate_path::__private::check_region_len(bytes.len(), #fixed_total)?;
 	};
@@ -142,7 +148,7 @@ fn expand_fixed_region_methods(
 		});
 		decode_steps.push(quote! {
 			let __bin_end = __bin_offset + #size;
-			let #slot = <#ty as #crate_path::FixedWidth>::decode_region_in(
+			let #slot = (&&#crate_path::__private::RegionDecoder::<#ty>::NEW).decode_in(
 				&bytes[__bin_offset..__bin_end], budget, remaining_depth, par,
 			)?;
 			__bin_offset = __bin_end;
@@ -163,30 +169,37 @@ fn expand_fixed_region_methods(
 			}
 		}
 	});
-	quote! {
-		#[inline]
-		fn encode_region(&self, bytes: &mut [u8]) -> #crate_path::BinResult<()> {
-			let value = self;
-			#check_len_result
-			let mut __bin_offset = 0usize;
-			#(#encode_steps)*
-			::std::result::Result::Ok(())
-		}
-
-		#[inline]
-		fn decode_region_in(
-			bytes: &[u8],
-			budget: &#crate_path::BinReader<'_>,
-			remaining_depth: u32,
-			par: bool,
-		) -> #crate_path::BinResult<Self> {
-			#check_len_result
-			#par_dispatch
-			let mut __bin_offset = 0usize;
-			#(#decode_steps)*
-			::std::result::Result::Ok(#decode_self)
-		}
-	}
+	(
+		quote! {
+			#[inline]
+			fn encode_region(&self, bytes: &mut [u8]) -> #crate_path::BinResult<()> {
+				let value = self;
+				#check_len_result
+				let mut __bin_offset = 0usize;
+				#(#encode_steps)*
+				::std::result::Result::Ok(())
+			}
+		},
+		quote! {
+			#[inline]
+			fn decode_region_fast(
+				bytes: &[u8],
+				budget: &#crate_path::BinReader<'_>,
+				remaining_depth: u32,
+				par: bool,
+			) -> #crate_path::BinResult<Self> {
+				#[allow(unused_imports)]
+				use #crate_path::__private::{
+					FallbackRegionDispatch as _, FastRegionDispatch as _,
+				};
+				#check_len_result
+				#par_dispatch
+				let mut __bin_offset = 0usize;
+				#(#decode_steps)*
+				::std::result::Result::Ok(#decode_self)
+			}
+		},
+	)
 }
 
 fn emit_reordered_passes<'a>(
