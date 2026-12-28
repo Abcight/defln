@@ -1,4 +1,10 @@
 # defln
+
+[![maws.gay](https://img.shields.io/badge/maws.gay-Preferred-7C3AED?style=plastic&logo=git&logoColor=white)](https://maws.gay/abcight/defln/)
+[![GitHub](https://img.shields.io/badge/GitHub-Mirror-24292F?style=plastic&logo=github&logoColor=white)](https://github.com/abcight/defln)
+[![Discord](https://img.shields.io/badge/Discord-Join%20Server-5865F2?style=plastic&logo=discord&logoColor=white)](https://discord.gg/4PYm5hNKFe)
+[![Website](https://img.shields.io/badge/Website-abcight.com-111827?style=plastic)](https://abcight.com)
+
 A public, exported subset of my personal monorepo containing software projects,
 tools, and shared libraries.
 
